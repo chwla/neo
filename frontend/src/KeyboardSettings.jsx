@@ -171,7 +171,7 @@ export function ConflictDialog({ sequence, platform, claimant, holders, onKeep, 
  * field must not depend on being inside one: recording "g c" while the engine is
  * live navigates you to the chat view halfway through the recording.
  */
-export default function KeyboardSettings({ onClose, onConfigChange, platform = "other", backLabel, onBack }) {
+export default function KeyboardSettings({ onConfigChange, platform = "other" }) {
   const [config, setConfig] = useState(null);
   //: { commandId, slot, chords, sequenceMode } while recording, else null.
   const [recording, setRecording] = useState(null);
@@ -186,6 +186,15 @@ export default function KeyboardSettings({ onClose, onConfigChange, platform = "
   useEffect(() => {
     if (recording) captureRef.current?.focus();
   }, [recording?.commandId, recording?.slot, recording?.sequenceMode]);
+
+  /* Recording suspends the app's shortcuts, and only finishing or cancelling the
+     recording resumed them. Leaving mid-recording (closing Settings, or moving to
+     another section of it) left every shortcut dead until a reload. */
+  const recordingRef = useRef(false);
+  recordingRef.current = recording !== null;
+  useEffect(() => () => {
+    if (recordingRef.current) resumeEngine();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -339,8 +348,7 @@ export default function KeyboardSettings({ onClose, onConfigChange, platform = "
   const sections = sectionsFor(COMMANDS, filter);
 
   return (
-    <Modal title="Keyboard" onClose={onClose} backLabel={backLabel} onBack={onBack}
-      wide className="keyboard-dialog">
+    <div className="keyboard-panel">
       <p className="dialog-caption">
         Every command can have a shortcut and a quick key. The shortcut works
         anywhere; the quick key only when you are not typing. Both are yours to
@@ -450,6 +458,6 @@ export default function KeyboardSettings({ onClose, onConfigChange, platform = "
           onCancel={() => setContest(null)}
         />
       ) : null}
-    </Modal>
+    </div>
   );
 }

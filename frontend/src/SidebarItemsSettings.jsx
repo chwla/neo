@@ -16,12 +16,11 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { Modal } from "./App.jsx";
 import { api } from "./api.js";
 import { createSetWriter } from "./setWriter.js";
 import { SYSTEM_NAV } from "./systemNav.js";
 
-export default function SidebarItemsSettings({ hidden, onHiddenChange, onClose, backLabel, onBack }) {
+export default function SidebarItemsSettings({ hidden, onHiddenChange }) {
   const [error, setError] = useState("");
 
   /* The writer outlives every render and the callbacks do not, so it is built
@@ -58,11 +57,11 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange, onClose, 
   const remaining = SYSTEM_NAV.length - off.size;
 
   return (
-    <Modal title="Sidebar items" onClose={onClose} backLabel={backLabel} onBack={onBack}>
+    <div className="sidebar-items-panel">
       <p className="dialog-caption">
         Everything Neo can take you to from the sidebar's SYSTEM section. Turning one off
         hides it from the list. It does not delete anything, and the screen stays reachable
-        from Settings and from search.
+        from the command palette.
       </p>
       {error ? <div className="appearance-error" role="alert">{error}</div> : null}
       <div className="chat-tools-list">
@@ -79,6 +78,8 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange, onClose, 
               <label className="chat-tools-toggle">
                 <input
                   type="checkbox"
+                  className="stg-switch"
+                  role="switch"
                   checked={pinned}
                   onChange={(event) => toggle(item.id, event.target.checked)}
                   /* The row's <strong> is not the control's label -- it sits in a
@@ -96,6 +97,6 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange, onClose, 
           ? "The SYSTEM section is hidden while nothing is pinned."
           : `${remaining} of ${SYSTEM_NAV.length} pinned.`}
       </p>
-    </Modal>
+    </div>
   );
 }

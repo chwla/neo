@@ -12,7 +12,13 @@ function Avatar({ profile, preview }) {
   return <span className="account-avatar account-avatar-initials">{initials}</span>;
 }
 
-export default function AccountSettings({ profile, onClose, onProfileUpdated, backLabel, onBack }) {
+/**
+ * Settings > Account: the profile's name, picture and password.
+ *
+ * A section of the Settings window rather than a dialog of its own, so it has
+ * no frame, title or way out to draw; the window around it supplies all three.
+ */
+export default function AccountSettings({ profile, onProfileUpdated }) {
   const [username, setUsername] = useState(profile?.username || "");
   const [avatarPreview, setAvatarPreview] = useState(null);
   const [clearAvatar, setClearAvatar] = useState(false);
@@ -86,103 +92,89 @@ export default function AccountSettings({ profile, onClose, onProfileUpdated, ba
   }
 
   return (
-    <div className="modal-backdrop" role="presentation">
-      <div className="neo-dialog account-dialog" role="dialog" aria-modal="true" aria-label="Account">
-        <div className="dialog-title-row">
-          <div className="dialog-title-main">
-            {backLabel ? (
-              <button className="dialog-back" type="button" onClick={onBack || onClose}>
-                {"\u2190"} {backLabel}
-              </button>
-            ) : null}
-            <h2>Account</h2>
-          </div>
-          <button className="dialog-close" type="button" onClick={onClose} aria-label="Close">×</button>
-        </div>
-
-        {isGuest ? (
+    <div className="account-panel">
+      {isGuest ? (
+        <p className="dialog-caption">
+          You are in a guest session. Guest profiles are temporary and cannot be renamed or given
+          a password. Create a profile to keep your work.
+        </p>
+      ) : (
+        <>
           <p className="dialog-caption">
-            You are in a guest session. Guest profiles are temporary and cannot be renamed or given
-            a password. Create a profile to keep your work.
+            Your name, picture and password are stored only on this device.
           </p>
-        ) : (
-          <>
-            <p className="dialog-caption">
-              Your name, picture and password are stored only on this device.
-            </p>
 
-            {error ? <div className="ws-error">{error}</div> : null}
-            {notice ? <div className="ws-notice">{notice}</div> : null}
+          {error ? <div className="ws-error">{error}</div> : null}
+          {notice ? <div className="ws-notice">{notice}</div> : null}
 
-            <form className="settings-section account-section" onSubmit={saveProfile}>
-              <h3>Profile</h3>
-              <div className="account-identity">
-                <Avatar profile={profile} preview={clearAvatar ? "" : avatarPreview} />
-                <div className="account-identity-actions">
-                  <input ref={fileInput} type="file" accept="image/*" hidden onChange={pickAvatar} />
-                  <button type="button" onClick={() => fileInput.current?.click()} disabled={busy}>
-                    Change picture
+          <form className="settings-section account-section" onSubmit={saveProfile}>
+            <h3>Profile</h3>
+            <div className="account-identity">
+              <Avatar profile={profile} preview={clearAvatar ? "" : avatarPreview} />
+              <div className="account-identity-actions">
+                <input ref={fileInput} type="file" accept="image/*" hidden onChange={pickAvatar} />
+                <button type="button" onClick={() => fileInput.current?.click()} disabled={busy}>
+                  Change picture
+                </button>
+                {(profile?.avatar_data || avatarPreview) && !clearAvatar ? (
+                  <button
+                    type="button"
+                    onClick={() => { setAvatarPreview(null); setClearAvatar(true); }}
+                    disabled={busy}
+                  >
+                    Remove
                   </button>
-                  {(profile?.avatar_data || avatarPreview) && !clearAvatar ? (
-                    <button
-                      type="button"
-                      onClick={() => { setAvatarPreview(null); setClearAvatar(true); }}
-                      disabled={busy}
-                    >
-                      Remove
-                    </button>
-                  ) : null}
-                  <small>PNG or JPG, up to 2 MB.</small>
-                </div>
+                ) : null}
+                <small>PNG or JPG, up to 2 MB.</small>
               </div>
+            </div>
 
-              <label className="neo-field">
-                <span className="neo-field-label">Display name</span>
-                <input
-                  value={username}
-                  onChange={(event) => setUsername(event.target.value)}
-                  maxLength={48}
-                  autoComplete="username"
-                  required
-                />
-              </label>
+            <label className="neo-field">
+              <span className="neo-field-label">Display name</span>
+              <input
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                maxLength={48}
+                autoComplete="username"
+                required
+              />
+            </label>
 
-              <button className="ws-save" type="submit" disabled={busy || !profileChanged || !username.trim()}>
-                {busy ? "Saving…" : "Save profile"}
-              </button>
-            </form>
+            <button className="ws-save" type="submit" disabled={busy || !profileChanged || !username.trim()}>
+              {busy ? "Saving…" : "Save profile"}
+            </button>
+          </form>
 
-            <form className="settings-section account-section" onSubmit={savePassword}>
-              <h3>Password</h3>
-              <PasswordField
-                label="Current password"
-                value={currentPassword}
-                onChange={setCurrentPassword}
-                autoComplete="current-password"
-              />
-              <PasswordField
-                label="New password"
-                value={newPassword}
-                onChange={setNewPassword}
-                autoComplete="new-password"
-              />
-              <PasswordField
-                label="Confirm new password"
-                value={confirmPassword}
-                onChange={setConfirmPassword}
-                autoComplete="new-password"
-              />
-              <button
-                className="ws-save"
-                type="submit"
-                disabled={busy || !passwordChanged || !currentPassword || !newPassword}
-              >
-                {busy ? "Saving…" : "Change password"}
-              </button>
-            </form>
-          </>
-        )}
-      </div>
+          <form className="settings-section account-section" onSubmit={savePassword}>
+            <h3>Password</h3>
+            <PasswordField
+              label="Current password"
+              value={currentPassword}
+              onChange={setCurrentPassword}
+              autoComplete="current-password"
+            />
+            <PasswordField
+              label="New password"
+              value={newPassword}
+              onChange={setNewPassword}
+              autoComplete="new-password"
+            />
+            <PasswordField
+              label="Confirm new password"
+              value={confirmPassword}
+              onChange={setConfirmPassword}
+              autoComplete="new-password"
+            />
+            <button
+              className="ws-save"
+              type="submit"
+              disabled={busy || !passwordChanged || !currentPassword || !newPassword}
+            >
+              {busy ? "Saving…" : "Change password"}
+            </button>
+          </form>
+        </>
+      )}
     </div>
   );
 }

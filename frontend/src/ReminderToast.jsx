@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { notificationsEnabled } from "./BackgroundTurnToast.jsx";
 import { showSystemNotification } from "./systemNotification.js";
 
 const POLL_INTERVAL_MS = 30_000;
@@ -22,9 +23,12 @@ export default function ReminderToast() {
       setReminders(next);
       const fresh = next.filter((item) => !notifiedIds.current.has(item.delivery_id));
       // Permission is not asked for from here: a request that does not follow a click
-      // is ignored, and on iOS refused. Where it was granted in Settings, a system
-      // notification goes out too; the in-app toast below shows every reminder anyway.
-      for (const item of fresh) {
+      // is ignored, and on iOS refused. Where it was granted in Settings, and the
+      // Desktop notifications switch there is still on, a system notification goes
+      // out too; the in-app toast below shows every reminder anyway. Before the
+      // switch was consulted, turning it off left reminders notifying regardless.
+      const notify = notificationsEnabled();
+      for (const item of notify ? fresh : []) {
         await showSystemNotification(item.event_title, {
           body: "Coming up on your calendar",
           tag: `neo-reminder-${item.delivery_id}`,

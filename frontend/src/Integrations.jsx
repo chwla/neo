@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api } from "./api.js";
-import { Modal } from "./App.jsx";
 
 /**
  * Settings > Connected accounts: linking a real Google account to Neo.
@@ -232,7 +231,12 @@ export function ClientSetup({ provider, busy, onSave, onClear }) {
   );
 }
 
-export default function Integrations({ onClose, backLabel, onBack }) {
+/**
+ * `returned` is how the last trip to the provider ended, read from the query the
+ * callback appends (`?integration=connected` or `?integration=failed`) and handed
+ * in by App.jsx, which opens Settings at this section when it sees one.
+ */
+export default function Integrations({ returned = null }) {
   const [catalog, setCatalog] = useState({ providers: [] });
   const [connections, setConnections] = useState([]);
   const [chosen, setChosen] = useState([]);
@@ -339,7 +343,16 @@ export default function Integrations({ onClose, backLabel, onBack }) {
   }
 
   return (
-    <Modal title="Connected accounts" onClose={onClose} backLabel={backLabel} onBack={onBack} wide>
+    <div className="integrations-panel">
+      {returned === "connected" ? (
+        <p className="settings-status" role="status">Account connected.</p>
+      ) : null}
+      {returned === "failed" ? (
+        <p className="neo-error" role="alert">
+          That account was not connected. Nothing was saved; you can try again below.
+        </p>
+      ) : null}
+
       <p className="dialog-caption">
         Neo keeps the keys to a connected account on this machine, in this profile, encrypted.
         They are never sent anywhere else. Anything other people would see, such as a sent message or a
@@ -423,6 +436,6 @@ export default function Integrations({ onClose, backLabel, onBack }) {
           </section>
         );
       })}
-    </Modal>
+    </div>
   );
 }

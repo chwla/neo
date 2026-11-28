@@ -229,7 +229,16 @@ class CsrfGuardMiddleware(BaseHTTPMiddleware):
             cookie = request.cookies.get(CSRF_COOKIE, "")
             supplied = request.headers.get("x-neo-csrf", "")
             if not cookie or not supplied or not hmac.compare_digest(cookie, supplied):
-                return JSONResponse(status_code=403, content={"detail": "csrf_required"})
+                # The token protects the authority a live session carries. A session
+                # cookie this server does not recognise (expired, revoked, issued by
+                # another data directory, or older than CSRF tokens) carries none, so
+                # the request is as anonymous as one with no cookie, which needs no
+                # token. Refusing it would lock the browser out for good: the token is
+                # only issued to live sessions, and the requests that replace a dead
+                # cookie (sign in, create a profile, guest, sign out) are all writes.
+                # The lookup is cached on the request for ProfileSessionMiddleware.
+                if await run_in_threadpool(session_for, request) is not None:
+                    return JSONResponse(status_code=403, content={"detail": "csrf_required"})
         return await call_next(request)
 
 

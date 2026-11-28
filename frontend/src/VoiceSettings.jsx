@@ -34,7 +34,7 @@ function StatusRow({ label, state, detail }) {
   );
 }
 
-export default function VoiceSettings({ status, onStatusChange, onClose }) {
+export default function VoiceSettings({ status, onStatusChange }) {
   const [models, setModels] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [progress, setProgress] = useState(null);
@@ -268,11 +268,6 @@ export default function VoiceSettings({ status, onStatusChange, onClose }) {
         </p>
       ) : null}
 
-      <footer className="voice-settings-foot">
-        <button type="button" className="neo-button" onClick={onClose}>
-          Done
-        </button>
-      </footer>
     </div>
   );
 }

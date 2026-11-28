@@ -52,6 +52,8 @@ neo_memory.db-wal
 *.sqlite
 *.sqlite3
 
+release_readiness.md
+
 # Logs and coverage
 *.log
 htmlcov/

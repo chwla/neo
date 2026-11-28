@@ -9,11 +9,7 @@ import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
 import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
 import { IDLE, useChatStreams } from "./chatStream.js";
-import BackgroundTurnToast, {
-  NOTIFY_STORAGE_KEY,
-  notificationsEnabled,
-  shouldNotify,
-} from "./BackgroundTurnToast.jsx";
+import BackgroundTurnToast, { shouldNotify } from "./BackgroundTurnToast.jsx";
 import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer } from "./MobileShell.jsx";
 import { registerModal } from "./modalStack.js";
 import { visibleSystemNav } from "./systemNav.js";
@@ -63,16 +59,13 @@ import { chatStatusKey, createStatusFor } from "./chatStatus.js";
 import { effortTooltip, modelAlwaysReasons } from "./chatEffort.js";
 
 const CommandPalette = lazyPanel(() => import("./CommandPalette.jsx"));
-const AppearanceSettings = lazyPanel(() => import("./AppearanceSettings.jsx"));
-const BackgroundSettings = lazyPanel(() => import("./BackgroundSettings.jsx"));
-const KeyboardSettings = lazyPanel(() => import("./KeyboardSettings.jsx"));
-const VoiceSettings = lazyPanel(() => import("./VoiceSettings.jsx"));
+//: Settings is one window; the screens it shows are lazy panels of its own
+//: (see SettingsDialog.jsx), fetched when their section is pointed at.
+const SettingsDialog = lazyPanel(() => import("./SettingsDialog.jsx"));
 const OpenFolderDialog = lazyPanel(() => import("./OpenFolderDialog.jsx"));
 const ChatToolsPanel = lazyPanel(() => import("./ChatToolsPanel.jsx"));
 const UsagePanel = lazyPanel(() => import("./UsagePanel.jsx"));
 const SkillsPanel = lazyPanel(() => import("./SkillsPanel.jsx"));
-const ExternalAgents = lazyPanel(() => import("./ExternalAgents.jsx"));
-const Integrations = lazyPanel(() => import("./Integrations.jsx"));
 const CompareModels = lazyPanel(() => import("./CompareModels.jsx"));
 const LocalModels = lazyPanel(() => import("./LocalModels.jsx"));
 const Notes = lazyPanel(() => import("./Notes.jsx"));
@@ -84,7 +77,6 @@ const Files = lazyPanel(() => import("./Files.jsx"));
 const Gallery = lazyPanel(() => import("./Gallery.jsx"));
 const Repos = lazyPanel(() => import("./Repos.jsx"));
 const RulesProfiles = lazyPanel(() => import("./RulesProfiles.jsx"));
-const SidebarItemsSettings = lazyPanel(() => import("./SidebarItemsSettings.jsx"));
 const AgentSettings = lazyPanel(() => import("./AgentSettings.jsx"));
 const Bundles = lazyPanel(() => import("./Bundles.jsx"));
 const GitHub = lazyPanel(() => import("./GitHub.jsx"));
@@ -97,7 +89,6 @@ const ProviderRuntime = lazyPanel(() => import("./ProviderRuntime.jsx"));
 const EvaluationHarness = lazyPanel(() => import("./EvaluationHarness.jsx"));
 const WorkspaceOrchestration = lazyPanel(() => import("./WorkspaceOrchestration.jsx"));
 const Continuity = lazyPanel(() => import("./Continuity.jsx"));
-const AccountSettings = lazyPanel(() => import("./AccountSettings.jsx"));
 const MemoryDialog = lazyPanel(() => import("./MemoryDialog.jsx"));
 
 //: Panels by the name their triggers carry in `data-preload` (panelPreload.js).
@@ -117,20 +108,13 @@ const PANEL_PRELOADS = {
   files: Files,
   repos: Repos,
   commandPalette: CommandPalette,
-  appearance: AppearanceSettings,
-  chatBackground: BackgroundSettings,
-  keyboard: KeyboardSettings,
-  voice: VoiceSettings,
-  account: AccountSettings,
+  settings: SettingsDialog,
   openFolder: OpenFolderDialog,
   chatTools: ChatToolsPanel,
   skills: SkillsPanel,
   usage: UsagePanel,
-  engines: ExternalAgents,
-  integrations: Integrations,
   rules: RulesProfiles,
   agents: AgentSettings,
-  sidebarItems: SidebarItemsSettings,
   bundles: Bundles,
   github: GitHub,
   contextMemory: ContextMemory,
@@ -858,6 +842,7 @@ export const Sidebar = memo(function Sidebar({
           className="sidebar-rail-button"
           type="button"
           onClick={onOpenSettings}
+          data-preload="settings"
           aria-label="Settings"
           title="Settings"
         >
@@ -1141,7 +1126,7 @@ export const Sidebar = memo(function Sidebar({
         </>
       ) : null}
       <div className="sidebar-footer">
-        <button className={activeView === "settings" ? "sidebar-settings active" : "sidebar-settings"} type="button" onClick={onOpenSettings}>
+        <button className={activeView === "settings" ? "sidebar-settings active" : "sidebar-settings"} type="button" onClick={onOpenSettings} data-preload="settings">
           <NavIcon name="settings" />
           <span>Settings</span>
         </button>
@@ -2719,148 +2704,6 @@ export const ChatComposer = memo(function ChatComposer({
   );
 });
 
-function WebSearchSettingsDialog({ onClose, backLabel, onBack }) {
-  const [searchConfig, setSearchConfig] = useState(null);
-  const [provider, setProvider] = useState("duckduckgo");
-  const [searxngInstance, setSearxngInstance] = useState("http://localhost:8080");
-  const [tavilyKey, setTavilyKey] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [error, setError] = useState("");
-  const [status, setStatus] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadSearchConfig() {
-      setLoading(true);
-      setError("");
-      try {
-        const config = await api.searchConfig();
-        if (cancelled) {
-          return;
-        }
-        setSearchConfig(config);
-        setProvider(config.provider || "duckduckgo");
-        setSearxngInstance(config.searxng_instance || "http://localhost:8080");
-      } catch (requestError) {
-        if (!cancelled) {
-          setError(errorMessage(requestError));
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      }
-    }
-
-    loadSearchConfig();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  async function saveSearchConfig(event) {
-    event.preventDefault();
-    setSaving(true);
-    setStatus("");
-    setError("");
-    try {
-      const config = await api.updateSearchConfig({
-        provider,
-        searxng_instance: searxngInstance,
-        tavily_key: provider === "tavily" ? tavilyKey : undefined,
-      });
-      setSearchConfig(config);
-      setProvider(config.provider || "duckduckgo");
-      setSearxngInstance(config.searxng_instance || "http://localhost:8080");
-      setTavilyKey("");
-      setStatus("Saved.");
-    } catch (requestError) {
-      setError(errorMessage(requestError));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function testSearchConfig() {
-    setTesting(true);
-    setStatus("");
-    setError("");
-    try {
-      const result = await api.testSearchProvider({ query: "latest OpenAI news" });
-      if (!result.success) {
-        setError(result.error || "Search test failed.");
-        return;
-      }
-      setStatus(
-        `Test passed: ${result.provider_used} returned ${result.result_count} result(s) in ${result.latency_ms} ms.`,
-      );
-    } catch (requestError) {
-      setError(errorMessage(requestError));
-    } finally {
-      setTesting(false);
-    }
-  }
-
-  return (
-    <Modal title="Web Search" onClose={onClose} backLabel={backLabel} onBack={onBack}
-      className="settings-dialog web-search-dialog">
-      <section className="settings-section">
-        {loading ? (
-          <p className="dialog-caption">Loading...</p>
-        ) : (
-          <form onSubmit={saveSearchConfig}>
-            <Field label="Provider">
-              <select value={provider} onChange={(event) => setProvider(event.target.value)}>
-                <option value="duckduckgo">DuckDuckGo</option>
-                <option value="bing_html">Bing</option>
-                <option value="searxng">SearXNG</option>
-                <option value="tavily">Tavily</option>
-                <option value="disabled">Disabled</option>
-              </select>
-            </Field>
-
-            {provider === "searxng" && (
-              <Field label="Instance URL">
-                <input
-                  value={searxngInstance}
-                  onChange={(event) => setSearxngInstance(event.target.value)}
-                  placeholder="http://localhost:8080"
-                />
-              </Field>
-            )}
-
-            {provider === "tavily" && (
-              <Field label="API Key">
-                <input
-                  value={tavilyKey}
-                  onChange={(event) => setTavilyKey(event.target.value)}
-                  placeholder={searchConfig?.tavily_configured ? "Configured" : "TAVILY_API_KEY"}
-                  type="password"
-                  autoComplete="off"
-                />
-              </Field>
-            )}
-
-            <div className="settings-actions">
-              <NeoButton type="submit" disabled={saving || testing}>
-                {saving ? "Saving..." : "Save"}
-              </NeoButton>
-              <NeoButton type="button" disabled={saving || testing} onClick={testSearchConfig}>
-                {testing ? "Testing..." : "Test"}
-              </NeoButton>
-            </div>
-          </form>
-        )}
-        {error && <div className="neo-error">{error}</div>}
-        {status && <div className="settings-status">{status}</div>}
-      </section>
-    </Modal>
-  );
-}
-
 const EMPTY_PROVIDER_FORM = {
   id: "",
   name: "",
@@ -2879,7 +2722,10 @@ const EMPTY_MODEL_FORM = {
   model_name: "",
   display_name: "",
   context_window: "",
-  max_output_tokens: 512,
+  //: Blank means no cap of the model's own, so replies get Neo's default length.
+  //: It was 512, which every model added here inherited, and which editing any
+  //: model and saving it unchanged wrote over a blank value.
+  max_output_tokens: "",
   supports_tools: false,
   supports_json: false,
   supports_vision: false,
@@ -2944,7 +2790,15 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
 
   function editProvider(provider) {
     setEditingProviderId(provider.id);
-    setProviderForm({ ...EMPTY_PROVIDER_FORM, ...provider, api_key_ref: provider.api_key_ref || "" });
+    // The text fields are trimmed on save, and the server stores an empty one
+    // as null, so a provider with no endpoint or default model could not be
+    // saved again ("Cannot read properties of null").
+    setProviderForm({
+      ...EMPTY_PROVIDER_FORM, ...provider,
+      base_url: provider.base_url || "",
+      api_key_ref: provider.api_key_ref || "",
+      default_model: provider.default_model || "",
+    });
     setStatus("");
     setError("");
   }
@@ -2985,8 +2839,10 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
     setEditingModelId(model.id);
     setModelForm({
       ...EMPTY_MODEL_FORM, ...model,
+      // Null for a model added without one; trimmed on save, so it has to be text.
+      display_name: model.display_name || "",
       context_window: model.context_window || "",
-      max_output_tokens: model.max_output_tokens || 512,
+      max_output_tokens: model.max_output_tokens ?? "",
     });
   }
 
@@ -3000,7 +2856,9 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
         model_name: modelForm.model_name.trim(),
         display_name: modelForm.display_name.trim() || null,
         context_window: modelForm.context_window ? Number(modelForm.context_window) : null,
-        max_output_tokens: Number(modelForm.max_output_tokens),
+        max_output_tokens: String(modelForm.max_output_tokens).trim()
+          ? Number(modelForm.max_output_tokens)
+          : null,
       };
       if (editingModelId) {
         delete payload.id; delete payload.provider_id;
@@ -3076,6 +2934,25 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
     }
   }
 
+  /**
+   * A route picker's options: the enabled models, plus the one the route uses
+   * now even when it is disabled or gone. Without it the picker showed the first
+   * enabled model as if the route used that one, which it did not.
+   */
+  function routeModelOptions(currentId, excludeId = null) {
+    const options = registry.models
+      .filter((model) => (model.enabled || model.id === currentId) && model.id !== excludeId)
+      .map((model) => (
+        <option key={model.id} value={model.id}>
+          {(model.display_name || model.model_name) + (model.enabled ? "" : " (disabled)")}
+        </option>
+      ));
+    if (currentId && !registry.models.some((model) => model.id === currentId)) {
+      options.unshift(<option key={currentId} value={currentId}>Missing model</option>);
+    }
+    return options;
+  }
+
   async function testRoute(routeName) {
     setTestingId(routeName); setError("");
     try {
@@ -3089,7 +2966,7 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
   }
 
   return (
-    <Modal title="LLM Providers" onClose={onClose} backLabel={backLabel} onBack={onBack}
+    <Modal title="Models and providers" onClose={onClose} backLabel={backLabel} onBack={onBack}
       wide className="llm-settings-dialog">
       <p className="dialog-caption">API keys are read from environment variables only. Fallbacks and failures are recorded in usage history.</p>
       <div className="llm-settings-layout">
@@ -3185,368 +3062,31 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
           <Field label="Model ID"><input value={modelForm.id} disabled={Boolean(editingModelId)} onChange={(event) => setModelForm({ ...modelForm, id: event.target.value })} placeholder="optional-stable-id" /></Field>
           <Field label="Model name"><input value={modelForm.model_name} onChange={(event) => setModelForm({ ...modelForm, model_name: event.target.value })} required /></Field>
           <Field label="Display name"><input value={modelForm.display_name} onChange={(event) => setModelForm({ ...modelForm, display_name: event.target.value })} /></Field>
-          <Field label="Max output tokens"><input type="number" min="1" value={modelForm.max_output_tokens} onChange={(event) => setModelForm({ ...modelForm, max_output_tokens: event.target.value })} /></Field>
+          <Field label="Max output tokens" hint="Leave blank to use Neo's default reply length."><input type="number" min="1" value={modelForm.max_output_tokens} placeholder="Default" onChange={(event) => setModelForm({ ...modelForm, max_output_tokens: event.target.value })} /></Field>
           <div className="llm-capabilities"><label><input type="checkbox" checked={modelForm.supports_tools} onChange={(event) => setModelForm({ ...modelForm, supports_tools: event.target.checked })} /> Tools</label><label><input type="checkbox" checked={modelForm.supports_json} onChange={(event) => setModelForm({ ...modelForm, supports_json: event.target.checked })} /> JSON</label><label><input type="checkbox" checked={modelForm.supports_vision} onChange={(event) => setModelForm({ ...modelForm, supports_vision: event.target.checked })} /> Vision</label><label><input type="checkbox" checked={modelForm.supports_embeddings} onChange={(event) => setModelForm({ ...modelForm, supports_embeddings: event.target.checked })} /> Embeddings</label></div>
           <label className="llm-enabled-toggle"><input type="checkbox" checked={modelForm.enabled} onChange={(event) => setModelForm({ ...modelForm, enabled: event.target.checked })} /> Enabled</label>
           <div className="settings-actions"><NeoButton type="submit" disabled={saving || !modelForm.provider_id}>{editingModelId ? "Save model" : "Add model"}</NeoButton>{editingModelId && <NeoButton type="button" onClick={() => { setEditingModelId(null); setModelForm(EMPTY_MODEL_FORM); }}>Cancel</NeoButton>}</div>
         </form>
         <section className="llm-config-list">
           <div className="llm-section-heading">Role routes and fallbacks</div>
-          {registry.routes.map((route) => <div className="llm-route-row" key={route.id}><strong>{route.route_name}</strong><select aria-label={`${route.route_name} primary model`} value={route.model_id || ""} onChange={(event) => updateRoute(route, event.target.value)}>{registry.models.filter((model) => model.enabled).map((model) => <option key={model.id} value={model.id}>{model.display_name || model.model_name}</option>)}</select><select aria-label={`${route.route_name} fallback model`} value={route.fallback_model_id || ""} onChange={(event) => updateRoute(route, event.target.value, true)}><option value="">No fallback</option>{registry.models.filter((model) => model.enabled && model.id !== route.model_id).map((model) => <option key={model.id} value={model.id}>{model.display_name || model.model_name}</option>)}</select><NeoButton onClick={() => testRoute(route.route_name)}>{testingId === route.route_name ? "Testing..." : "Test"}</NeoButton></div>)}
+          {registry.routes.map((route) => (
+            <div className="llm-route-row" key={route.id}>
+              <strong>{route.route_name}</strong>
+              <select aria-label={`${route.route_name} primary model`} value={route.model_id || ""} onChange={(event) => updateRoute(route, event.target.value)}>
+                {routeModelOptions(route.model_id)}
+              </select>
+              <select aria-label={`${route.route_name} fallback model`} value={route.fallback_model_id || ""} onChange={(event) => updateRoute(route, event.target.value, true)}>
+                <option value="">No fallback</option>
+                {routeModelOptions(route.fallback_model_id, route.model_id)}
+              </select>
+              <NeoButton onClick={() => testRoute(route.route_name)}>{testingId === route.route_name ? "Testing..." : "Test"}</NeoButton>
+            </div>
+          ))}
         </section>
       </div>
       <section className="llm-usage-section"><div className="llm-section-heading">Usage history</div>{registry.calls.length === 0 ? <p className="dialog-caption">No routed calls recorded yet.</p> : <div className="llm-usage-list">{registry.calls.slice(0, 20).map((call) => <div key={call.id}><strong>{call.route_name}</strong> · {call.status} · {call.total_tokens ?? "-"} tokens · {call.latency_ms ?? "-"} ms{call.fallback_used ? " · fallback" : ""}{call.error ? ` · ${call.error}` : ""}</div>)}</div>}</section>
       {error && <div className="neo-error">{error}</div>}
       {status && <div className="settings-status">{status}</div>}
-    </Modal>
-  );
-}
-
-/**
- * Whether the gallery may hold the same picture twice.
- *
- * Off (the default) identical bytes resolve to the image already held, so a
- * re-upload records that it was seen again rather than adding a second entry.
- * On, each upload is its own image with its own id, which is what you want when
- * the same file is genuinely a separate occasion.
- */
-function BackgroundChatsDialog({ onClose, backLabel, onBack }) {
-  const [limit, setLimit] = useState(3);
-  const [notify, setNotify] = useState(() => notificationsEnabled());
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .chatConfig()
-      .then((config) => {
-        if (!cancelled) setLimit(Number(config.max_concurrent_turns) || 3);
-      })
-      .catch((requestError) => {
-        if (!cancelled) setError(errorMessage(requestError));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  async function changeLimit(next) {
-    setSaving(true);
-    setError("");
-    const previous = limit;
-    setLimit(next);
-    try {
-      const config = await api.updateChatConfig({ max_concurrent_turns: next });
-      setLimit(Number(config.max_concurrent_turns) || next);
-    } catch (requestError) {
-      setLimit(previous);
-      setError(errorMessage(requestError));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function toggleNotify(next) {
-    setError("");
-    if (!next) {
-      try {
-        window.localStorage.setItem(NOTIFY_STORAGE_KEY, "0");
-      } catch {
-        // A browser refusing storage still gets the in-app toast.
-      }
-      setNotify(false);
-      return;
-    }
-    if (typeof Notification === "undefined") {
-      setError("This browser cannot show desktop notifications.");
-      return;
-    }
-    // Asked here, from a real click, and nowhere else. Browsers ignore a
-    // permission request that does not follow a user gesture, and once a user
-    // has denied it the prompt can never be shown again -- so a request fired
-    // from a background poll spends the one chance there is and silently fails.
-    const permission =
-      Notification.permission === "granted"
-        ? "granted"
-        : await Notification.requestPermission().catch(() => "denied");
-    if (permission !== "granted") {
-      setError(
-        "Your browser is blocking notifications for Neo. Turn them back on in its site " +
-          "settings -- Neo cannot ask again once they have been denied.",
-      );
-      return;
-    }
-    try {
-      window.localStorage.setItem(NOTIFY_STORAGE_KEY, "1");
-    } catch {
-      // Preference is per device; without storage it simply will not persist.
-    }
-    setNotify(true);
-  }
-
-  return (
-    <Modal title="Background chats" onClose={onClose} backLabel={backLabel} onBack={onBack}>
-      <p className="dialog-caption">
-        Chats keep working when you switch away from them. These decide how many run at once,
-        and how you hear about one that finishes while you are elsewhere.
-      </p>
-      <div className="chat-tools-row">
-        <div className="chat-tools-row-info">
-          <div className="chat-tools-row-title">
-            <strong>Replies at the same time</strong>
-          </div>
-          <p>
-            Anything past this waits its turn and says so in the sidebar. Neo usually talks to one
-            model server, so a higher number does not make replies arrive sooner -- it makes more
-            of them arrive slowly together.
-          </p>
-        </div>
-        <label className="chat-tools-toggle">
-          <select
-            value={limit}
-            disabled={loading || saving}
-            onChange={(event) => changeLimit(Number(event.target.value))}
-            aria-label="How many chats may reply at once"
-          >
-            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((value) => (
-              <option value={value} key={value}>
-                {value}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <div className="chat-tools-row">
-        <div className="chat-tools-row-info">
-          <div className="chat-tools-row-title">
-            <strong>Desktop notifications</strong>
-          </div>
-          <p>
-            Tells you when a chat you are not watching has finished, even if Neo is in another
-            tab. Neo always shows a message in the app either way.
-          </p>
-        </div>
-        <label className="chat-tools-toggle">
-          <input
-            type="checkbox"
-            checked={notify}
-            onChange={(event) => toggleNotify(event.target.checked)}
-            aria-label="Desktop notifications when a background chat finishes"
-          />
-        </label>
-      </div>
-      {error && <div className="neo-error">{error}</div>}
-    </Modal>
-  );
-}
-
-
-function GallerySettingsDialog({ onClose, backLabel, onBack }) {
-  const [allowDuplicates, setAllowDuplicates] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .galleryConfig()
-      .then((config) => {
-        if (!cancelled) setAllowDuplicates(Boolean(config.allow_duplicates));
-      })
-      .catch((requestError) => {
-        if (!cancelled) setError(errorMessage(requestError));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  async function toggle(next) {
-    setSaving(true);
-    setError("");
-    // Shown as chosen straight away, and put back if the write fails: a
-    // checkbox that lags a round trip reads as an unresponsive one.
-    setAllowDuplicates(next);
-    try {
-      const config = await api.updateGalleryConfig({ allow_duplicates: next });
-      setAllowDuplicates(Boolean(config.allow_duplicates));
-    } catch (requestError) {
-      setAllowDuplicates(!next);
-      setError(errorMessage(requestError));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Modal title="Gallery" onClose={onClose} backLabel={backLabel} onBack={onBack}>
-      <p className="dialog-caption">
-        Every image you paste into a chat or add here is kept in the gallery, described and
-        searchable by what was in it.
-      </p>
-      <div className="chat-tools-row">
-        <div className="chat-tools-row-info">
-          <div className="chat-tools-row-title">
-            <strong>Allow the same image twice</strong>
-          </div>
-          <p>
-            Off, uploading a picture you have already added keeps the one entry and notes that it
-            came up again. On, every upload becomes its own image with its own id, so the same
-            file can appear more than once.
-          </p>
-        </div>
-        <label className="chat-tools-toggle">
-          <input
-            type="checkbox"
-            checked={allowDuplicates}
-            disabled={loading || saving}
-            onChange={(event) => toggle(event.target.checked)}
-            aria-label="Allow the same image twice"
-          />
-        </label>
-      </div>
-      {error && <div className="neo-error">{error}</div>}
-    </Modal>
-  );
-}
-
-function SettingsDialog({ onOpenKeyboard, onOpenAccount, onOpenBackgroundChats, onOpenSidebarItems, onOpenEngines, onOpenIntegrations, onOpenAppearance, onOpenChatBackground,
-  onOpenVoice, onOpenLLMs, onOpenProviderRuntime, onOpenEvaluationHarness, onOpenWorkspaceOrchestration, onOpenContinuity, onOpenRules, onOpenAgents, onOpenBundles, onOpenFiles, onOpenGitHub, onOpenRepos, onOpenContextMemory, onOpenMemoryRetrieval, onOpenReliableWebSearch, onOpenCommandSandbox, onOpenLsp, onOpenMemory, onOpenNotes, onOpenProjects, onOpenResearch, onOpenTasks, onOpenWebSearch, onOpenGallerySettings, onClose }) {
-  const groups = [
-    {
-      title: "Intelligence",
-      icon: "memory",
-      description: "Models, behavior, and agent configuration.",
-      items: [
-        ["LLM Providers", "Models, routes, fallbacks, and usage", onOpenLLMs],
-        ["Provider Runtime", "Health, rate limits, streaming, and request audit", onOpenProviderRuntime, "providerRuntime"],
-        ["Evaluation Harness", "Offline scoring, reports, baselines, and safety regression", onOpenEvaluationHarness, "evaluationHarness"],
-        ["Workspace Orchestration", "Plans, evidence, readiness, risks, and project delivery", onOpenWorkspaceOrchestration, "workspaceOrchestration"],
-        ["Continuity", "Redacted exports, import validation, and resumable state", onOpenContinuity, "continuity"],
-        ["Rules & Profiles", "Scoped guidance and resolution priority", onOpenRules, "rules"],
-        ["Agents", "Roles, permissions, tools, and skills", onOpenAgents, "agents"],
-        ["Background chats", "How many chats reply at once, and how you're told when one finishes", onOpenBackgroundChats],
-      ],
-    },
-    {
-      title: "Capabilities",
-      icon: "terminal",
-      description: "Connected tools and runtime services.",
-      items: [
-        ["Connected accounts", "Link Google so Neo can use your mail, calendar and documents", onOpenIntegrations, "integrations"],
-        ["Engines", "Sign in to the coding CLIs that run agent turns", onOpenEngines, "engines"],
-        ["Voice input", "Speak instead of typing: engine, model, and microphone", onOpenVoice, "voice"],
-        ["Web Search", "Search provider and availability", onOpenWebSearch],
-        ["Reliable Web Search", "Evidence, citations, conflicts, and audit", onOpenReliableWebSearch, "reliableWebSearch"],
-        ["Language Server", "Workspace language intelligence", onOpenLsp, "lsp"],
-        ["Command Sandbox", "Controlled command policy and history", onOpenCommandSandbox, "commandSandbox"],
-      ],
-    },
-    {
-      title: "Knowledge",
-      icon: "layers",
-      description: "Stored context and research materials.",
-      items: [
-        ["Memory", "Durable personal context", onOpenMemory, "memory"],
-        ["Context Memory", "Long-run summaries and compaction", onOpenContextMemory, "contextMemory"],
-        ["Workspace Retrieval", "Searchable workspace history, scoring, and audit", onOpenMemoryRetrieval, "memoryRetrieval"],
-        ["Research", "Sources and research sessions", onOpenResearch, "research"],
-        ["Notes", "Saved working notes", onOpenNotes, "notes"],
-        ["Gallery", "Images Neo has seen, and whether duplicates are kept", onOpenGallerySettings],
-      ],
-    },
-    {
-      title: "Account",
-      icon: "shield",
-      description: "Your name, picture, password, and session.",
-      items: [
-        ["Account", "Name, profile picture, and password", onOpenAccount, "account"],
-      ],
-    },
-    {
-      title: "Workspace",
-      icon: "folder",
-      description: "Projects, work tracking, and portability.",
-      items: [
-        ["Keyboard", "Every shortcut and quick key, and how to change them", onOpenKeyboard, "keyboard"],
-        ["Projects", "Organize related chats and work", onOpenProjects, "projects"],
-        ["Files", "Uploaded and generated workspace files", onOpenFiles, "files"],
-        ["Repositories", "Registered code repositories", onOpenRepos, "repos"],
-        ["Bundles", "Export and import sanitized archives", onOpenBundles, "bundles"],
-        ["GitHub", "Issue and pull request workflow", onOpenGitHub, "github"],
-      ],
-    },
-    {
-      /* Its own group rather than another line under Workspace: what the sidebar
-         offers is not workspace configuration, and filing it there is how you
-         send people to the wrong screen looking for it. How long the chat list
-         gets is no longer a setting -- the list scrolls and keeps everything,
-         and a chat leaves it only when you archive it yourself. */
-      title: "Navigation",
-      icon: "pin",
-      description: "What the sidebar offers.",
-      items: [
-        ["Sidebar items", "Which of Memory, Notes, Calendar and the rest stay pinned", onOpenSidebarItems, "sidebarItems"],
-      ],
-    },
-    {
-      title: "Appearance",
-      icon: "sparkle",
-      description: "How Neo looks.",
-      items: [
-        ["Theme", "The colour of every surface, from phosphor green to daylight", onOpenAppearance, "appearance"],
-        ["Background", "Motion behind the conversation, or none at all", onOpenChatBackground, "chatBackground"],
-      ],
-    },
-  ];
-
-  const [activeGroup, setActiveGroup] = useState(groups[0].title);
-  const active = groups.find((group) => group.title === activeGroup) || groups[0];
-
-  return (
-    <Modal title="Settings" onClose={onClose} className="settings-dialog">
-      <div className="set-shell">
-        <nav className="set-nav" aria-label="Settings categories">
-          {groups.map((group) => (
-            <button
-              className={`set-nav-item ${group.title === active.title ? "is-active" : ""}`.trim()}
-              type="button"
-              onClick={() => setActiveGroup(group.title)}
-              aria-current={group.title === active.title ? "true" : undefined}
-              key={group.title}
-            >
-              <WorkspaceIcon name={group.icon} />
-              <span>{group.title}</span>
-            </button>
-          ))}
-        </nav>
-        <div className="set-detail">
-          <div className="set-detail-head">
-            <h3>{active.title}</h3>
-            <p>{active.description}</p>
-          </div>
-          <div className="set-detail-list">
-            {active.items.map(([title, description, onClick, preload]) => (
-              <button className="set-row" type="button" onClick={onClick} key={title} data-preload={preload}>
-                <span className="set-row-text">
-                  <strong>{title}</strong>
-                  <small>{description}</small>
-                </span>
-                <span className="set-row-arrow" aria-hidden="true">→</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
     </Modal>
   );
 }
@@ -3716,34 +3256,46 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const sessionTokensUsed = useMemo(() => sumTotalTokens(messages), [messages]);
   const [selectedProjectId, setSelectedProjectId] = useState(null);
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
+  //: Which section of Settings is showing, or null while it is closed. One value
+  //: rather than a flag per screen: every way in (the sidebar, the keyboard, the
+  //: composer's set-up links, the return from a connected account's sign-in)
+  //: opens the same window at the section it is about.
+  const [settingsSection, setSettingsSection] = useState(null);
+  const showSettings = settingsSection !== null;
+  //: Where Settings opens when nothing asks for a particular section: wherever
+  //: it was last left, for the life of the page.
+  const lastSettingsSectionRef = useRef("general");
+  useEffect(() => {
+    if (settingsSection) lastSettingsSectionRef.current = settingsSection;
+  }, [settingsSection]);
+  //: How the last connected-account sign-in ended ("connected" or "failed"),
+  //: read from the query the OAuth callback returns with. Shown once, in
+  //: Settings > Connected accounts, and dropped when Settings closes.
+  const [integrationReturn, setIntegrationReturn] = useState(null);
 
   /**
-   * The two directions of a settings page, minted together.
+   * The two directions of a page under Settings > Advanced, minted together.
    *
-   * Every page under Settings is entered by closing the menu and opening the
-   * page, and left by the exact inverse. Writing that pair out at each of the
-   * twenty-odd call sites is how one of them ends up closing to nothing: the
-   * corner close and Escape leave the dialog altogether, which is what they mean
-   * everywhere, and the labelled exit goes back where you came from. Spreading
-   * this into a `<Modal>` gives it both, so a new settings page arrives with a
-   * way back instead of it being something to remember.
-   *
-   * `back` restores the menu rather than remembering which group was open --
-   * `SettingsDialog` keeps its own group state, and it is mounted fresh here.
+   * Every one of them is entered by closing Settings and opening the page, and
+   * left by the exact inverse. Writing that pair out at each call site is how
+   * one of them ends up closing to nothing: the corner close and Escape leave
+   * the dialog altogether, which is what they mean everywhere, and the labelled
+   * exit goes back where you came from. Spreading this into a `<Modal>` gives it
+   * both, so a new page arrives with a way back instead of it being something
+   * to remember. Back lands on Advanced, which is where every one of them is
+   * listed.
    */
   const fromSettings = useCallback(
     (setter) => ({
       backLabel: "Settings",
       onBack: () => {
         setter(false);
-        setShowSettings(true);
+        setSettingsSection("advanced");
       },
       onClose: () => setter(false),
     }),
     [],
   );
-  const [showAccount, setShowAccount] = useState(false);
   const [chatAttachments, setChatAttachments] = useState([]);
   //: Images travel separately from text attachments: they are enrolled in the
   //: gallery on the way in and then referred to by id, so the same screenshot is
@@ -3757,14 +3309,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const [showEvaluationHarness, setShowEvaluationHarness] = useState(false);
   const [showWorkspaceOrchestration, setShowWorkspaceOrchestration] = useState(false);
   const [showContinuity, setShowContinuity] = useState(false);
-  const [showWebSearchSettings, setShowWebSearchSettings] = useState(false);
-  // Settings > Engines: the one place an external CLI is signed in to. Reachable
-  // from Settings and from the composer's engine picker, which no longer offers
-  // an engine it cannot actually run.
-  const [showEngines, setShowEngines] = useState(false);
-  const [showIntegrations, setShowIntegrations] = useState(false);
-  const [showGallerySettings, setShowGallerySettings] = useState(false);
-  const [showBackgroundChats, setShowBackgroundChats] = useState(false);
   // The footer avatar asks before it acts. It sits next to Settings and is the
   // easiest control in the sidebar to hit by accident, and for a guest what it
   // does cannot be undone.
@@ -3793,10 +3337,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   //: What the server says about speech recognition. Null until the first fetch, which
   //: is why the microphone renders disabled rather than absent while it is unknown.
   const [voiceStatus, setVoiceStatus] = useState(null);
-  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
-  const [showSidebarItems, setShowSidebarItems] = useState(false);
-  const [showAppearance, setShowAppearance] = useState(false);
-  const [showChatBackground, setShowChatBackground] = useState(false);
   const [editingMessageId, setEditingMessageId] = useState(null);
   const [editingValue, setEditingValue] = useState("");
   const [openThinkingMessageId, setOpenThinkingMessageId] = useState(null);
@@ -3886,7 +3426,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       updatePermalink(chatPermalink(activeChat.id, activeChat.project_id));
     }
   }, [activeChat?.id, activeChat?.project_id, closeWorkspaces]);
-  const openSettings = useCallback(() => setShowSettings(true), []);
+  //: Opens Settings at `section`, or where it was last left. Also used directly
+  //: as a click handler, so anything that is not a section id means "no
+  //: preference" rather than being taken for one.
+  const openSettings = useCallback((section) => {
+    setSettingsSection(typeof section === "string" ? section : lastSettingsSectionRef.current);
+  }, []);
+  const closeSettings = useCallback(() => {
+    setSettingsSection(null);
+    setIntegrationReturn(null);
+  }, []);
   const openMemory = useCallback(() => setShowMemory(true), []);
   const openResearch = useCallback(() => {
     closeWorkspaces(); setShowResearch(true);
@@ -3921,6 +3470,33 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const openRepos = useCallback(() => {
     closeWorkspaces(); setShowRepos(true);
   }, [closeWorkspaces]);
+  /* Where each entry under Settings > Advanced goes (ADVANCED_PAGES in
+     SettingsDialog.jsx). The dialogs open with a way back to Advanced
+     (`fromSettings`); Projects, Files and Repositories are views rather than
+     dialogs, so opening one simply leaves Settings. */
+  const openSettingsPage = useCallback((id) => {
+    const dialog = {
+      models: setShowLlmSettings,
+      agents: setShowAgentSettings,
+      rules: setShowRulesSettings,
+      github: setShowGitHub,
+      providerRuntime: setShowProviderRuntime,
+      evaluationHarness: setShowEvaluationHarness,
+      workspaceOrchestration: setShowWorkspaceOrchestration,
+      continuity: setShowContinuity,
+      bundles: setShowBundles,
+      contextMemory: setShowContextMemory,
+      memoryRetrieval: setShowMemoryRetrieval,
+      reliableWebSearch: setShowReliableWebSearch,
+      lsp: setShowLsp,
+      commandSandbox: setShowCommandSandbox,
+    }[id];
+    setSettingsSection(null);
+    if (dialog) dialog(true);
+    else if (id === "projects") openProjects();
+    else if (id === "files") openFiles();
+    else if (id === "repos") openRepos();
+  }, [openProjects, openFiles, openRepos]);
   // What the next turn will be. A per-message choice, not a view: the thread
   // stays where it is either way.
   const [chatMode, setChatMode] = useState("chatbot");
@@ -4533,6 +4109,15 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         const deleteProjectId = parseQueryId(params, "request_delete_project");
         const newProjectChatId = parseQueryId(params, "new_project_chat");
         const selectedProjectIdFromQuery = parseQueryId(params, "select_project");
+        // Back from a connected account's sign-in: the OAuth callback returns to
+        // `/?integration=connected` (or `failed`). Nothing read that, so the
+        // person landed on a chat with no word about whether it worked. The chat
+        // still loads underneath; Settings opens on the section that says.
+        const integrationOutcome = params.get("integration");
+        if (integrationOutcome === "connected" || integrationOutcome === "failed") {
+          setIntegrationReturn(integrationOutcome);
+          setSettingsSection("accounts");
+        }
 
         if (permalink?.type === "project" || permalink?.type === "projects") {
           setInitialProjectId(permalink.id);
@@ -5410,7 +4995,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const transcriptRef = useRef(null);
   const composerRef = useRef(null);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
-  const [showKeyboardSettings, setShowKeyboardSettings] = useState(false);
   /* The profile's own bindings, which arrive after the first paint. Until they
      do -- and if the request fails outright -- the engine runs on the shipped
      defaults, which is a working keyboard rather than a dead one. The keymap is
@@ -5499,10 +5083,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   useKeyboardEngine(keyboardKeymap, keyboardScopes);
   useCommandHandlers({
     "palette.open": () => setShowCommandPalette(true),
-    "app.showKeyboardHelp": () => setShowKeyboardSettings(true),
+    "app.showKeyboardHelp": () => openSettings("keyboard"),
     "app.toggleSidebar": toggleSidebar,
-    "app.openSettings": openSettings,
-    "app.openAppearance": () => setShowAppearance(true),
+    "app.openSettings": () => openSettings(),
+    "app.openAppearance": () => openSettings("appearance"),
     "chat.new": () => handleNewChat(),
     // Declines rather than swallowing the key when there is nothing to stop.
     "chat.stop": () => {
@@ -5589,12 +5173,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // Stable event wrappers keep the memo boundary effective without stale actions.
   // Panel code fetched ahead of the open: on intent, and in idle time for the
   // destinations this profile's sidebar shows (see panelPreload.js).
-  usePanelPreloading(PANEL_PRELOADS, visibleSystemNav(hiddenSystemItems).map((item) => item.id));
+  usePanelPreloading(PANEL_PRELOADS, [...visibleSystemNav(hiddenSystemItems).map((item) => item.id), "settings"]);
 
   // The composer's handlers, the same arrangement as the sidebar's below.
   const composerActions = useStableActions({
     onDictate: () => dictation.toggle(),
-    onOpenVoiceSettings: () => setShowVoiceSettings(true),
+    onOpenVoiceSettings: () => openSettings("voice"),
     onStop: handleStopGeneration,
     onAttachFiles: handleAttachFiles,
     onRemoveAttachment: handleRemoveAttachment,
@@ -5604,7 +5188,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onAgentDefinitionChange: (id) => updateChatAgentSettings({ agent_definition_id: id }),
     onAgentModeChange: (nextMode) => updateChatAgentSettings({ agent_mode: nextMode }),
     onExecutorChange: handleEngineSelected,
-    onOpenEngineSettings: () => setShowEngines(true),
+    onOpenEngineSettings: () => openSettings("engines"),
     // The whole map is sent, with this engine's entry set or removed -- an
     // empty choice is spelled by *absence*, so "use whatever the CLI is already
     // set to" has one representation rather than two.
@@ -5998,104 +5582,32 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       </main>
       )}
 
-      {showAccount && (
-        <AccountSettings
-          profile={profile}
-          onProfileUpdated={onProfileUpdated}
-          {...fromSettings(setShowAccount)}
-        />
-      )}
-
       {showSettings && (
         <SettingsDialog
-          onOpenAccount={() => { setShowSettings(false); setShowAccount(true); }}
-          onOpenBackgroundChats={() => { setShowSettings(false); setShowBackgroundChats(true); }}
-          onOpenEngines={() => { setShowSettings(false); setShowEngines(true); }}
-          onOpenIntegrations={() => { setShowSettings(false); setShowIntegrations(true); }}
-          onOpenRules={() => { setShowSettings(false); setShowRulesSettings(true); }}
-          onOpenAgents={() => { setShowSettings(false); setShowAgentSettings(true); }}
-          onOpenBundles={() => { setShowSettings(false); setShowBundles(true); }}
-          onOpenGitHub={() => { setShowSettings(false); setShowGitHub(true); }}
-          onOpenContextMemory={() => { setShowSettings(false); setShowContextMemory(true); }}
-          onOpenMemoryRetrieval={() => { setShowSettings(false); setShowMemoryRetrieval(true); }}
-          onOpenCommandSandbox={() => { setShowSettings(false); setShowCommandSandbox(true); }}
-          onOpenLsp={() => { setShowSettings(false); setShowLsp(true); }}
-          onOpenLLMs={() => {
-            setShowSettings(false);
-            setShowLlmSettings(true);
-          }}
-          onOpenProviderRuntime={() => { setShowSettings(false); setShowProviderRuntime(true); }}
-          onOpenEvaluationHarness={() => { setShowSettings(false); setShowEvaluationHarness(true); }}
-          onOpenWorkspaceOrchestration={() => { setShowSettings(false); setShowWorkspaceOrchestration(true); }}
-          onOpenContinuity={() => { setShowSettings(false); setShowContinuity(true); }}
-          onOpenWebSearch={() => {
-            setShowSettings(false);
-            setShowWebSearchSettings(true);
-          }}
-          onOpenReliableWebSearch={() => { setShowSettings(false); setShowReliableWebSearch(true); }}
-          onOpenGallerySettings={() => { setShowSettings(false); setShowGallerySettings(true); }}
-          onOpenSidebarItems={() => { setShowSettings(false); setShowSidebarItems(true); }}
-          onOpenMemory={() => {
-            setShowSettings(false);
-            setShowMemory(true);
-          }}
-          onOpenResearch={() => {
-            setShowSettings(false);
-            setShowNotes(false);
-            setShowProjects(false);
-            setShowTasks(false);
-            setShowResearch(true);
-          }}
-          onOpenNotes={() => {
-            setShowSettings(false);
-            setInitialNoteId(null);
-            setShowResearch(false);
-            setShowProjects(false);
-            setShowTasks(false);
-            setShowNotes(true);
-          }}
-          onOpenProjects={() => {
-            setShowSettings(false);
-            setShowResearch(false);
-            setShowNotes(false);
-            setShowTasks(false);
-            setInitialProjectId(null);
-            setShowProjects(true);
-            updatePermalink(projectPermalink(null));
-          }}
-          onOpenTasks={() => {
-            setShowSettings(false);
-            setInitialTaskId(null);
-            setInitialTaskProjectId(null);
-            setShowResearch(false);
-            setShowNotes(false);
-            setShowProjects(false);
-            setShowTasks(true);
-          }}
-          onOpenFiles={() => {
-            setShowSettings(false);
-            setInitialFileId(null);
-            setShowResearch(false);
-            setShowNotes(false);
-            setShowProjects(false);
-            setShowTasks(false);
-            setShowRepos(false);
-            setShowFiles(true);
-          }}
-          onOpenRepos={() => {
-            setShowSettings(false);
-            setShowResearch(false);
-            setShowNotes(false);
-            setShowProjects(false);
-            setShowTasks(false);
-            setShowFiles(false);
-            setShowRepos(true);
-          }}
-          onOpenKeyboard={() => { setShowSettings(false); setShowKeyboardSettings(true); }}
-          onOpenVoice={() => { setShowSettings(false); setShowVoiceSettings(true); }}
-          onOpenAppearance={() => { setShowSettings(false); setShowAppearance(true); }}
-          onOpenChatBackground={() => { setShowSettings(false); setShowChatBackground(true); }}
-          onClose={() => setShowSettings(false)}
+          section={settingsSection}
+          onSectionChange={setSettingsSection}
+          onClose={closeSettings}
+          onOpenPage={openSettingsPage}
+          profile={profile}
+          onProfileUpdated={onProfileUpdated}
+          theme={theme}
+          onThemeChange={onThemeChange}
+          background={background}
+          intensity={intensity}
+          onBackgroundChange={onBackgroundChange}
+          onIntensityChange={onIntensityChange}
+          hiddenSystemItems={hiddenSystemItems}
+          onHiddenSystemItemsChange={onHiddenSystemItemsChange}
+          voiceStatus={voiceStatus}
+          onVoiceStatusChange={setVoiceStatus}
+          keyboardPlatform={keyboardKeymap.platform}
+          onKeyboardConfigChange={setKeyboardConfig}
+          /* Signing in to an engine has to reach the composer's picker without
+             a reload: its list was fetched when Agent mode was entered, and an
+             engine that appears only on the next visit reads as one that did
+             not connect. */
+          onEnginesChanged={loadAgentContext}
+          integrationReturn={integrationReturn}
         />
       )}
 
@@ -6118,40 +5630,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       {showCommandSandbox && <Modal title="Command Sandbox" {...fromSettings(setShowCommandSandbox)} wide><CommandSandbox /></Modal>}
       {showLsp && <Modal title="Language Server Protocol" {...fromSettings(setShowLsp)} wide><LspPanel /></Modal>}
       {showReliableWebSearch && <Modal title="Reliable Web Search" {...fromSettings(setShowReliableWebSearch)} wide><WebSearch /></Modal>}
-
-      {showWebSearchSettings && (
-        <WebSearchSettingsDialog {...fromSettings(setShowWebSearchSettings)} />
-      )}
-
-      {showGallerySettings && (
-        <GallerySettingsDialog {...fromSettings(setShowGallerySettings)} />
-      )}
-
-      {showIntegrations && (
-        <Integrations {...fromSettings(setShowIntegrations)} />
-      )}
-      {showEngines && (
-        <ExternalAgents
-          {...fromSettings(setShowEngines)}
-          /* Signing in here has to reach the composer's picker without a
-             reload: its list was fetched when Agent mode was entered, and an
-             engine that appears only on the next visit reads as one that did
-             not connect. */
-          onChanged={loadAgentContext}
-        />
-      )}
-
-      {showBackgroundChats && (
-        <BackgroundChatsDialog {...fromSettings(setShowBackgroundChats)} />
-      )}
-
-      {showSidebarItems && (
-        <SidebarItemsSettings
-          {...fromSettings(setShowSidebarItems)}
-          hidden={hiddenSystemItems}
-          onHiddenChange={onHiddenSystemItemsChange}
-        />
-      )}
 
       {showMemory && (
         <MemoryDialog
@@ -6176,42 +5654,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           workingCount={workingChatCount}
           onCancel={() => setConfirmingSignOut(false)}
           onConfirm={onSwitchProfile}
-        />
-      )}
-      {showVoiceSettings && (
-        <Modal title="Voice input" {...fromSettings(setShowVoiceSettings)}>
-          <VoiceSettings
-            status={voiceStatus}
-            onStatusChange={setVoiceStatus}
-            onClose={() => setShowVoiceSettings(false)}
-          />
-        </Modal>
-      )}
-      {showAppearance && (
-        <Modal title="Appearance" {...fromSettings(setShowAppearance)}>
-          <AppearanceSettings
-            theme={theme}
-            onThemeChange={onThemeChange}
-            onClose={() => setShowAppearance(false)}
-          />
-        </Modal>
-      )}
-      {showChatBackground && (
-        <Modal title="Background" {...fromSettings(setShowChatBackground)}>
-          <BackgroundSettings
-            background={background}
-            intensity={intensity}
-            onBackgroundChange={onBackgroundChange}
-            onIntensityChange={onIntensityChange}
-            onClose={() => setShowChatBackground(false)}
-          />
-        </Modal>
-      )}
-      {showKeyboardSettings && (
-        <KeyboardSettings
-          platform={keyboardKeymap.platform}
-          onConfigChange={setKeyboardConfig}
-          {...fromSettings(setShowKeyboardSettings)}
         />
       )}
       {showCommandPalette && (

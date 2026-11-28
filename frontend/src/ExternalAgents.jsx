@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api } from "./api.js";
-import { Modal } from "./App.jsx";
 import ExternalAgentSetup from "./ExternalAgentSetup.jsx";
 
 /**
@@ -78,7 +77,7 @@ const STATE_ACTION = {
   connected: "",
 };
 
-export default function ExternalAgents({ onClose, onChanged, backLabel, onBack }) {
+export default function ExternalAgents({ onChanged }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -190,13 +189,10 @@ export default function ExternalAgents({ onClose, onChanged, backLabel, onBack }
   const enabled = Boolean(data?.enabled);
   const executors = data?.executors || [];
 
-  // Deliberately not the `settings-dialog` shell: that one dresses the
-  // two-column category browser, and to do it zeroes the dialog's padding and
-  // hides its overflow -- which this panel has neither the layout for nor the
-  // room to spare.
+  // A section of the Settings window, which supplies the frame and the way out.
+  // The sign-in dialog below still opens on top of it as a dialog of its own.
   return (
-    <Modal title="Engines" onClose={onClose} backLabel={backLabel} onBack={onBack}
-      className="engines-dialog">
+    <div className="engines-dialog engines-panel">
       <p className="dialog-caption">
         These CLIs run agent turns on your own subscription, in the folder
         attached to the chat. Sign in here and the engine is offered in the composer&apos;s
@@ -217,6 +213,8 @@ export default function ExternalAgents({ onClose, onChanged, backLabel, onBack }
         <label className="chat-tools-toggle">
           <input
             type="checkbox"
+            className="stg-switch"
+            role="switch"
             checked={enabled}
             disabled={loading || Boolean(busy)}
             onChange={(event) => toggle(event.target.checked)}
@@ -322,6 +320,6 @@ export default function ExternalAgents({ onClose, onChanged, backLabel, onBack }
           onConnected={() => settled(`${setup.name} is connected.`)}
         />
       )}
-    </Modal>
+    </div>
   );
 }

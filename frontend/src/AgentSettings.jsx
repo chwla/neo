@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { registerModal } from "./modalStack.js";
 
 const EMPTY = {
   name: "",
@@ -78,6 +79,12 @@ function fromAgent(agent) {
 }
 
 export default function AgentSettings({ onClose, backLabel, onBack }) {
+  // On the modal stack like every other dialog: Escape closes it, and the
+  // keyboard's shortcuts stand down while it is open. It was drawn by hand
+  // without registering, so Escape did nothing here.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => registerModal(() => closeRef.current?.()), []);
   const [agents, setAgents] = useState([]);
   const [profiles, setProfiles] = useState([]);
   const [routes, setRoutes] = useState([]);

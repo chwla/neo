@@ -69,6 +69,10 @@ const ICON_PATHS = {
   gallery: ["M4 4h7v7H4z", "M13 4h7v7h-7z", "M4 13h7v7H4z", "M13 13h7v7h-7z"],
   smartFolder: ["M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M12 11v4", "M10 13h4"],
   restore: ["M4 12a8 8 0 1 0 2.3-5.6", "M4 4v4h4"],
+  user: ["M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M4 20a8 8 0 0 1 16 0"],
+  mic: ["M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z", "M5 11a7 7 0 0 0 14 0", "M12 18v3"],
+  keyboard: ["M3 6h18v12H3z", "M7 10h.01", "M11 10h.01", "M15 10h.01", "M7 14h10"],
+  sliders: ["M4 7h16", "M4 17h16", "M9 4v6", "M15 14v6"],
 };
 
 export default function Icon({ name, className = "" }) {

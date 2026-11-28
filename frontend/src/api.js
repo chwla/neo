@@ -914,6 +914,8 @@ export const api = {
   rejectMemoryCandidate: (id, payload = {}) =>
     request(`/memory/candidates/${id}/reject`, { method: "POST", body: JSON.stringify(payload) }),
   searchConfig: () => request("/search/config"),
+  //: Every provider the server knows, with whether it can be used right now.
+  searchProviders: () => request("/search/providers"),
   updateSearchConfig: (payload) =>
     request("/search/config", { method: "POST", body: JSON.stringify(payload) }),
   testSearchProvider: (payload = {}) =>

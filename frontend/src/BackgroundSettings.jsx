@@ -1,11 +1,9 @@
 /**
  * The chat background picker.
  *
- * Same shape as the theme picker next door, and for the same reason: the dialog
- * is narrow so the transcript stays visible behind it, because motion is judged
- * by watching it rather than by reading its name. Choosing applies before the
- * write lands, and a failed write rolls the screen back rather than leaving it
- * disagreeing with the database.
+ * Same shape as the theme picker beside it in Settings > Appearance: choosing
+ * applies before the write lands, and a failed write rolls the screen back
+ * rather than leaving it disagreeing with the database.
  *
  * Each control sends only the field it changed. The endpoint treats a missing
  * field as "leave it alone", so choosing an intensity cannot write back a stale
@@ -47,7 +45,6 @@ export default function BackgroundSettings({
   intensity,
   onBackgroundChange,
   onIntensityChange,
-  onClose,
 }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -138,14 +135,9 @@ export default function BackgroundSettings({
         <div className="appearance-error" role="alert">{error}</div>
       ) : null}
 
-      <footer className="appearance-foot">
-        <span className="appearance-saved" role="status">
-          {saving ? "Saving…" : ""}
-        </span>
-        <button type="button" className="neo-button" onClick={onClose}>
-          Done
-        </button>
-      </footer>
+      <span className="appearance-saved" role="status">
+        {saving ? "Saving…" : ""}
+      </span>
     </div>
   );
 }

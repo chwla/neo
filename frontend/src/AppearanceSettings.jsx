@@ -1,10 +1,11 @@
 /**
  * The theme picker.
  *
- * Choosing applies immediately, before the write to the server has finished, and
- * the dialog is deliberately narrow so the interface stays visible behind it --
- * a palette is judged by looking at it, not by reading its name, so the preview
- * is the app itself rather than a swatch. The write is optimistic with a
+ * Choosing applies immediately, before the write to the server has finished: a
+ * palette is judged by looking at it, not by reading its name, so the preview is
+ * the app itself (the Settings window included) rather than a swatch. It is a
+ * section of the Settings window, which supplies the frame and the way out. The
+ * write is optimistic with a
  * rollback, the same shape as KeyboardSettings: on failure the previous theme
  * goes back on the document and the error says which one it went back to, so a
  * failed save never leaves the screen and the database disagreeing.
@@ -45,7 +46,7 @@ function ThemeCard({ theme, selected, onChoose }) {
   );
 }
 
-export default function AppearanceSettings({ theme, onThemeChange, onClose }) {
+export default function AppearanceSettings({ theme, onThemeChange }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const aliveRef = useRef(true);
@@ -113,14 +114,9 @@ export default function AppearanceSettings({ theme, onThemeChange, onClose }) {
         <div className="appearance-error" role="alert">{error}</div>
       ) : null}
 
-      <footer className="appearance-foot">
-        <span className="appearance-saved" role="status">
-          {saving ? "Saving…" : ""}
-        </span>
-        <button type="button" className="neo-button" onClick={onClose}>
-          Done
-        </button>
-      </footer>
+      <span className="appearance-saved" role="status">
+        {saving ? "Saving…" : ""}
+      </span>
     </div>
   );
 }
