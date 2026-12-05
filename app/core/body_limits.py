@@ -115,25 +115,34 @@ class BodySizeLimitMiddleware:
 
         received = 0
         exceeded = False
+        #: Whether the body's last message has arrived. After it there is nothing to
+        #: drain, and asking the server for more waits for the client to hang up --
+        #: while the client waits for this answer, so neither ever moves.
+        finished = False
         replaced = False
 
         async def counted_receive():
-            nonlocal received, exceeded
+            nonlocal received, exceeded, finished
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
+                finished = not message.get("more_body", False)
                 if received > limit:
                     exceeded = True
                     raise _BodyTooLarge
             return message
+
+        async def refuse() -> None:
+            if not finished:
+                await _drain(receive, received, DRAIN_CEILING)
+            await _send_413(send, limit)
 
         async def guarded_send(message):
             nonlocal replaced
             if exceeded:
                 if not replaced:
                     replaced = True
-                    await _drain(receive, received, DRAIN_CEILING)
-                    await _send_413(send, limit)
+                    await refuse()
                 return
             await send(message)
 
@@ -146,5 +155,4 @@ class BodySizeLimitMiddleware:
                 raise
         if exceeded and not replaced:
             replaced = True
-            await _drain(receive, received, DRAIN_CEILING)
-            await _send_413(send, limit)
+            await refuse()
