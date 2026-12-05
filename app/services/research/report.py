@@ -739,7 +739,7 @@ def _comparison(context: ReportContext) -> list[str]:
         if len(table) > 1 or cells[0] != _ANCHOR_DIMENSION:
             lines.extend([f"### {_heading(cells[0])}", ""])
         for name, cell in zip(names, cells[1 : 1 + len(names)], strict=True):
-            lines.append(f"- **{name}** — {cell}")
+            lines.append(_labelled(f"**{name}**", cell))
         lines.append("")
         if with_takeaway:
             lines.extend([f"**Takeaway:** {cells[-1]}", ""])
@@ -1036,8 +1036,25 @@ def _gaps(context: ReportContext) -> list[str]:
             )
         if state.status == TargetStatus.UNRESOLVABLE:
             phrases.append("every route to the original record was unreadable")
-        lines.append(f"- **{target.text}** — {'; '.join(phrases) or 'not established'}.")
+        lines.append(
+            _labelled(f"**{target.text}**", f"{'; '.join(phrases) or 'not established'}.")
+        )
     return lines
+
+
+def _labelled(label: str, text: str) -> str:
+    """A list item that names something, then says something about it.
+
+    ``label`` is already emphasised Markdown. One that ends a sentence of its own (a
+    question) is followed by the text as the next sentence; any other takes a colon.
+    """
+
+    plain = label.strip("*_ ")
+    if plain.endswith(("?", "!", ".")):
+        if text[:1].islower() and not text[1:2].isupper():
+            text = text[:1].upper() + text[1:]
+        return f"- {label} {text}"
+    return f"- {label}: {text}"
 
 
 def _plain_reasons(text: str) -> str:
@@ -1054,7 +1071,7 @@ def _confidence_reasons(context: ReportContext) -> list[str]:
             continue  # Stated in the confidence line itself.
         match = re.fullmatch(r"“(.+?)”: (.+?)\.?", reason)
         if match:
-            lines.append(f"- *{match.group(1)}* — {_plain_reasons(match.group(2))}.")
+            lines.append(_labelled(f"*{match.group(1)}*", f"{_plain_reasons(match.group(2))}."))
         else:
             lines.append(f"- {_plain_reasons(reason)}")
     return lines
@@ -1208,7 +1225,7 @@ def _sources(context: ReportContext) -> list[str]:
         if date := _source_date(source.modified_date or source.published_date):
             details.append(date)
         title = re.sub(r"[\[\]]", "", normalize_ws(source.title or source.host)) or source.host
-        lines.append(f"{number}. [{title}]({_link_url(source.url)}) — {' · '.join(details)}")
+        lines.append(f"{number}. [{title}]({_link_url(source.url)}) · {' · '.join(details)}")
     return lines
 
 

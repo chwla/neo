@@ -46,7 +46,9 @@ const LABEL_FORM = `(?:<em>|_)?\\((${LABELS})\\)(?:</em>|_)?`;
 const CITE_RUN = new RegExp(`(?:\\s*${LABEL_FORM})?\\s*((?:\\[\\d+\\])+)`, "g");
 const LONE_LABEL = new RegExp(`\\s*(?:<em>\\((${LABELS})\\)</em>|_\\((${LABELS})\\)_)`, "g");
 
-const NEW_SOURCE = /^(\d+)\.\s+\[(.+)\]\((\S+)\)\s*(?:—\s*(.*))?$/;
+// Details follow a middle dot; reports written before that used a dash, which any
+// dash character (\p{Pd}) still matches.
+const NEW_SOURCE = /^(\d+)\.\s+\[(.+)\]\((\S+)\)\s*(?:(?:\p{Pd}|·)\s*(.*))?$/u;
 const OLD_SOURCE = /^\[(\d+)\]\s+(.*?)\s+\(([^()]*)\):\s+(\S+)\s*$/;
 
 function hostOf(url) {
@@ -170,7 +172,9 @@ function sectionHtml(body, kind, sources) {
     .replace(/<blockquote>/g, '<blockquote class="rs-callout">');
   if (kind === "comparison") {
     html = html
-      .replace(/<li><strong>([^<]+)<\/strong>\s*—\s*/g, '<li><strong class="rs-cmp-name">$1</strong>')
+      // The name sits on its own line, so whatever followed it (a colon, or a dash in
+      // older reports) goes.
+      .replace(/<li><strong>([^<]+)<\/strong>\s*(?:\p{Pd}|:)?\s*/gu, '<li><strong class="rs-cmp-name">$1</strong>')
       .replace(/<p><strong>Takeaway:<\/strong>\s*/g, '<p class="rs-takeaway"><strong>Takeaway</strong>');
   }
   return html
