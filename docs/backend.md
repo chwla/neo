@@ -414,6 +414,12 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   Seatbelt profile** (`policy.py`), verified immediately before launch (`attest.py`), with
   scrubbed environment (`environment.py`), validated executables (`executables.py`), anchored
   writes (`fs_helper`, `safe_fs`) and process-tree cleanup (`procs.py`).
+- Neo's own Python that runs inside a profile (the attestation probe and the write helper) starts
+  with `-I -S` under an interpreter the profile already allows (`interpreter.py`): the running
+  one, or else the base installation its virtual environment was made from. The helper's two
+  modules are passed to it as source, not imported from the install folder. With data beside
+  the checkout (the default) that folder is the data root, so it is private to every run,
+  `.venv` included. If no allowed interpreter exists, every run is refused.
 - **External agents** (`services/external_agents/`) run Claude Code / Codex-style CLIs as
   executors via `run`, called by the agent worker in place of the internal loop. Components cover
   detection, one-time validation (`validation`, `compat`), preflight, minimal credentials,

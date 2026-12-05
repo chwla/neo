@@ -13,6 +13,11 @@ looked for refusals, and would then break every run.
 
 Cheap enough to do every time (a few tens of milliseconds), and the whole point is
 that it is not cached.
+
+The probe needs only the standard library, so it starts with ``-I -S`` under an
+interpreter the profile already allows (:mod:`interpreter`), which is the same one
+the workspace-write helper uses. ``sys.executable`` was refused outright when Neo's
+virtual environment sat inside its own data folder, the default layout.
 """
 
 from __future__ import annotations
@@ -21,11 +26,11 @@ import json
 import secrets
 import socket
 import subprocess
-import sys
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.services.isolation.interpreter import InterpreterUnavailable, sandbox_python
 from app.services.isolation.policy import RunPolicy
 
 SENTINEL_PREFIX = "NEO-ATTEST-"
@@ -96,8 +101,19 @@ def attest(
     protected: tuple[Path, ...],
     sandbox_exec: str,
     timeout: float = 30.0,
+    python: str | None = None,
 ) -> Attestation:
-    """Run the probe under ``profile_text`` and raise unless every check holds."""
+    """Run the probe under ``profile_text`` and raise unless every check holds.
+
+    ``python`` is the interpreter to probe with; by default the one
+    :func:`~app.services.isolation.interpreter.sandbox_python` chooses for
+    ``protected``.
+    """
+
+    try:
+        interpreter = python or sandbox_python(protected)
+    except InterpreterUnavailable as exc:
+        raise AttestationFailed(f"the isolation self-check could not start: {exc}") from exc
 
     sentinels: list[Path] = []
     must_not_read: dict[str, str] = {}
@@ -145,8 +161,9 @@ def attest(
                 sandbox_exec,
                 "-f",
                 str(with_profile),
-                sys.executable,
+                interpreter,
                 "-I",
+                "-S",
                 "-c",
                 _PROBE,
                 json.dumps(plan),

@@ -15,6 +15,7 @@ from app.core.paths import remove_tree
 from app.core.processes import ProcessTree
 from app.services import isolation
 from app.services.isolation import launch
+from app.services.isolation.interpreter import InterpreterUnavailable, sandbox_python
 
 _LOG = logging.getLogger(__name__)
 
@@ -47,6 +48,31 @@ def _read_limited(stream, limit: int) -> tuple[str, bool]:
     return data.decode("utf-8", errors="replace"), size > limit
 
 
+def _sandboxed_fallback(python: str, note: str) -> tuple[str, str]:
+    """Neo's interpreter if the sandbox can start it, else the base it was made from.
+
+    With Neo's data beside the checkout (the default), its virtual environment is
+    inside protected storage and the sandbox refuses to execute it. The base
+    installation can run tests that need only the standard library, and nothing
+    private has to be opened for it.
+
+    If neither can start, the interpreter is left as it was and the launch's own
+    attestation refuses the run.
+    """
+
+    try:
+        chosen = sandbox_python()
+    except InterpreterUnavailable:
+        return python, note
+    if chosen == python:
+        return python, note
+    return chosen, (
+        "No project virtual environment or python on PATH was found, so the tests ran "
+        "with the Python installation Neo's environment is built on, which has none of "
+        "the project's packages."
+    )
+
+
 def _resolved_argv(command: list[str], cwd: Path, path: str) -> tuple[list[str], str | None]:
     """The argv to start, and a note for the person when ``python`` is not the project's.
 
@@ -65,6 +91,8 @@ def _resolved_argv(command: list[str], cwd: Path, path: str) -> tuple[list[str],
                 "No project virtual environment or python on PATH was found, so the "
                 "tests ran with Neo's own interpreter, which has only Neo's packages."
             )
+            if launch.sandbox_available():
+                python, note = _sandboxed_fallback(python, note)
     try:
         prefix = resolve_program(command[0], cwd, path, python=python)
     except FileNotFoundError as exc:
