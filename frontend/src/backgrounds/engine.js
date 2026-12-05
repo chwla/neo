@@ -150,7 +150,14 @@ export function createEngine(canvas, host, options) {
   let running = false;
   let destroyed = false;
 
-  const wantsStillness = () => Boolean(motionQuery && motionQuery.matches);
+  //: Optional, from `ChatBackground`: whether the render tier asks for a still
+  //: frame (performance.js), and where each frame's interval is reported so the
+  //: tier is measured from this loop rather than a second one. An engine built
+  //: by hand without them behaves exactly as before.
+  const tierIsLight = typeof options.isLight === "function" ? options.isLight : () => false;
+  const onFrameInterval = typeof options.onFrameInterval === "function" ? options.onFrameInterval : null;
+
+  const wantsStillness = () => Boolean(motionQuery && motionQuery.matches) || tierIsLight();
 
   /**
    * Reduce the frame just painted into the diffusion buffer.
@@ -247,7 +254,10 @@ export function createEngine(canvas, host, options) {
     //: `performance.now()` is only guaranteed to match in a plain browser
     //: document -- an embedder is free to hand the callback a different origin,
     //: and a mismatch here reads as one enormous delta on the first frame.
-    if (lastRefresh !== null) budget.refresh(now - lastRefresh);
+    if (lastRefresh !== null) {
+      budget.refresh(now - lastRefresh);
+      onFrameInterval?.(now - lastRefresh, now);
+    }
     lastRefresh = now;
     const since = lastMs === null ? 0 : now - lastMs;
     const period = 1000 / budget.fps;
@@ -402,6 +412,8 @@ export function createEngine(canvas, host, options) {
     else start();
   }
   if (motionQuery) motionQuery.addEventListener("change", onMotionPreferenceChange);
+  const unsubscribeTier =
+    typeof options.subscribeTier === "function" ? options.subscribeTier(onMotionPreferenceChange) : null;
 
   measure();
 
@@ -418,6 +430,7 @@ export function createEngine(canvas, host, options) {
       themeObserver.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
       if (motionQuery) motionQuery.removeEventListener("change", onMotionPreferenceChange);
+      unsubscribeTier?.();
       instance?.destroy?.();
       instance = null;
       // Release GPU backing stores even if a detached DOM node is retained.

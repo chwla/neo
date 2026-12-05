@@ -241,7 +241,7 @@ class CodeIndexService:
 
     def context_for_prompt(self, prompt: str, max_chars: int = 6000) -> str:
         if not _looks_like_codebase_question(prompt):
-            return "No codebase index context requested."
+            return ""
         repos, _ = repo_store.list_repos(limit=20)
         blocks: list[str] = []
         for repo in repos:

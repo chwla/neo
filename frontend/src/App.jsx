@@ -9,6 +9,7 @@ import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
 import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
 import { IDLE, useChatStreams } from "./chatStream.js";
+import { setGenerating, setPerformanceMode } from "./performance.js";
 import BackgroundTurnToast, { shouldNotify } from "./BackgroundTurnToast.jsx";
 import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer } from "./MobileShell.jsx";
 import { registerModal } from "./modalStack.js";
@@ -1918,6 +1919,8 @@ export const ChatComposer = memo(function ChatComposer({
   onCompactConversation,
   compacting = false,
   onComposerReady,
+  //: Focusing the box is a sign a message is coming: read its prompt ahead.
+  onComposerFocus,
 }) {
   const textareaRef = useRef(null);
   //: Where the caret should land once a programmatic edit has been rendered.
@@ -2568,6 +2571,7 @@ export const ChatComposer = memo(function ChatComposer({
               }
               rows={1}
               disabled={disabled}
+              onFocus={onComposerFocus}
               onKeyDown={(event) => {
                 /* Dictation owns both keys while it runs. Escape cancels it rather
                    than blurring the box, and Enter finishes it *without sending* --
@@ -3722,23 +3726,39 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setSelectedLlmId(next.active_id || "");
   }, []);
 
-  // Start as soon as the configured model is known, alongside the remaining
-  // bootstrap requests. Model/mode changes prepare their own prompt prefix.
+  // Ask the backend to read ahead what the next message will send: the open
+  // chat's prompt and history, then the router's. Event driven only -- Neo
+  // opening, a chat opening, a model/mode change, the tab coming back, the
+  // composer being focused -- never on a timer. The backend skips work already
+  // done and never puts it in front of an answer, so repeats are cheap; the
+  // short client-side gap only avoids a request per focus flicker.
+  const lastPrepareRef = useRef({ key: "", at: 0 });
+  // Only a saved chat (an integer id) has history the server can prepare.
+  const preparedChatId = Number.isInteger(activeChat?.id) ? activeChat.id : null;
+  const activeChatEffort = activeChat?.effort || "low";
+  const prepareNextMessage = useCallback((force = false) => {
+    if (!selectedLlmId) return;
+    const key = `${selectedLlmId}|${preparedChatId}|${activeChatEffort}|${memoryEnabled}|${memoryIncognito}`;
+    const now = Date.now();
+    if (!force && lastPrepareRef.current.key === key && now - lastPrepareRef.current.at < 5000) return;
+    lastPrepareRef.current = { key, at: now };
+    api.warmChatModel({
+      effort: activeChatEffort,
+      timezone: browserChatContext().timezone,
+      chat_id: preparedChatId,
+      memory_enabled: memoryEnabled,
+      memory_incognito: memoryIncognito,
+    }).catch(() => {});
+  }, [selectedLlmId, preparedChatId, activeChatEffort, memoryEnabled, memoryIncognito]);
+
+  useEffect(() => { prepareNextMessage(true); }, [prepareNextMessage]);
+  const handleComposerFocus = useCallback(() => prepareNextMessage(), [prepareNextMessage]);
+
   useEffect(() => {
-    if (!selectedLlmId) return undefined;
-    let cancelled = false;
-    let retry;
-    const prepare = () => {
-      api.warmChatModel({
-        effort: activeChat?.effort || "low",
-        timezone: browserChatContext().timezone,
-      }).then((result) => {
-        if (!cancelled && result.status === "busy") retry = setTimeout(prepare, 2000);
-      }).catch(() => {});
-    };
-    prepare();
-    return () => { cancelled = true; clearTimeout(retry); };
-  }, [selectedLlmId, activeChat?.effort]);
+    const onVisible = () => { if (document.visibilityState === "visible") prepareNextMessage(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [prepareNextMessage]);
 
   /**
    * Put a chat's thread on screen, or refresh the one that is there.
@@ -3922,6 +3942,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onTurnEnd: (chatId, event) => turnEndRef.current?.(chatId, event),
   });
   const live = (activeChatId && streams.get(activeChatId)) || IDLE;
+  // Optional downloads (panel code) wait while any reply is being written, so a
+  // model running on this machine is not competing with them (performance.js).
+  useEffect(() => { setGenerating(streams.size > 0 || agentBusy); }, [streams, agentBusy]);
 
   /**
    * Fold a finished turn into the transcript, whichever chat it belonged to.
@@ -5439,6 +5462,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
 
         <ChatComposer
           onComposerReady={handleComposerReady}
+          onComposerFocus={handleComposerFocus}
           voice={voiceStatus}
           dictation={dictation}
           /* Stop is offered whenever something is running, full stop -- a run
@@ -5714,7 +5738,9 @@ export default function App() {
   //: frame and then disappears is the flash-of-the-wrong-theme defect wearing a
   //: worse coat: a palette that corrects itself looks like a load, a menu that
   //: corrects itself looks like the setting did not save.
-  function applyProfileConfig(appearance, sidebar) {
+  function applyProfileConfig(appearance, sidebar, performancePreference) {
+    // Auto, Light or Full: Light and Full also fix how much the page draws.
+    setPerformanceMode(performancePreference?.mode);
     const nextTheme = appearance?.theme || DEFAULT_THEME_ID;
     const nextBackground = appearance?.background || DEFAULT_BACKGROUND_ID;
     setTheme(nextTheme);
@@ -5739,10 +5765,11 @@ export default function App() {
       api.currentAccountProfile().then((data) => data.profile).catch(() => null),
       api.appearanceConfig().catch(() => null),
       api.sidebarNavConfig().catch(() => null),
+      api.performance().catch(() => null),
     ])
-      .then(([nextProfile, appearance, sidebar]) => {
+      .then(([nextProfile, appearance, sidebar, performancePreference]) => {
         setProfile(nextProfile);
-        applyProfileConfig(appearance, sidebar);
+        applyProfileConfig(appearance, sidebar, performancePreference);
       })
       .finally(() => setCheckingSession(false));
   }, []);
@@ -5773,8 +5800,11 @@ export default function App() {
           Promise.all([
             api.appearanceConfig().catch(() => null),
             api.sidebarNavConfig().catch(() => null),
+            api.performance().catch(() => null),
           ])
-            .then(([appearance, sidebar]) => applyProfileConfig(appearance, sidebar))
+            .then(([appearance, sidebar, performancePreference]) => (
+              applyProfileConfig(appearance, sidebar, performancePreference)
+            ))
             .catch(() => { /* stay on the defaults; the next load will try again */ });
         }}
       />

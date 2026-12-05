@@ -299,6 +299,47 @@ Standard. With a GPU or a hosted API, a few minutes.
   It runs through the normal job pipeline (the run appears in Research history) and prints
   status, timings, findings and whether every citation resolves.
 
+### Low-end and CPU-only machines
+
+Neo does the same things on every machine. On a modest one it changes how it spends the
+machine, not what it does. **Settings → General → Performance** offers three choices:
+
+- **Auto** (the default) decides for you. The model counts as Light when Ollama runs it on the
+  processor, or when Neo has measured it reading prompts at under about 150 tokens a second or
+  writing at under 10. Drawing counts as Light when your system asks for reduced motion or
+  transparency, when the moving background cannot keep up, or on a device with four or fewer
+  processor threads. Auto switches the model's tier at most once a day. The status lines
+  under the setting say what Auto decided and why.
+- **Light** and **Full** fix both. Your choice always wins over what Auto would pick.
+
+On Light:
+
+- Background model work (memory extraction, preparing the next turn) waits while a reply is
+  being written, and it gives way within one prompt batch when you send a message.
+- Neo sends a smaller prompt batch, so stopping background work takes seconds rather than
+  most of a minute.
+- Research starts in Quick. Standard and Deep keep their full depth when you pick them.
+- A web answer whose citations could not be checked keeps the answer and lists its sources,
+  rather than spending a whole extra generation rewriting it.
+- The background shows one still frame, the glass panels become plain ones, and panel code
+  is fetched when you open a panel rather than in idle time.
+
+Whatever the tier, on any local model running on the CPU:
+
+- The conversation prompt is laid out so that Ollama can reuse what it has already read.
+  A long conversation only reads the newest exchange each turn.
+- After each reply Neo reads the next turn's fixed text while you type. A short greeting
+  sends only the short core of the instructions.
+- The context size is chosen from the memory your machine has free, and changed rarely,
+  since every change reloads the model. Agent steps size their replies to fit it.
+
+Two things help a low-end machine most:
+
+- Serve the built interface (`cd frontend && npm run build`, then open port 8000) instead of
+  the development server, which recompiles in the browser and costs CPU the model needs.
+- Close other memory-hungry apps. Neo sizes its requests to the memory it finds free, but
+  Ollama keeps its own prompt cache in memory as well.
+
 ### Connecting a Google account
 
 Neo is installed, not hosted, so the OAuth client is yours:

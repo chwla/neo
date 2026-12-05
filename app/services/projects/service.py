@@ -152,10 +152,10 @@ class ProjectContextService:
     def context_for_prompt(self, prompt: str) -> str:
         lowered = prompt.lower()
         if not _looks_project_related(lowered):
-            return "No project context loaded."
+            return ""
         matches = store.context_candidates(lowered, limit=2)
         if not matches:
-            return "No project context loaded."
+            return ""
         blocks: list[str] = []
         service = ProjectsService()
         for project in matches:

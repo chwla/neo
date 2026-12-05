@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import contextvars
 import json
 import logging
-import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -34,7 +32,7 @@ from app.services.agent_core import events as agent_events
 from app.services.agent_core import store as agent_store
 from app.services.agent_core import worker as agent_worker
 from app.services.agent_core.types import EXTERNAL_EXECUTORS, Executor
-from app.services.chat import NeoChatService, chat_prompt_prefix
+from app.services.chat import NeoChatService
 from app.services.disclosure.chat_rows import derived_metadata, joined_rows
 from app.services.disclosure.labels import Label, public, to_json
 from app.services.llm import (
@@ -55,7 +53,6 @@ from app.services.provider_runtime.errors import (
     classify,
     user_message,
 )
-from app.services.provider_runtime.service import ProviderRuntimeService
 from app.services.rules.resolver import RuleResolver
 from app.services.rules.types import RuleResolveRequest
 from app.services.skills import resolver as skills_resolver
@@ -1167,6 +1164,19 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                     return
 
             generation = db.get(ChatGeneration, generation_id)
+            if generation is not None and generation.status == "completed":
+                # The person is reading the reply now: read ahead what their next
+                # message will replay (this exchange included), ahead of extraction.
+                try:
+                    _prepare_chat(
+                        chat.id,
+                        effort=str(generation_options.get("effort") or chat.effort or "low"),
+                        timezone=generation.timezone,
+                        memory_enabled=bool(generation_options.get("memory_enabled", True)),
+                        memory_incognito=bool(generation_options.get("memory_incognito", False)),
+                    )
+                except Exception:  # noqa: BLE001 - preparation is best effort
+                    _GENERATION_LOG.debug("prepare_next_turn_failed", exc_info=True)
             if generation is not None and generation.status == "running":
                 _update_leased_generation(
                     db,
@@ -1780,83 +1790,107 @@ def create_chat(request: ChatCreateRequest, response: Response, store: StoreDepe
     return ChatRead.model_validate(chat)
 
 
-#: When this process last asked each profile's chat model to load.
-_LAST_WARMUP: dict[tuple, float] = {}
-_WARMUP_PENDING: set[tuple] = set()
-_WARMUP_LOCK = Lock()
-#: At most one warm-up request per profile in this window.
-WARMUP_INTERVAL_SECONDS = 60.0
-
-
 class ChatWarmRequest(BaseModel):
     effort: Literal["low", "high"] = "low"
     timezone: str | None = Field(default=None, max_length=80)
+    #: The open chat, whose history the next message replays. None for a new chat.
+    chat_id: int | None = None
+    memory_enabled: bool = True
+    memory_incognito: bool = False
+
+
+def _prepare_chat(
+    chat_id: int | None,
+    *,
+    effort: str,
+    timezone: str | None,
+    memory_enabled: bool = True,
+    memory_incognito: bool = False,
+) -> str:
+    """Queue reading ahead the prompts this chat's next message will send.
+
+    Returns the worker's status. Preparation is best effort: any failure here
+    only means the next message reads its prompt itself, as it always did.
+    """
+
+    from app.services.chat import chat_preparation_items
+    from app.services.provider_runtime import warmup
+
+    settings = get_settings()
+    if not settings.chat_model_warmup:
+        return "disabled"
+    db = SessionLocal()
+    try:
+        chat = db.get(Chat, chat_id) if chat_id is not None else None
+        rule_result = RuleResolver().resolve(
+            RuleResolveRequest(
+                context_type="chat",
+                context_id=str(chat.id) if chat is not None else None,
+                project_id=(
+                    str(chat.project_id)
+                    if chat is not None and chat.project_id is not None
+                    else None
+                ),
+            )
+        )
+        history = (
+            NeoChatService._history_turns(AppStore(db).list_chat_messages(chat.id))
+            if chat is not None
+            else []
+        )
+        reasoning = (effort or (chat.effort if chat is not None else None) or "low") == "high"
+    finally:
+        db.close()
+    memory_active = bool(
+        settings.memory_enabled
+        and not settings.memory_incognito
+        and memory_enabled
+        and not memory_incognito
+    )
+    items = chat_preparation_items(
+        history=history,
+        reasoning=reasoning,
+        timezone=timezone,
+        rule_result=rule_result,
+        memory_active=memory_active,
+        settings=settings,
+    )
+    return warmup.submit(items, route_name=RuleResolver.route_name(rule_result, "chat", "chat"))
 
 
 @router.post("/chat-model/warm", status_code=status.HTTP_202_ACCEPTED)
 def warm_chat_model(payload: ChatWarmRequest | None = None) -> dict[str, str]:
-    """Ask the local chat model to load, so the next message does not pay for it.
+    """Read ahead the prompts the next message will send, so it does not wait for them.
 
-    The browser calls this when a conversation is opened. It returns at once and
-    loads in the background; the runtime decides whether loading is worthwhile.
+    The browser calls this when Neo opens, a chat opens, the tab becomes visible
+    or the composer is focused. It returns at once; the work happens in the
+    background, never in front of an answer, and is skipped when it is already
+    done (``provider_runtime.warmup``).
     """
 
     from app.services.provider_runtime.router import select
-    from app.services.provider_runtime.streaming import all_live
 
     payload = payload or ChatWarmRequest()
     if not get_settings().chat_model_warmup:
         return {"status": "disabled"}
-    if all_live_generation_threads() or all_live():
-        # The answer itself is already preparing the model. Retrying afterwards
-        # would unnecessarily replace its useful conversation cache.
-        return {"status": "in_use"}
     try:
         route = select("chat", "chat")
     except Exception:
         return {"status": "no_route"}
     if route["provider"] != "ollama":
         return {"status": "not_local"}
-    prefix = chat_prompt_prefix(
-        reasoning=payload.effort == "high", carries_workspace=True, timezone=payload.timezone,
-    )
-    # Include the selected model and exact dated/mode-specific prefix. A switch
-    # within the old profile-only cooldown must not leave the new model cold.
-    key = (get_settings().database_url, route["provider_id"], route["model_id"], prefix)
-    with _WARMUP_LOCK:
-        if key in _WARMUP_PENDING:
-            return {"status": "started"}
-        if _WARMUP_PENDING:
-            return {"status": "busy"}
-        if time.monotonic() - _LAST_WARMUP.get(key, 0.0) < WARMUP_INTERVAL_SECONDS:
-            return {"status": "recent"}
-        _WARMUP_PENDING.add(key)
-    context = contextvars.copy_context()
-
-    def run() -> None:
-        try:
-            result = ProviderRuntimeService(initialize=False).warm(
-                "chat", prefix=prefix, reasoning=payload.effort == "high",
-            )
-            if result.get("status") == "warmed":
-                with _WARMUP_LOCK:
-                    _LAST_WARMUP[key] = time.monotonic()
-            _CHAT_LOG.info("chat_model_warmup %s", result)
-        except Exception:  # pragma: no cover - warming is best effort
-            _CHAT_LOG.debug("chat_model_warmup_failed", exc_info=True)
-        finally:
-            with _WARMUP_LOCK:
-                _WARMUP_PENDING.discard(key)
-
     try:
-        threading.Thread(
-            target=lambda: context.run(run), name="chat-model-warmup", daemon=True,
-        ).start()
-    except Exception:
-        with _WARMUP_LOCK:
-            _WARMUP_PENDING.discard(key)
-        raise
-    return {"status": "started"}
+        queued = _prepare_chat(
+            payload.chat_id,
+            effort=payload.effort,
+            timezone=payload.timezone,
+            memory_enabled=payload.memory_enabled,
+            memory_incognito=payload.memory_incognito,
+        )
+    except Exception:  # noqa: BLE001 - preparation is best effort
+        _CHAT_LOG.debug("chat_model_warmup_plan_failed", exc_info=True)
+        return {"status": "failed"}
+    return {"status": "started" if queued == "queued" else queued}
 
 
 @router.get("/chats/{chat_id}", response_model=ChatThreadRead)

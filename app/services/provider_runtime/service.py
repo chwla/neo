@@ -20,7 +20,7 @@ from app.services.llm import (
     ollama_loaded_model_names,
 )
 from app.services.llm_registry.providers import build_client
-from app.services.provider_runtime import pace, store
+from app.services.provider_runtime import memory_budget, pace, scheduler, store
 from app.services.provider_runtime.budget import (
     DEFAULT_CONTEXT_WINDOW,
     context_check,
@@ -160,6 +160,86 @@ def _reuse_loaded_context(provider: dict, model: dict, needed: int) -> int:
     return loaded_context
 
 
+def _request_context(provider: dict, model: dict, needed: int) -> tuple[int, str]:
+    """The context size to request, and why.
+
+    A local model running on the CPU is sized against this machine's memory
+    (``memory_budget``): it reuses what is loaded, loads once with room to grow
+    when memory allows, and shrinks only under sustained pressure. Every other
+    engine keeps the loaded size when it is larger, as before.
+    """
+
+    base_url = str(provider.get("base_url") or "")
+    name = str(model.get("model_name") or "")
+    if (
+        provider.get("provider_type") == "ollama"
+        and base_url
+        and name
+        and str(getattr(get_settings(), "ollama_context_reuse", "on")).lower() != "off"
+    ):
+        try:
+            from app.services import performance
+
+            if performance.placement(base_url, name) == "cpu":
+                return memory_budget.choose_context(
+                    base_url,
+                    name,
+                    needed=needed,
+                    window=int(model.get("context_window") or DEFAULT_CONTEXT_WINDOW),
+                    loaded=ollama_loaded_model(base_url, name),
+                    placement="cpu",
+                )
+        except Exception:  # noqa: BLE001 - sizing falls back to the plain rule
+            _LOG.debug("context_budget_unavailable", exc_info=True)
+    return _reuse_loaded_context(provider, model, needed), "reuse_or_needed"
+
+
+def _num_batch_for(provider: dict, model: dict) -> int | None:
+    if provider.get("provider_type") != "ollama":
+        return None
+    try:
+        from app.services.performance import pinned_num_batch
+
+        return pinned_num_batch(provider.get("base_url"), model.get("model_name"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _observe(provider: dict, model: dict, usage: dict | None) -> None:
+    """Feed a completed request's own timings to the performance tier."""
+
+    if provider.get("provider_type") != "ollama" or not usage:
+        return
+    from app.services.performance import record_sample
+
+    record_sample(str(provider.get("base_url") or ""), str(model.get("model_name") or ""), usage)
+
+
+def _allocation_failure(exc: BaseException) -> bool:
+    """Whether the engine refused to load because memory ran out."""
+
+    text = str(exc).lower()
+    return "memory" in text and any(
+        phrase in text
+        for phrase in ("requires more system memory", "out of memory", "unable to allocate",
+                       "failed to allocate", "insufficient memory", "cannot allocate")
+    )
+
+
+def _timing_metadata(usage: dict | None, latency_ms: int | None) -> dict[str, int]:
+    """Where a request's wall time went, from the provider's own timings.
+
+    ``other_ms`` is the time the provider did not account for: waiting in its
+    queue behind another request, plus transport. It is how background work
+    holding up a foreground request shows up in the request log.
+    """
+
+    if not usage or latency_ms is None:
+        return {}
+    accounted = sum(int(usage.get(key) or 0) for key in ("load_ms", "prefill_ms", "decode_ms"))
+    return {"other_ms": max(0, int(latency_ms) - accounted)} if accounted else {}
+
+
 class ProviderRuntimeService:
     def __init__(self, *, initialize: bool = True, disable_thinking: bool = False) -> None:
         if initialize:
@@ -261,6 +341,46 @@ class ProviderRuntimeService:
         should_stop: Callable[[], bool] | None = None,
     ) -> RuntimeResult:
         route = select(request_type, route_name)
+        provider_record = route["provider_record"]
+        # Every call made through the runtime is one somebody is waiting for:
+        # while it runs, background work on the same local engine yields to it.
+        engine = (
+            provider_record.get("base_url")
+            if provider_record.get("provider_type") == "ollama"
+            else None
+        )
+        with scheduler.foreground(engine, messages):
+            return self._run_route(
+                route,
+                request_type,
+                messages,
+                max_tokens,
+                metadata,
+                stream,
+                existing_id=existing_id,
+                cancelled=cancelled,
+                tools=tools,
+                timeout=timeout,
+                json_schema=json_schema,
+                should_stop=should_stop,
+            )
+
+    def _run_route(
+        self,
+        route,
+        request_type,
+        messages,
+        max_tokens,
+        metadata,
+        stream: bool,
+        *,
+        existing_id: str | None = None,
+        cancelled=None,
+        tools: list[dict[str, Any]] | None = None,
+        timeout: int | None = None,
+        json_schema: dict[str, Any] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> RuntimeResult:
         estimates = estimate_tokens(messages, max_tokens)
         # An output limit is a ceiling. When the prompt fits but prompt plus limit
         # would not, lower the limit to what the model's window can hold instead
@@ -352,17 +472,22 @@ class ProviderRuntimeService:
                 break
             # What has already reached the person in this attempt; read in the handler below.
             partial = ""
+            num_ctx = needed_ctx = 0
             try:
                 # The fallback model has its own window, so size the request against the
                 # model actually about to serve it rather than reusing the primary's.
-                num_ctx = _reuse_loaded_context(
-                    provider,
-                    model,
-                    fit_context(
-                        budget["required_tokens"],
-                        model.get("context_window") or DEFAULT_CONTEXT_WINDOW,
-                    ),
+                needed_ctx = fit_context(
+                    budget["required_tokens"],
+                    model.get("context_window") or DEFAULT_CONTEXT_WINDOW,
                 )
+                num_ctx, context_reason = _request_context(provider, model, needed_ctx)
+                safe_metadata = {
+                    **safe_metadata,
+                    "num_ctx": num_ctx,
+                    "num_ctx_reason": context_reason,
+                    "num_batch": _num_batch_for(provider, model),
+                }
+                store.update_request(request["id"], metadata=safe_metadata)
                 # The provider's limit, or the caller's when it asked for longer -- or, on a
                 # machine measured to run this model slowly, as long as this request needs.
                 # Retries below reuse it: a call that ran out of time is never retried with less.
@@ -434,6 +559,7 @@ class ProviderRuntimeService:
                     thinking = result.thinking or ""
                     usage = _result_usage(result)
                     finish_reason = result.finish_reason
+                _observe(provider, model, usage)
                 store.record_rate(
                     route["route_name"],
                     provider["provider_type"],
@@ -504,10 +630,22 @@ class ProviderRuntimeService:
                         detail=detail,
                     )
                 failure = exc
-                while retryable(failure) and attempts < MAX_RETRIES:
+                # The engine could not allocate the context it was asked for. When
+                # that was more than the request needs (room to grow), retry once at
+                # what it needs; either way nothing grows for a while.
+                memory_retry = False
+                if provider.get("provider_type") == "ollama" and _allocation_failure(exc):
+                    memory_budget.note_allocation_failure(
+                        str(provider.get("base_url") or ""), str(model.get("model_name") or "")
+                    )
+                    if num_ctx > needed_ctx > 0:
+                        num_ctx, memory_retry = needed_ctx, True
+                while (memory_retry or retryable(failure)) and attempts < MAX_RETRIES:
                     if should_stop is not None and should_stop():
                         break
-                    time.sleep(backoff_ms(attempts) / 1000)
+                    if not memory_retry:
+                        time.sleep(backoff_ms(attempts) / 1000)
+                    memory_retry = False
                     attempts += 1
                     try:
                         client = build_client(
@@ -521,6 +659,7 @@ class ProviderRuntimeService:
                         result = _chat(
                             client, messages, max_tokens, tools, metadata, json_schema, should_stop
                         )
+                        _observe(provider, model, _result_usage(result))
                         return self._finish(
                             request["id"],
                             "completed",
@@ -615,6 +754,7 @@ class ProviderRuntimeService:
             metadata["thinking"] = safe_stream_text(thinking)
         if finish_reason:
             metadata["finish_reason"] = finish_reason
+        metadata.update(_timing_metadata(usage, latency))
         store.update_request(
             request_id,
             status=status,

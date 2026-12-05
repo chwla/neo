@@ -313,6 +313,19 @@ JSON: {"q":"<maker> latest <things> <current year>","q2":"<maker> upcoming <thin
 _PLAN_JSON = re.compile(r"\{\s*\"q\".*?\}", re.DOTALL)
 
 
+def query_plan_system_prompt(today: str) -> str:
+    """The planner's system prompt for a date; shared with prompt preparation."""
+
+    return (
+        _QUERY_PLAN_SYSTEM_PROMPT
+        + f"\nToday's date is {today}, so the current year is {today[:4]}. "
+        "Resolve words like today, this week and this year relative to "
+        "this date. Your own memory of recent events stops earlier, so "
+        "never put a year you remember as the latest into q; use the "
+        "current year.\n"
+    )
+
+
 class SearchPlan(BaseModel):
     """How one user turn should be searched for."""
 
@@ -438,14 +451,7 @@ class QueryPlanner:
                     LLMMessage(
                         role="system",
                         source_label=public("builtin:search_query_planner"),
-                        content=(
-                            _QUERY_PLAN_SYSTEM_PROMPT
-                            + f"\nToday's date is {today}, so the current year is {today[:4]}. "
-                            "Resolve words like today, this week and this year relative to "
-                            "this date. Your own memory of recent events stops earlier, so "
-                            "never put a year you remember as the latest into q; use the "
-                            "current year.\n"
-                        ),
+                        content=query_plan_system_prompt(today),
                     ),
                     LLMMessage(
                         role="user", content=user_content, source_label=label_of(source_label),

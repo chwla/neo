@@ -240,7 +240,7 @@ class WorkspaceFilesService:
         if not re.search(
             r"\b(file|code|readme|source|config|\.py|\.js|\.ts|\.md|\.json|\.ya?ml)\b", lowered
         ):
-            return "No file context loaded."
+            return ""
         items, _ = store.list_files(limit=100)
         words = {
             word

@@ -32,6 +32,9 @@ import { memo, useEffect, useRef } from "react";
 import { effectById } from "./backgrounds/effects.js";
 import { intensityById } from "./backgrounds/index.js";
 import { createEngine } from "./backgrounds/engine.js";
+import { noteFrameInterval, renderTier, subscribeRenderTier } from "./performance.js";
+
+const isLight = () => renderTier() === "light";
 
 function ChatBackground({ background, intensity }) {
   const hostRef = useRef(null);
@@ -45,6 +48,11 @@ function ChatBackground({ background, intensity }) {
       effect,
       intensity: intensityById(intensity),
       bloom: bloomRef.current,
+      // The render tier (performance.js): Light stills the field, and the loop
+      // reports its frame intervals so Auto can tell a device that cannot keep up.
+      isLight,
+      subscribeTier: subscribeRenderTier,
+      onFrameInterval: noteFrameInterval,
     });
     //: The cleanup is the whole contract with StrictMode, which mounts this
     //: twice in development. It also runs on every change of effect or

@@ -464,8 +464,9 @@ html { --neo-press: opacity(.75); }
   .project-folder-new-chat, .projects-danger-btn, .projects-item, .projects-new-btn,
   .reminder-toast-dismiss, .repo-file-list button, .repos-list button, .research-back,
   .research-start-btn, .row-actions-menu button, .row-actions-trigger, .rs-btn, .rs-depth,
-  .rs-error button, .rs-evidence figcaption a, .rs-histrow, .rs-notice button, .rs-rail-clear,
-  .rs-rail-confirm button, .rs-source, .rs-tab, .rs-toggle, .rs-cite, .rs-conf, .rs-srccard,
+  .rs-error button, .rs-evidence figcaption a, .rs-histrow, .rs-histrow-delete, .rs-notice button,
+  .rs-plan-remove, .rs-rail-clear, .rs-rail-confirm button, .rs-source, .rs-tab, .rs-toggle,
+  .rs-cite, a.rs-cite-src, .rs-conf, a.rs-srccard,
   .set-nav-item, .set-row, .stg-switch,
   .settings-actions button,
   .settings-dialog :not(.dialog-title-row):not(.modal-header) > button, .settings-link,
@@ -480,7 +481,8 @@ html { --neo-press: opacity(.75); }
    browser without :has() drops just this one. */
 :is(
   .agent-executor-note > summary, .cmp-detail-more > summary, .cmp-fold > summary,
-  .open-folder-manual summary, .project-folder summary, .skills-options summary
+  .open-folder-manual summary, .project-folder summary, .rs-about > summary,
+  .skills-options summary
 ):active:not(:has(:is(button, a[href], summary):active)) { filter: var(--neo-press); }
 h1, h2, h3, h4, p { margin-top: 0; }
 
@@ -6174,6 +6176,29 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
    pane carries most of the paper itself; the field still shows through. */
 [data-theme="paper"][data-chat-bg] .settings-dialog {
   background: color-mix(in srgb, var(--neo-bg) 80%, transparent);
+}
+
+/* Light rendering (`performance.js`): the field is one still frame and each
+   glass pane becomes a plain tinted one. A `backdrop-filter` re-runs whenever
+   what is beneath it changes -- the transcript scrolling under the composer,
+   anything moving behind the settings pane -- and that pass is what a weak GPU,
+   or a CPU busy running the model, can least afford. The tints rise so text
+   keeps the contrast the blur used to give it. Nothing else changes. */
+[data-render="light"][data-chat-bg] .neo-sidebar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--neo-sidebar) 92%, transparent);
+}
+[data-render="light"][data-chat-bg] .chat-input-shell {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--neo-bg) 92%, transparent);
+}
+[data-render="light"][data-chat-bg] .settings-dialog,
+[data-theme="paper"][data-render="light"][data-chat-bg] .settings-dialog {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--neo-bg) 94%, transparent);
 }
 
 /* Everything inside is a sub-surface, not a pane: tint and edge, no filter of

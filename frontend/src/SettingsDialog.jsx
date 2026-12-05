@@ -30,6 +30,7 @@ import { Modal } from "./App.jsx";
 import { api } from "./api.js";
 import { NOTIFY_STORAGE_KEY, notificationsEnabled } from "./BackgroundTurnToast.jsx";
 import { lazyPanel } from "./lazyPanel.jsx";
+import { renderStatus, setPerformanceMode, subscribeRenderTier } from "./performance.js";
 import { createSetWriter } from "./setWriter.js";
 import WorkspaceIcon from "./WorkspaceIcon.jsx";
 
@@ -51,7 +52,7 @@ export const SETTINGS_SECTIONS = [
     id: "general",
     title: "General",
     icon: "globe",
-    description: "How Neo searches the web, and how it tells you a chat has finished.",
+    description: "How Neo searches the web, how it tells you a chat has finished, and how hard it works your computer.",
     preload: [],
   },
   {
@@ -659,6 +660,128 @@ function NotificationsSetting() {
   );
 }
 
+// -- General: performance ----------------------------------------------------
+
+const PERFORMANCE_CHOICES = [
+  { id: "auto", label: "Auto" },
+  { id: "light", label: "Light" },
+  { id: "full", label: "Full" },
+];
+
+const tierName = (tier) => (tier === "light" ? "Light" : "Full");
+
+function rate(value) {
+  return Number.isFinite(value) ? Math.round(value) : null;
+}
+
+/** What the model's tier rests on, in a sentence. Exported for tests. */
+export function modelTierText(inference) {
+  if (!inference) return "";
+  const model = inference.model || "the chat model";
+  const name = tierName(inference.tier);
+  const reading = rate(inference.cold_prefill_tps);
+  const writing = rate(inference.decode_tps);
+  const measured = reading !== null && writing !== null
+    ? ` It reads about ${reading} and writes about ${writing} tokens a second here.`
+    : "";
+  switch (inference.reason) {
+    case "chosen":
+      return `Model: ${name}, as chosen.`;
+    case "no_model":
+      return "Model: no chat model is set up yet.";
+    case "remote_provider":
+      return `Model: Full. ${model} runs on its provider's servers, not on this computer.`;
+    case "measured_slow":
+      return `Model: Light, measured.${measured}`;
+    case "measured_fast":
+      return `Model: Full, measured.${measured}`;
+    case "cpu_engine":
+      return `Model: Light. ${model} runs on this computer's processor. Neo measures it as you chat.`;
+    case "hybrid_engine":
+      return `Model: Light. ${model} runs partly on this computer's processor. Neo measures it as you chat.`;
+    case "gpu_engine":
+      return `Model: Full. ${model} runs on the graphics processor.`;
+    default:
+      return `Model: ${name}. Neo has not measured ${model} yet.`;
+  }
+}
+
+const RENDER_REASONS = {
+  chosen: "as chosen",
+  reduced_motion: "your system asks for reduced motion",
+  reduced_transparency: "your system asks for reduced transparency",
+  slow_frames: "the moving background could not keep up on this device",
+  few_threads: "this device has few processor threads",
+  default: "",
+};
+
+/** What the drawing tier rests on, in a sentence. Exported for tests. */
+export function renderTierText(render) {
+  if (!render) return "";
+  const why = RENDER_REASONS[render.reason] || "";
+  return `Drawing: ${tierName(render.tier)}${why ? `, ${why}` : ""}.`;
+}
+
+/**
+ * Auto, Light or Full for both the model and the drawing.
+ *
+ * Light keeps everything Neo does; it changes how Neo spends a modest
+ * computer: the model gets the machine first, background work waits, Research
+ * starts in Quick, and the background holds still. Auto decides each half on
+ * its own, from measurements, and the status lines say what it decided.
+ */
+function PerformanceSetting() {
+  const [inference, setInference] = useState(null);
+  const [render, setRender] = useState(() => renderStatus());
+  const [mode, setMode, error] = useSavedValue(
+    () => api.performance().then((state) => {
+      setInference(state.inference || null);
+      return state.mode;
+    }),
+    (next) => api.updatePerformance(next).then((state) => {
+      setPerformanceMode(state.mode);
+      setInference(state.inference || null);
+      setRender(renderStatus());
+      return state.mode;
+    }),
+    "Could not save that. It is back to the last saved choice.",
+  );
+
+  useEffect(() => subscribeRenderTier(() => setRender(renderStatus())), []);
+
+  return (
+    <>
+      <SettingRow
+        title="Performance"
+        htmlFor="stg-performance"
+        control={(
+          <select
+            id="stg-performance"
+            className="stg-select stg-select-narrow"
+            value={mode ?? ""}
+            disabled={mode === undefined}
+            onChange={(event) => setMode(event.target.value)}
+          >
+            {mode === undefined ? <option value="">…</option> : null}
+            {PERFORMANCE_CHOICES.map((choice) => (
+              <option key={choice.id} value={choice.id}>{choice.label}</option>
+            ))}
+          </select>
+        )}
+      >
+        <p>
+          Light keeps Neo quick on a modest computer without turning anything off: the model gets
+          the machine first, background work waits for a quiet moment, Research starts in Quick,
+          and the background holds still. Auto measures this computer and decides for you.
+        </p>
+        {inference ? <p className="stg-note">{modelTierText(inference)}</p> : null}
+        <p className="stg-note">{renderTierText(render)}</p>
+      </SettingRow>
+      {error ? <p className="neo-error" role="alert">{error}</p> : null}
+    </>
+  );
+}
+
 function GeneralSection({ profile }) {
   return (
     <>
@@ -667,6 +790,9 @@ function GeneralSection({ profile }) {
       </Group>
       <Group title="Notifications">
         <NotificationsSetting />
+      </Group>
+      <Group title="Performance">
+        <PerformanceSetting />
       </Group>
     </>
   );

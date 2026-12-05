@@ -30,7 +30,16 @@ from typing import Any
 from app.services.agent_core import events, journal, permissions, store
 from app.services.agent_core.approvals import arguments_hash
 from app.services.agent_core.completion import CompletionAdjudicator, evidence_verdict
-from app.services.agent_core.context import context_budget, fit
+from app.services.agent_core.context import (
+    MIN_AGENT_CONTEXT,
+    MIN_STEP_OUTPUT,
+    OUTPUT_MARGIN,
+    context_budget,
+    estimate_tokens,
+    fit,
+    schema_tokens,
+    step_output_tokens,
+)
 from app.services.agent_core.permissions import PermissionResolver
 from app.services.agent_core.prompt import build_environment, build_system_prompt
 from app.services.agent_core.tool_protocol import (
@@ -83,6 +92,19 @@ def _to_llm_messages(rows: list[dict]) -> list[LLMMessage]:
     ]
 
 
+#: Consecutive cut-off replies nudged on before the run stops honestly.
+MAX_CONTINUATIONS = 3
+
+_CONTINUE_PROMPT = (
+    "Your previous reply was cut off before it finished. "
+    "Continue from where you stopped, and call the tool you "
+    "were about to use rather than describing it."
+)
+
+#: The transcript keeps at least this much room even when memory is very short.
+_MIN_TRANSCRIPT_TOKENS = 1024
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -91,12 +113,17 @@ class AgentLoop:
         registry: ToolRegistry | None = None,
         adjudicator: CompletionAdjudicator | None = None,
         context_window: int | None = None,
+        memory_limited: bool = False,
     ) -> None:
         self.llm_factory = llm_factory
         self.registry = registry or ToolRegistry()
         self.adjudicator = adjudicator or CompletionAdjudicator(llm_factory)
         self.resolver = PermissionResolver()
         self.context_window = context_window
+        # True when ``context_window`` is what this machine's memory can hold
+        # rather than the model's own window: each step's reply ceiling is then
+        # fitted to what the window has left.
+        self.memory_limited = bool(memory_limited and context_window)
 
     # --- persistence helpers -------------------------------------------------
 
@@ -208,6 +235,7 @@ class AgentLoop:
             self._mark_initial_context(session, history)
             store.update_session(session_id, {"status": "running", "started_at": store.now_iso()})
             self._emit(session_id, events.RUN_STARTED, {"objective": session.objective})
+            self._warn_if_window_small(session_id)
             self._seed_transcript(session, history)
         else:
             if not (store.get_session(session_id) or {}).get("egress_marked"):
@@ -289,17 +317,23 @@ class AgentLoop:
                 if turn.truncated:
                     # The reply hit the token ceiling mid-thought. That is not the
                     # model deciding it is finished, so adjudicating here would end
-                    # the run in the middle of the work. Prompt it to carry on; the
-                    # iteration budget still bounds this.
+                    # the run in the middle of the work. Prompt it to carry on, but
+                    # not forever: a model that keeps running out of room is not
+                    # converging, and every retry is a full step.
+                    if self._consecutive_continuations(session_id) >= MAX_CONTINUATIONS:
+                        return self._finish(
+                            self._session(session_id),
+                            "failed",
+                            f"The model's reply was cut off {MAX_CONTINUATIONS + 1} times "
+                            "in a row at its output limit, so the run stopped instead of "
+                            "retrying again. Nothing from the cut-off replies was run. "
+                            "Splitting the task into smaller steps usually helps.",
+                        )
                     store.append_message(
                         session_id,
                         {
                             "role": "user",
-                            "content": (
-                                "Your previous reply was cut off before it finished. "
-                                "Continue from where you stopped, and call the tool you "
-                                "were about to use rather than describing it."
-                            ),
+                            "content": _CONTINUE_PROMPT,
                             "source_label": public("builtin:continue_prompt"),
                         },
                     )
@@ -514,7 +548,47 @@ class AgentLoop:
             disabled=frozenset(session.disabled_tools),
             skills=session.skills,
         )
-        return request_tool_calls(self.llm_factory(), fit(messages, budget), schemas)
+        if not self.memory_limited:
+            return request_tool_calls(self.llm_factory(), fit(messages, budget), schemas)
+        # The window is what memory allows, so the schemas and a minimum reply
+        # have to fit beside the transcript, not on top of it.
+        tools = schema_tokens(schemas)
+        reserve = tools + MIN_STEP_OUTPUT + OUTPUT_MARGIN
+        budget = max(_MIN_TRANSCRIPT_TOKENS, min(budget, self.context_window - reserve))
+        fitted = fit(messages, budget)
+        ceiling = step_output_tokens(self.context_window, estimate_tokens(fitted) + tools)
+        return request_tool_calls(self.llm_factory(), fitted, schemas, num_predict=ceiling)
+
+    def _warn_if_window_small(self, session_id: str) -> None:
+        if not self.memory_limited or self.context_window >= MIN_AGENT_CONTEXT:
+            return
+        self._emit(
+            session_id,
+            events.CHUNK,
+            {
+                "content": (
+                    f"Note from Neo: this machine has free memory for about "
+                    f"{self.context_window:,} tokens of model context, less than the "
+                    f"{MIN_AGENT_CONTEXT:,} a long agent run needs. Earlier steps will be "
+                    "shortened sooner, and long replies may be cut off and continued. "
+                    "Closing other apps or choosing a smaller model gives it more room."
+                ),
+            },
+        )
+
+    @staticmethod
+    def _consecutive_continuations(session_id: str) -> int:
+        """How many cut-off replies in a row have already been nudged on."""
+
+        count = 0
+        for row in reversed(store.list_messages(session_id)):
+            if row["role"] == "user" and (row.get("content") or "") == _CONTINUE_PROMPT:
+                count += 1
+            elif row["role"] == "assistant" and not row.get("tool_calls"):
+                continue
+            else:
+                break
+        return count
 
     # --- tool execution ------------------------------------------------------
 

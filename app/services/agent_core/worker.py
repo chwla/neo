@@ -199,27 +199,61 @@ def release_slot(session_id: str) -> None:
 
 
 def default_loop_factory() -> AgentLoop:
+    from app.services.agent_core.context import MAX_STEP_OUTPUT
     from app.services.llm import get_llm_client
 
     def llm() -> object:
         # Generous: a single write_file call carries the whole file body as an
-        # argument, and a truncated turn costs an extra round trip to recover.
-        return get_llm_client(num_predict=8192, timeout=900, route_name="agent")
+        # argument, and a truncated turn costs an extra round trip to recover. A
+        # memory-limited engine gets a smaller ceiling per step (AgentLoop._think).
+        return get_llm_client(num_predict=MAX_STEP_OUTPUT, timeout=900, route_name="agent")
 
     def completion_client() -> object:
         return get_llm_client(num_predict=400, timeout=60, route_name="agent")
 
+    window, memory_limited = _context_window()
     return AgentLoop(
         llm_factory=llm,
         adjudicator=CompletionAdjudicator(completion_client),
-        context_window=_context_window(),
+        context_window=window,
+        memory_limited=memory_limited,
     )
 
 
-def _context_window() -> int | None:
+def _context_window() -> tuple[int | None, bool]:
+    """The window an agent run can use, and whether memory is what limits it.
+
+    A local model on the CPU shares this machine's RAM with everything else, so
+    its usable window is what memory can hold (``memory_budget``), not the
+    model's native window. Every other engine keeps the native window.
+    """
+
     try:
         from app.services.provider_runtime.router import select
 
-        return (select("chat", "agent").get("model_record") or {}).get("context_window")
+        route = select("chat", "agent")
     except Exception:
-        return None
+        return None, False
+    record = route.get("model_record") or {}
+    native = record.get("context_window")
+    provider = route.get("provider_record") or {}
+    base_url = str(provider.get("base_url") or "")
+    model = str(record.get("model_name") or "")
+    if provider.get("provider_type") != "ollama" or not base_url or not model:
+        return native, False
+    try:
+        from app.services import performance
+        from app.services.llm import ollama_loaded_model
+        from app.services.provider_runtime import memory_budget
+
+        if performance.placement(base_url, model) != "cpu":
+            return native, False
+        safe = memory_budget.safe_context(
+            base_url, model, loaded=ollama_loaded_model(base_url, model)
+        )
+    except Exception:  # noqa: BLE001 - sizing falls back to the native window
+        _LOG.debug("agent_context_budget_unavailable", exc_info=True)
+        return native, False
+    if not safe or (native and safe >= native):
+        return native, False
+    return safe, True

@@ -47,6 +47,24 @@ MAX_CALL_SECONDS = 6 * 3600
 #: searches, pages, steps); time only has to stop a run that has stopped making progress, and
 #: someone who chose a large model on a slow machine chose accuracy over speed.
 MAX_RUN_SECONDS = 24 * 3600
+#: A request that spent this long loading the model started with nothing cached.
+COLD_LOAD_MS = 500
+
+
+def _prefill_rate(cold: list[float], any_start: list[float]) -> float | None:
+    """How fast a prompt is read when nothing of it is cached.
+
+    Ollama reports every prompt token as evaluated even when most were reused from
+    its cache (898 tokens in 0.37 s), so the plain median of prompt/prefill time
+    rises as caching works better -- and a faster-looking machine gets shorter
+    limits exactly when a cold prompt would still take as long as ever. Requests
+    made right after a model load had nothing cached, so their median is the real
+    rate. Without any, the slowest rate seen is the closest to a cold read.
+    """
+
+    if cold:
+        return statistics.median(cold)
+    return min(any_start) if any_start else None
 
 
 @dataclass(frozen=True)
@@ -57,7 +75,7 @@ class ModelPace:
     samples: int
     #: Generated tokens per second, from the provider's own decode timing.
     decode_tps: float | None
-    #: Prompt tokens processed per second.
+    #: Prompt tokens read per second from a cold start (see ``_prefill_rate``).
     prefill_tps: float | None
     #: Seconds spent loading the model into memory, when a request had to.
     load_seconds: float
@@ -115,7 +133,7 @@ def _measure(model: str, route: str, rows: list[sqlite3.Row]) -> ModelPace | Non
     chosen = own if len(own) >= MIN_SAMPLES else rows[:SAMPLE_SIZE]
     if len(chosen) < MIN_SAMPLES:
         return None
-    decode, prefill, load, wall = [], [], [], []
+    decode, prefill, cold, load, wall = [], [], [], [], []
     for row in chosen:
         wall.append(row["latency_ms"] / 1000)
         try:
@@ -128,12 +146,14 @@ def _measure(model: str, route: str, rows: list[sqlite3.Row]) -> ModelPace | Non
         prompt, prefill_ms = usage.get("prompt_tokens"), usage.get("prefill_ms")
         if isinstance(prompt, int) and prompt > 0 and prefill_ms:
             prefill.append(prompt / (prefill_ms / 1000))
+            if (usage.get("load_ms") or 0) >= COLD_LOAD_MS:
+                cold.append(prefill[-1])
         load.append((usage.get("load_ms") or 0) / 1000)
     return ModelPace(
         model=model,
         samples=len(chosen),
         decode_tps=statistics.median(decode) if decode else None,
-        prefill_tps=statistics.median(prefill) if prefill else None,
+        prefill_tps=_prefill_rate(cold, prefill),
         load_seconds=statistics.median(load) if load else 0.0,
         call_seconds=statistics.median(wall),
         route_samples=len(own) if chosen is own else 0,

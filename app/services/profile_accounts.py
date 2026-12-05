@@ -1229,11 +1229,14 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
             initialize_task_tables,
             initialize_calendar_tables,
             initialize_agent_core_tables,
-            # Every profile has its own database, so the startup call in main.py
-            # only ever reached the base one: a restart left each profile's
-            # interrupted runs showing as in progress for good. This runs once per
-            # profile per process, which is exactly once per restart, and only
-            # fails rows whose heartbeat has gone stale -- a live worker keeps its run.
+            # Every profile has its own database, so a startup call that reached
+            # only the base one left each profile's interrupted runs showing as in
+            # progress for good. This runs once per profile per process, before any
+            # of the profile's runs can start here, and this process holds the data
+            # directory's lock (server_lock) -- so every run it finds 'running'
+            # belongs to a process that has gone, and is marked interrupted. While
+            # the server runs, the lease sweep (agent_core.recovery) settles a run
+            # whose worker stopped heartbeating and spares a live one.
             recover_interrupted_sessions,
             initialize_bundle_tables,
             initialize_agent_framework_tables,

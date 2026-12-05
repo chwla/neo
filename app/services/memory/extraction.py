@@ -75,6 +75,27 @@ def _extraction_num_ctx(endpoint: str, model: str, payload: dict[str, Any]) -> i
     return needed
 
 
+def _extraction_num_batch(endpoint: str, model: str) -> int | None:
+    """The prompt batch chat requests send to this model, so extraction matches it.
+
+    A different batch size reloads the model, exactly like a different context
+    size, and the user's next message would pay for that reload. Read from what
+    chat already learned, never by probing the engine from here.
+    """
+
+    try:
+        from app.services.performance import known_num_batch
+
+        root = endpoint.rstrip("/")
+        for suffix in ("/api/chat", "/api/generate"):
+            if root.endswith(suffix):
+                root = root[: -len(suffix)]
+                break
+        return known_num_batch(root, model)
+    except Exception:  # noqa: BLE001 - a tuning option never fails extraction
+        return None
+
+
 def _extraction_keep_alive() -> str:
     """How long extraction asks Ollama to keep the model resident.
 
@@ -296,10 +317,17 @@ class StdlibJsonHttpTransport:
             kwargs["context"] = ssl.create_default_context()
         connection = connection_type(**kwargs)
         stage = "connect"
+        # Background extraction yields to foreground work: the scheduler cancels it
+        # by shutting this socket down, which also makes the model server stop.
+        from app.services.provider_runtime.scheduler import current_token
+
+        token = current_token.get()
         try:
             connection.connect()
             if connection.sock is not None:
                 connection.sock.settimeout(read_timeout_seconds)
+                if token is not None:
+                    token.attach(connection.sock)
             stage = "read"
             path = parsed.path or "/"
             if parsed.query:
@@ -313,6 +341,8 @@ class StdlibJsonHttpTransport:
         except (OSError, http.client.HTTPException):
             raise ProviderTransportFailure("provider_transport_failure") from None
         finally:
+            if token is not None:
+                token.detach(connection.sock)
             connection.close()
 
 
@@ -779,6 +809,9 @@ class OllamaChatExtractionProvider(_JsonHttpExtractionProvider):
         if self.capabilities.keep_alive_supported:
             payload["keep_alive"] = _extraction_keep_alive()
         payload["options"]["num_ctx"] = _extraction_num_ctx(self.endpoint, self.model, payload)
+        num_batch = _extraction_num_batch(self.endpoint, self.model)
+        if num_batch:
+            payload["options"]["num_batch"] = num_batch
         return payload
 
     def _decode_response(
@@ -1019,6 +1052,9 @@ class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
         if self.capabilities.keep_alive_supported:
             payload["keep_alive"] = _extraction_keep_alive()
         payload["options"]["num_ctx"] = _extraction_num_ctx(self.endpoint, self.model, payload)
+        num_batch = _extraction_num_batch(self.endpoint, self.model)
+        if num_batch:
+            payload["options"]["num_batch"] = num_batch
         status, body = self._post(payload, forbidden_texts=forbidden_texts)
         decoded = self._decode_response(status, body, forbidden_texts=forbidden_texts)
         raw = decoded.raw_output
@@ -1303,6 +1339,10 @@ def probe_ollama_provider(
     # machine), and the chat requests between probes reloaded it back each time.
     probe_num_ctx = _extraction_num_ctx(endpoint, model, base_payload)
     base_payload["options"]["num_ctx"] = probe_num_ctx
+    # And the same prompt batch, for the same reason.
+    probe_batch = _extraction_num_batch(endpoint, model)
+    batch_option = {"num_batch": probe_batch} if probe_batch else {}
+    base_payload["options"].update(batch_option)
     warmup_success, failure_code, failure_message, warmup_latency = _probe_chat(
         provider,
         base_payload,
@@ -1350,6 +1390,7 @@ def probe_ollama_provider(
                 "seed": 0,
                 "num_predict": PROBE_NUM_PREDICT,
                 "num_ctx": probe_num_ctx,
+                **batch_option,
             }
         }
     )
@@ -1359,6 +1400,7 @@ def probe_ollama_provider(
                 "temperature": 0,
                 "num_predict": PROBE_NUM_PREDICT,
                 "num_ctx": probe_num_ctx,
+                **batch_option,
             }
         }
     )

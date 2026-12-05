@@ -96,6 +96,46 @@ def fit(messages: list[LLMMessage], budget_tokens: int) -> list[LLMMessage]:
     return [*head, *notice, *compacted, *recent]
 
 
+#: Per-step reply ceiling. Generous: one write_file call carries a whole file
+#: body as an argument, and a truncated turn costs a round trip to recover.
+MAX_STEP_OUTPUT = 8192
+
+#: Never below this, even when memory is short: a smaller ceiling cuts off
+#: ordinary tool calls, and each cut-off costs a full extra step.
+MIN_STEP_OUTPUT = 1536
+
+#: Room for the chat template's own tokens and for estimation error.
+OUTPUT_MARGIN = 256
+
+#: Below this a run cannot hold its instructions, the tool schemas, a few recent
+#: steps and a minimum reply at once, so the user is told before it starts.
+MIN_AGENT_CONTEXT = 6144
+
+
+def schema_tokens(schemas: list[dict] | None) -> int:
+    """Tool schemas are sent with every step, outside the transcript."""
+
+    if not schemas:
+        return 0
+    import json
+
+    return int(len(json.dumps(schemas, default=str)) / CHARS_PER_TOKEN)
+
+
+def step_output_tokens(context_window: int | None, prompt_tokens: int) -> int:
+    """The reply ceiling for one step when the window is limited by memory.
+
+    What the window has left after the prompt, kept between a floor that still
+    fits ordinary tool calls and the usual generous ceiling. A larger ceiling
+    would make the engine allocate a context the machine cannot hold.
+    """
+
+    if not context_window or context_window <= 0:
+        return MAX_STEP_OUTPUT
+    room = context_window - max(0, prompt_tokens) - OUTPUT_MARGIN
+    return max(MIN_STEP_OUTPUT, min(MAX_STEP_OUTPUT, room))
+
+
 def context_budget(context_window: int | None, fraction: float) -> int:
     """Leave room for the reply: the window has to hold the answer too."""
 

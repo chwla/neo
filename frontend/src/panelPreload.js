@@ -1,5 +1,7 @@
 import { useEffect } from "react";
 
+import { isGenerating, renderTier } from "./performance.js";
+
 /**
  * Fetching a panel's code before it is opened, without getting in the way.
  *
@@ -15,9 +17,11 @@ import { useEffect } from "react";
  *  - Background: the destinations the sidebar actually shows, one at a time,
  *    in idle time, starting a couple of seconds after load. Paused for a
  *    moment after any pointer, key, wheel or touch input and while the page is
- *    hidden; skipped altogether when the device or network asks for economy
- *    (Save-Data, a 2G connection, very little memory). Everything else waits
- *    for intent or for the open itself.
+ *    hidden, and while a reply is being written, so a local model has the
+ *    machine; skipped altogether when the device or network asks for economy
+ *    (Save-Data, a 2G connection, very little memory) or the interface is
+ *    drawing Light (performance.js). Everything else waits for intent or for
+ *    the open itself.
  */
 
 /** How long a pointer rests on a trigger before that counts as intent. */
@@ -48,6 +52,8 @@ function idleAfter(fn, delay) {
 export function createPanelPreloader({
   env = typeof navigator === "undefined" ? {} : navigator,
   isHidden = () => (typeof document === "undefined" ? false : document.hidden),
+  isBusy = () => false,
+  isEconomy = () => false,
   now = () => performance.now(),
   schedule = idleAfter,
   quietMs = 1000,
@@ -71,9 +77,9 @@ export function createPanelPreloader({
   function step() {
     cancel = null;
     if (stopped) return;
-    queue = queue.filter((panel) => !loaded(panel));
+    queue = isEconomy() ? [] : queue.filter((panel) => !loaded(panel));
     if (!queue.length || backgroundBusy) return;
-    if (isHidden() || now() - lastInput < quietMs) {
+    if (isHidden() || isBusy() || now() - lastInput < quietMs) {
       arm(quietMs);
       return;
     }
@@ -97,7 +103,7 @@ export function createPanelPreloader({
     },
     /** Queue these panels, most likely first, for idle-time download. */
     background(panels) {
-      if (stopped || isConstrained(env)) return false;
+      if (stopped || isConstrained(env) || isEconomy()) return false;
       queue = panels.filter((panel) => !loaded(panel));
       if (queue.length) arm(startAfterMs);
       return true;
@@ -125,7 +131,10 @@ export function createPanelPreloader({
 export function usePanelPreloading(registry, backgroundIds) {
   const key = backgroundIds.join(",");
   useEffect(() => {
-    const preloader = createPanelPreloader();
+    const preloader = createPanelPreloader({
+      isBusy: isGenerating,
+      isEconomy: () => renderTier() === "light",
+    });
     const onInput = () => preloader.noteInput();
     const onKey = (event) => {
       preloader.noteInput();

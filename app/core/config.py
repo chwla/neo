@@ -116,6 +116,19 @@ class Settings(BaseSettings):
     ollama_keep_alive: str = Field(default="30m")
     chat_num_predict: int = Field(default=2048)
     chat_history_turns: int = Field(default=8, ge=1, le=24)
+    #: The history a prompt replays starts on a multiple of this many messages
+    #: (0 means ``chat_history_turns``), so its start stays fixed for several
+    #: turns and a runtime with prefix caching re-reads only the newest exchange.
+    #: The window then holds up to this many messages beyond the latest
+    #: ``chat_history_turns``, never fewer than those.
+    chat_history_block: int = Field(default=0, ge=0, le=24)
+    #: The most tokens those extra older messages may add. Past it the window
+    #: moves on to the next edge, so a long paste does not ride along.
+    chat_history_extra_tokens: int = Field(default=1500, ge=0, le=16384)
+    #: The default for a profile that has not chosen in Settings: ``auto``
+    #: measures this machine, ``light`` and ``full`` fix the tier. A profile's
+    #: own choice always wins.
+    performance_mode: Literal["auto", "light", "full"] = "auto"
     #: Output cap for the small structured calls a turn makes before it answers
     #: (routing, query planning, place checks). They never reason, so this only
     #: has to fit their JSON; it is a ceiling, not a target.

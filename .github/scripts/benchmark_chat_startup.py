@@ -33,7 +33,7 @@ def main():
         task_context="No task context loaded.\n\nNo file context loaded.\n\n"
         "No codebase index context requested.\n\nNo symbol navigation context requested.\n\n\n\n",
     )
-    prefix = chat_prompt_prefix(reasoning=high, carries_workspace=True, timezone="Asia/Calcutta")
+    prefix = chat_prompt_prefix(reasoning=high, timezone="Asia/Calcutta")
     assert messages[0].content.startswith(prefix)
     base = "http://127.0.0.1:11434"
     context = 8192 if high else 4096

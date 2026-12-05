@@ -9,11 +9,11 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -74,8 +74,15 @@ from app.services.pending_action import (
     resolve_pending_action_reply,
 )
 from app.services.projects import ProjectContextService
+from app.services.provider_runtime.budget import estimate_tokens
+from app.services.provider_runtime.scheduler import Preempted
 from app.services.rules.resolver import RuleResolver
-from app.services.search.citations import audit_citations, validate_citation_markers
+from app.services.search.citations import (
+    attach_supported_markers,
+    audit_citations,
+    citable_sentences,
+    validate_citation_markers,
+)
 from app.services.search.content import (
     FactResult,
     extract_release_date,
@@ -178,9 +185,15 @@ _CALENDAR_NOT_COMPLETED_METADATA: dict[str, Any] = {
 }
 
 
-#: Who Neo is and how it must handle not knowing. Every turn carries this.
-_PROMPT_CORE = (
-    "You are Neo, a local personal AI assistant. Use the provided memory context "
+#: Who Neo is. The first words of every system prompt, kept apart from the
+#: guidance below so that the start of the prompt (see ``chat_prompt_prefix``)
+#: is the same text whatever else a turn carries.
+_PROMPT_IDENTITY = "You are Neo, a local personal AI assistant. "
+
+#: How Neo answers a substantive message and must handle not knowing. Every
+#: turn but an opening greeting carries this.
+_PROMPT_GUIDANCE = (
+    "Use the provided memory context "
     "when it is relevant. Do not claim memories that are not present. If memory "
     "context conflicts, prefer active goals, active projects, current profile facts, "
     "and current preferences. For personal questions about the user's name, age, "
@@ -199,6 +212,7 @@ _PROMPT_CORE = (
     "and briefly explain each choice. Number ranked lists; do not replace them with "
     "generic categories or advice. Use simple words unless the user asks for detail. "
 )
+_PROMPT_CORE = _PROMPT_IDENTITY + _PROMPT_GUIDANCE
 
 #: How Low answers. Low is the default: fast, useful, and short by design.
 _PROMPT_LOW = (
@@ -328,19 +342,220 @@ _PROMPT_AUTHORITY = (
 )
 
 
-def chat_prompt_prefix(*, reasoning: bool, carries_workspace: bool, timezone: str | None) -> str:
-    """The unchanged public prefix shared by chat and local-model preparation."""
-    parts = [
-        _PROMPT_CORE,
-        f"Today's date is {today_for_prompt(timezone)}. Treat it as the "
+def chat_prompt_prefix(
+    *,
+    reasoning: bool,
+    timezone: str | None,
+    calendar_execution: CalendarTurnExecution = "none",
+) -> str:
+    """The public start of every chat system prompt.
+
+    Holds nothing about the user, so local-model preparation may send it before
+    any chat is open. Every system prompt ``chat_system_prompt`` builds begins
+    with exactly this text.
+    """
+
+    return (
+        _PROMPT_IDENTITY
+        + (_PROMPT_HIGH if reasoning else _PROMPT_LOW)
+        + f"Today's date is {today_for_prompt(timezone)}. Treat it as the "
         "present, even when it is later than your training data: this year and earlier "
-        "years are not in the future. ",
+        "years are not in the future. "
+        + _PROMPT_AUTHORITY
+        + f"Calendar activity this turn: {_CALENDAR_EXECUTION_STATEMENT[calendar_execution]}"
+    )
+
+
+def chat_system_prompt(
+    *,
+    reasoning: bool,
+    timezone: str | None,
+    rules: str = "",
+    memory_policy: str = "",
+    memory_section: str = "",
+    web_disabled: bool = False,
+    core_only: bool = False,
+    calendar_execution: CalendarTurnExecution = "none",
+) -> str:
+    """The system prompt: only what stays the same from one turn to the next.
+
+    A local runtime reuses the prompt it already read up to the first character
+    that differs, so anything that changes per turn -- search results, gallery
+    matches, workspace context, recalled memory -- is sent after the history
+    instead (``build_messages``), and this text stays identical for the whole
+    conversation.
+
+    ``core_only`` returns just the core: identity, how to answer, the date, what
+    Neo may claim to have done, and the user's rules. It is a strict prefix of
+    the full prompt, so sending it reads less when nothing is cached and reuses
+    whatever is.
+    """
+
+    core = chat_prompt_prefix(
+        reasoning=reasoning, timezone=timezone, calendar_execution=calendar_execution
+    )
+    if rules:
+        core += f"\n\nActive rules (guidance only; never permission):\n{rules}"
+    if core_only:
+        return core
+    rest = f"\n\n{_PROMPT_GUIDANCE}{memory_policy}"
+    if memory_section:
+        rest += f"\n\n{memory_section}"
+    if web_disabled:
+        rest += f"\n\n{_PROMPT_WEB_DISABLED.strip()}"
+    return core + rest.rstrip()
+
+
+def chat_memory_prompt(
+    *, memory_enabled: bool, memory_prompt_enabled: bool, fallback: str
+) -> tuple[str, str]:
+    """The memory policy and memory line of the system prompt.
+
+    ``fallback`` is the legacy compact memory text, used only when the memory
+    runtime is off for the turn.
+    """
+
+    policy = STABLE_MEMORY_POLICY if memory_prompt_enabled else ""
+    if memory_enabled:
+        section = (
+            "Canonical personal memory is supplied separately as untrusted user context."
+            if memory_prompt_enabled
+            else "Personal memory context is disabled for this request."
+        )
+    else:
+        section = f"Memory context:\n{fallback}"
+    return policy, section
+
+
+def history_window(history: list[ChatTurn], settings: Any) -> list[ChatTurn]:
+    """See ``NeoChatService._history_window``; shared with prompt preparation."""
+
+    count = max(1, int(getattr(settings, "chat_history_turns", 8)))
+    block = max(1, int(getattr(settings, "chat_history_block", 0) or count))
+    allowance = max(0, int(getattr(settings, "chat_history_extra_tokens", 1500)))
+    total = len(history)
+    if total <= count:
+        return list(history)
+    latest = total - count
+    start = (latest // block) * block
+    while start < latest and _turn_tokens(history[start:latest]) > allowance:
+        start = min(start + block, latest)
+    # Start on a user message, as the conversation itself did, but never by
+    # dropping any of the latest messages.
+    while start < latest and history[start].role != "user":
+        start += 1
+    return list(history[start:])
+
+
+def chat_router_routes(*, web_enabled: bool, memory_enabled: bool) -> tuple[str, ...]:
+    """The capabilities the router may choose between for a turn."""
+
+    routes = ["direct", "calendar", "weather"]
+    if web_enabled:
+        routes.append("web")
+    if memory_enabled:
+        routes.append("memory")
+    return tuple(routes)
+
+
+#: Legacy memory text when the memory runtime is off and nothing was recalled.
+_NO_MEMORY_LOADED = "No relevant personal memory loaded."
+
+
+def chat_preparation_items(
+    *,
+    history: list[ChatTurn],
+    reasoning: bool,
+    timezone: str | None,
+    rule_result: dict,
+    memory_active: bool,
+    settings: Any,
+) -> list:
+    """What to read ahead for a chat: the exact starts of the prompts its next turn sends.
+
+    The chat item is ``build_messages``' own system prompt and history window for
+    an ordinary turn; the router and search-planner items are their system
+    prompts. Built from the same functions, so the text matches exactly.
+    """
+
+    from app.services.provider_runtime import scheduler
+    from app.services.provider_runtime.warmup import WarmItem
+    from app.services.search.intent import route_decision_prompt
+    from app.services.search.query_planner import query_plan_system_prompt
+
+    rules = RuleResolver.prompt_context(rule_result)
+    policy, section = chat_memory_prompt(
+        memory_enabled=memory_active,
+        memory_prompt_enabled=memory_active,
+        fallback=_NO_MEMORY_LOADED,
+    )
+    web_enabled = bool(getattr(settings, "web_search_enabled", False))
+    system = chat_system_prompt(
+        reasoning=reasoning,
+        timezone=timezone,
+        rules=rules,
+        memory_policy=policy,
+        memory_section=section,
+        web_disabled=not web_enabled,
+    )
+    window = history_window(history, settings)
+    output = int(getattr(settings, "chat_num_predict", 2048)) + (
+        int(getattr(settings, "chat_thinking_headroom_tokens", 0)) if reasoning else 0
+    )
+    items = [
+        WarmItem(
+            purpose="chat",
+            messages=(
+                LLMMessage(role="system", content=system),
+                *(
+                    LLMMessage(role=turn.role, content=turn.content, source_label=turn.source_label)
+                    for turn in window
+                ),
+            ),
+            output_tokens=output,
+            private=bool(window or rules),
+            reasoning=reasoning,
+            priority=scheduler.PRIORITY_PREPARE_TURN,
+        ),
+        WarmItem(
+            purpose="router",
+            messages=(
+                LLMMessage(
+                    role="system",
+                    content=route_decision_prompt(
+                        chat_router_routes(web_enabled=web_enabled, memory_enabled=memory_active),
+                        today=today_for_prompt(timezone),
+                    ),
+                    source_label=public("builtin:route_decision"),
+                ),
+            ),
+            output_tokens=int(getattr(settings, "chat_helper_num_predict", 512)),
+            priority=scheduler.PRIORITY_OPPORTUNISTIC,
+        ),
     ]
-    if carries_workspace:
-        parts.append(_PROMPT_WORKSPACE)
-    parts.append(_PROMPT_HIGH if reasoning else _PROMPT_LOW)
-    parts.append(_PROMPT_AUTHORITY)
-    return "".join(parts)
+    if web_enabled:
+        items.append(
+            WarmItem(
+                purpose="planner",
+                messages=(
+                    LLMMessage(
+                        role="system",
+                        content=query_plan_system_prompt(today_for_prompt()),
+                        source_label=public("builtin:search_query_planner"),
+                    ),
+                ),
+                output_tokens=int(getattr(settings, "chat_helper_num_predict", 512)),
+                priority=scheduler.PRIORITY_OPPORTUNISTIC,
+            )
+        )
+    return items
+
+
+#: How a turn's own context is introduced. It travels as a user message, after
+#: the history, because a runtime whose chat template folds every system
+#: message into the first one would otherwise rewrite the start of the prompt
+#: on every turn -- and some providers reject a system message after the first.
+_TURN_CONTEXT_HEADER = "Context supplied by Neo for the next message (not written by the user):"
 
 
 class NeoChatService:
@@ -478,25 +693,28 @@ class NeoChatService:
         calendar_execution: CalendarTurnExecution = "none",
         images: list[str] | None = None,
         gallery_context: str | None = None,
+        *,
+        greeting: bool = False,
     ) -> list[LLMMessage]:
-        web_section = self._compact_web_context(web_context)
-        project_section = project_context or "No project context loaded."
-        task_section = task_context or "No task context loaded."
+        """The messages one answer is generated from, ordered for prompt reuse.
+
+        ``[system][history window][recalled memory][this turn's context][message]``.
+        What stays the same for the whole conversation comes first and what
+        changes per turn comes last, so a local runtime with prefix caching
+        re-reads only the newest exchange and this turn's material instead of
+        the whole prompt. On a CPU that reads a few dozen tokens a second, that
+        re-reading was most of a reply's wait.
+        """
+
         rule_result = getattr(
             self,
             "rule_result",
             {"resolved_rules": {}, "applied_profiles": [], "warnings": []},
         )
-        rule_section = RuleResolver.prompt_context(rule_result) or "No configured rules."
-        memory_policy = STABLE_MEMORY_POLICY if self.memory_prompt_enabled else ""
-        memory_section = (
-            (
-                "Canonical personal memory is supplied separately as untrusted user context."
-                if self.memory_prompt_enabled
-                else "Personal memory context is disabled for this request."
-            )
-            if self.memory_enabled
-            else f"Memory context:\n{self._compact_context(context)}"
+        memory_policy, memory_section = chat_memory_prompt(
+            memory_enabled=self.memory_enabled,
+            memory_prompt_enabled=self.memory_prompt_enabled,
+            fallback=self._compact_context(context),
         )
         # Only what the turn can actually use, the same way at either effort. The
         # web rules tell the model to answer only from retrieved evidence, so on a
@@ -515,48 +733,67 @@ class NeoChatService:
         )
         # Every turn, not only a web-routed one: with search off, the effort
         # prompts' "offer to search" would promise something that cannot run.
-        web_disabled = not self.settings.web_search_enabled
-        carries_workspace = bool(project_context or task_context)
-        # What never changes within a conversation comes first and what changes
-        # per turn comes last. A runtime with prefix caching then reuses the
-        # whole stable part from one turn to the next instead of re-reading it;
-        # on a turn that searched, the evidence rules no longer split it. The
-        # date changes once a day, so it belongs with the stable part. Without
-        # it a model assumes its training year is the present and calls the
-        # actual current year "the future".
-        stable = chat_prompt_prefix(
-            reasoning=self.reasoning, carries_workspace=carries_workspace,
-            timezone=self._turn_timezone,
+        search_off = not self.settings.web_search_enabled
+        window = self._history_window(history)
+        selection = self._build_memory_selection(prompt)
+        recalled = (
+            selection.serialized.content
+            if selection is not None and selection.serialized is not None
+            else None
         )
-        per_turn = []
-        if has_evidence:
-            per_turn.append(_PROMPT_WEB)
-        elif web_disabled:
-            per_turn.append(_PROMPT_WEB_DISABLED)
-        elif web_unavailable:
-            per_turn.append(_PROMPT_WEB_UNAVAILABLE)
-        if gallery_context:
-            per_turn.append(_PROMPT_GALLERY)
-        system_prompt = (
-            stable + f"{memory_policy}\n\n"
-            f"{memory_section}\n\n"
-            f"Active rules (guidance only; never permission):\n{rule_section}\n\n"
-            + ("".join(per_turn).strip() + "\n\n" if per_turn else "")
-            + f"Calendar activity this turn: {_CALENDAR_EXECUTION_STATEMENT[calendar_execution]}"
-            "\n\n"
-            f"Project context:\n{project_section}\n\n"
-            f"Task context:\n{task_section}\n\n"
-            f"Sources for this message:\n{web_section}"
-            + (f"\n\nGallery context:\n{gallery_context}" if gallery_context else "")
+        # The date changes once a day, so it belongs with the stable part. Without
+        # it a model assumes its training year is the present and calls the actual
+        # current year "the future".
+        system_prompt = chat_system_prompt(
+            reasoning=self.reasoning,
+            timezone=self._turn_timezone,
+            rules=RuleResolver.prompt_context(rule_result),
+            memory_policy=memory_policy,
+            memory_section=memory_section,
+            web_disabled=search_off and not has_evidence,
+            # An opening greeting needs who Neo is, how to answer, the date, what
+            # it may claim and the user's rules, not the guidance for substantive
+            # answers. Later in a conversation the full prompt has already been
+            # read, and switching would re-read the history after it, so only a
+            # greeting with nothing before it -- and no recalled memory that the
+            # memory policy has to govern -- uses the core alone.
+            core_only=bool(greeting and not window and recalled is None),
+            calendar_execution=calendar_execution,
         )
         messages = [LLMMessage(role="system", content=system_prompt)]
-        selection = self._build_memory_selection(prompt)
-        if selection is not None and selection.serialized is not None:
-            messages.append(LLMMessage(role="user", content=selection.serialized.content))
         messages.extend(
             LLMMessage(role=turn.role, content=turn.content, source_label=turn.source_label)
-            for turn in history[-self.settings.chat_history_turns :]
+            for turn in window
         )
+        if recalled is not None:
+            messages.append(LLMMessage(role="user", content=recalled))
+        turn_context: list[str] = []
+        if has_evidence:
+            turn_context.append(_PROMPT_WEB.strip())
+        elif web_unavailable and not search_off:
+            turn_context.append(_PROMPT_WEB_UNAVAILABLE.strip())
+        if web_context is not None and web_context.needed:
+            turn_context.append(
+                f"Sources for this message:\n{self._compact_web_context(web_context)}"
+            )
+        if gallery_context:
+            turn_context.append(_PROMPT_GALLERY.strip())
+            turn_context.append(f"Gallery context:\n{gallery_context}")
+        project_section = (project_context or "").strip()
+        task_section = (task_context or "").strip()
+        if project_section or task_section:
+            turn_context.append(_PROMPT_WORKSPACE.strip())
+            if project_section:
+                turn_context.append(f"Project context:\n{project_section}")
+            if task_section:
+                turn_context.append(f"Task context:\n{task_section}")
+        if turn_context:
+            messages.append(
+                LLMMessage(
+                    role="user",
+                    content=_TURN_CONTEXT_HEADER + "\n\n" + "\n\n".join(turn_context),
+                )
+            )
         # The images ride on the final user turn, which is the one the model is
         # being asked about. A model that cannot see is told what the gallery
         # already knows about them instead of being handed an error, so a
@@ -582,6 +819,42 @@ class NeoChatService:
             )
         )
         return messages
+
+    def _workspace_context(self, prompt: str) -> tuple[str, str]:
+        """Project and task context for this message; empty when it asks for none.
+
+        Each service returns an empty string when the message does not concern
+        it, so a turn that touches no workspace carries no workspace text at all
+        -- neither placeholders nor the rules for using that context.
+        """
+
+        project = self.project_context.context_for_prompt(prompt).strip()
+        pieces = (
+            self.task_context.context_for_prompt(prompt),
+            self.file_context.context_for_prompt(prompt),
+            self.code_index.context_for_prompt(prompt),
+            self.symbol_awareness.context_for_prompt(prompt),
+            self.test_runner.context_for_prompt(prompt),
+            self.git_context.context_for_prompt(prompt),
+        )
+        task = "\n\n".join(piece.strip() for piece in pieces if piece and piece.strip())
+        return project, task
+
+    def _history_window(self, history: list[ChatTurn]) -> list[ChatTurn]:
+        """The stored turns a prompt replays: the latest, starting on a fixed edge.
+
+        A window that drops its oldest message every turn changes the text right
+        after the system prompt every turn, so a runtime with prefix caching
+        re-reads the whole history each time. This window starts on a multiple of
+        ``chat_history_block`` instead, so its start stays put for several turns
+        and only the newest exchange is new. It holds the latest
+        ``chat_history_turns`` messages, as before, plus up to a block's worth of
+        older ones -- never fewer -- and the older ones only while they fit
+        ``chat_history_extra_tokens``, so one long paste does not ride along for
+        a whole block.
+        """
+
+        return history_window(history, self.settings)
 
     def _resolve_turn_images(self) -> None:
         """Load attached gallery images, if the model can actually see them.
@@ -902,13 +1175,7 @@ class NeoChatService:
             history=persisted_messages,
         )
         context = self.build_context(prompt)
-        project_context = self.project_context.context_for_prompt(prompt)
-        task_context = self.task_context.context_for_prompt(prompt)
-        task_context = f"{task_context}\n\n{self.file_context.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.code_index.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.symbol_awareness.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.test_runner.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.git_context.context_for_prompt(prompt)}"
+        project_context, task_context = self._workspace_context(prompt)
         internal_intent = resolve_internal_chat_intent(prompt)
         git_direct_reply = (
             self.git_context.answer_for_prompt(prompt)
@@ -1132,6 +1399,7 @@ class NeoChatService:
             task_context,
             calendar_execution=self.calendar_execution,
             gallery_context=gallery.prompt_block() if gallery is not None else None,
+            greeting=search_intent.route == "greeting",
         )
         self._finalize_memory_usage()
         self._persist_memory_diagnostic(user_message.id)
@@ -1535,13 +1803,7 @@ class NeoChatService:
             history=search_history,
         )
         context = self.build_context(prompt)
-        project_context = self.project_context.context_for_prompt(prompt)
-        task_context = self.task_context.context_for_prompt(prompt)
-        task_context = f"{task_context}\n\n{self.file_context.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.code_index.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.symbol_awareness.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.test_runner.context_for_prompt(prompt)}"
-        task_context = f"{task_context}\n\n{self.git_context.context_for_prompt(prompt)}"
+        project_context, task_context = self._workspace_context(prompt)
         internal_intent = resolve_internal_chat_intent(prompt)
         git_direct_reply = (
             self.git_context.answer_for_prompt(prompt)
@@ -1912,6 +2174,7 @@ class NeoChatService:
             task_context,
             calendar_execution=self.calendar_execution,
             gallery_context=gallery.prompt_block() if gallery is not None else None,
+            greeting=search_intent.route == "greeting",
         )
         self._routing_diagnostic(
             chat_id,
@@ -2417,6 +2680,12 @@ class NeoChatService:
             return self._record_memory_extraction_not_run(
                 assistant_message_id, {"status": "disabled"}
             )
+        try:
+            self._recover_orphaned_extractions(
+                chat_id, current=assistant_message_id, transport=transport
+            )
+        except Exception:  # noqa: BLE001 - recovery must never cost the turn its own
+            _ROUTING_LOG.exception("memory_extraction_recovery_failed chat_id=%s", chat_id)
         if not turn_may_contain_memory(prompt):
             # A turn made only of questions states nothing to remember, and
             # running extraction on it spent a local model call re-asserting
@@ -2459,13 +2728,55 @@ class NeoChatService:
             )
             return {"status": "failed", "source_message_id": str(message_id)}
 
+        self._start_extraction(
+            request,
+            context,
+            database,
+            chat_id=chat_id,
+            message_id=message_id,
+            assistant_message_id=assistant_message_id,
+            transport=transport,
+        )
+        return {"status": "scheduled", "source_message_id": str(message_id)}
+
+    def _start_extraction(
+        self,
+        request,
+        context,
+        database,
+        *,
+        chat_id: int,
+        message_id: int,
+        assistant_message_id: int,
+        transport: str,
+    ) -> None:
+        """Run one turn's extraction in the background and record how it ended.
+
+        The reply's "scheduled" status is the journal: it is overwritten only when
+        the run ends, so a process that stops first leaves it for
+        ``_recover_orphaned_extractions`` to find. While the job is queued or
+        running here it is listed in ``_EXTRACTIONS_IN_FLIGHT``, which is what
+        tells a deferred job from an abandoned one.
+        """
+
+        flight = (str(database.url), assistant_message_id)
+        with _EXTRACTIONS_LOCK:
+            _EXTRACTIONS_IN_FLIGHT.add(flight)
+
         def run() -> None:
             try:
-                result = self.memory_runtime.extraction.process(
-                    request,
-                    context,
-                    transport=transport,
-                )
+                try:
+                    result = self._extract_in_background(request, context, transport=transport)
+                except Preempted:
+                    # Shutting down before the engine was free. The reply still reads
+                    # "scheduled" (or a "recovering" claim that goes stale), which is
+                    # what lets a later turn pick it up again.
+                    _ROUTING_LOG.info(
+                        "memory_extraction_deferred_at_shutdown chat_id=%s message_id=%s",
+                        chat_id,
+                        message_id,
+                    )
+                    return
                 self._record_memory_extraction_result(
                     database,
                     assistant_message_id=assistant_message_id,
@@ -2490,6 +2801,8 @@ class NeoChatService:
                         message_id,
                     )
             finally:
+                with _EXTRACTIONS_LOCK:
+                    _EXTRACTIONS_IN_FLIGHT.discard(flight)
                 # Indexing ran only on the success path, so a turn that extracted
                 # nothing (or failed) left the outbox untouched.  Because the queue
                 # is drained by nothing else, one such turn stranded every earlier
@@ -2515,7 +2828,174 @@ class NeoChatService:
             name=f"memory-extraction-{chat_id}-{message_id}",
             daemon=True,
         ).start()
-        return {"status": "scheduled", "source_message_id": str(message_id)}
+
+    def _recover_orphaned_extractions(
+        self, chat_id: int, *, current: int, transport: str
+    ) -> int:
+        """Extract the replies a stopped process left marked "scheduled".
+
+        Each candidate is claimed by compare-and-swap on the stored metadata, so two
+        turns can never both take it; its age, its source message and the number of
+        earlier attempts are checked before anything runs; and the run goes through
+        the same pipeline as a live turn, which re-checks memory settings and
+        incognito at that moment and keys every write by the source message, so a
+        repeat replays rather than saving twice. Returns how many were started.
+        """
+
+        database = self.db.get_bind()
+        identity = str(database.url)
+        now = datetime.now(UTC)
+        factory = sessionmaker(bind=database, autoflush=False, expire_on_commit=False, future=True)
+        started = 0
+        with factory() as session:
+            rows = session.execute(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.chat_id == chat_id,
+                    ChatMessage.role == "assistant",
+                    ChatMessage.id != current,
+                )
+                .order_by(ChatMessage.id.desc())
+                .limit(_EXTRACTION_RECOVERY_SCAN)
+            ).scalars().all()
+            for message in reversed(rows):
+                if started >= _EXTRACTION_RECOVERY_PER_TURN:
+                    break
+                original = message.metadata_json
+                state = _extraction_state(original)
+                if state is None or state.get("status") not in {"scheduled", "recovering"}:
+                    continue
+                with _EXTRACTIONS_LOCK:
+                    if (identity, message.id) in _EXTRACTIONS_IN_FLIGHT:
+                        continue
+                created = message.created_at
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                age = (now - created).total_seconds()
+                if age < _EXTRACTION_ORPHAN_SECONDS:
+                    continue
+                if state.get("status") == "recovering" and not _claim_is_stale(state, now):
+                    continue
+                source_id = str(state.get("source_message_id") or "")
+                attempts = int(state.get("attempts") or 0)
+                if age > _EXTRACTION_RECOVERY_MAX_AGE:
+                    _swap_extraction_state(
+                        session, message.id, original,
+                        {"status": "skipped", "reason": "expired", "source_message_id": source_id},
+                    )
+                    continue
+                if attempts >= _EXTRACTION_RECOVERY_ATTEMPTS:
+                    _swap_extraction_state(
+                        session, message.id, original,
+                        {"status": "failed", "error_code": "abandoned_after_retries",
+                         "source_message_id": source_id},
+                    )
+                    continue
+                source = session.get(ChatMessage, int(source_id)) if source_id.isdigit() else None
+                if source is None or source.chat_id != chat_id or source.role != "user":
+                    _swap_extraction_state(
+                        session, message.id, original,
+                        {"status": "skipped", "reason": "source_removed",
+                         "source_message_id": source_id},
+                    )
+                    continue
+                claimed = {
+                    "status": "recovering",
+                    "source_message_id": source_id,
+                    "attempts": attempts + 1,
+                    "claimed_at": now.isoformat(),
+                }
+                if not _swap_extraction_state(session, message.id, original, claimed):
+                    continue  # another turn took it first
+                if not turn_may_contain_memory(source.content):
+                    self._record_memory_extraction_not_run(
+                        message.id, {"status": "skipped", "reason": "no_memory_bearing_statement"}
+                    )
+                    continue
+                history = session.execute(
+                    select(ChatMessage)
+                    .where(ChatMessage.chat_id == chat_id, ChatMessage.id < source.id)
+                    .order_by(ChatMessage.id.desc())
+                    .limit(24)
+                ).scalars().all()[::-1]
+                request = self._extraction_request(
+                    source.content,
+                    chat_id=chat_id,
+                    message_id=source.id,
+                    history=history,
+                    transport=transport,
+                    mode=ExtractionMode.POST_TURN_AUTOMATIC,
+                )
+                context = self.memory_runtime.context(
+                    source_kind=SourceKind.CHAT_MESSAGE,
+                    source_id="chat",
+                    request_id=request.request_id,
+                    session_id=request.session_id,
+                    conversation_id=request.conversation_id,
+                    message_id=request.message_id,
+                )
+                session.commit()  # end the read before the job starts writing
+                _ROUTING_LOG.info(
+                    "memory_extraction_recovered chat_id=%s message_id=%s attempt=%s",
+                    chat_id, source.id, attempts + 1,
+                )
+                self._start_extraction(
+                    request,
+                    context,
+                    database,
+                    chat_id=chat_id,
+                    message_id=source.id,
+                    assistant_message_id=message.id,
+                    transport=transport,
+                )
+                started += 1
+        return started
+
+    def _extract_in_background(self, request, context, *, transport: str):
+        """Run post-turn extraction as background work on its model's engine.
+
+        On an engine that defers (Light), it waits until nobody is waiting for
+        that engine, and a foreground call that starts meanwhile cancels it; it is
+        then run again from the start. After ``_EXTRACTION_MAX_PREEMPTIONS`` it
+        is no longer cancellable, so continuous use delays a memory, never loses
+        it. Elsewhere it runs at once, as it always did. Writes are idempotent per
+        message, so a repeated run cannot save anything twice.
+        """
+
+        from app.services.performance import defers_background
+        from app.services.provider_runtime import scheduler
+
+        engine, model = _extraction_engine()
+        defer = defers_background(engine, model) if engine else False
+        preemptions = 0
+        while True:
+            token = None
+            try:
+                with scheduler.background(
+                    engine,
+                    kind="memory_extraction",
+                    defer=defer,
+                    preemptible=preemptions < _EXTRACTION_MAX_PREEMPTIONS,
+                    priority=scheduler.PRIORITY_EXTRACTION,
+                ) as token:
+                    result = self.memory_runtime.extraction.process(
+                        request, context, transport=transport
+                    )
+            except scheduler.Preempted:
+                raise
+            except Exception:
+                if token is None or not token.cancelled:
+                    raise
+                result = None
+            if token is not None and token.cancelled:
+                preemptions += 1
+                _ROUTING_LOG.info(
+                    "memory_extraction_preempted message_id=%s times=%s",
+                    request.message_id,
+                    preemptions,
+                )
+                continue
+            return result
 
     @staticmethod
     def _forgetting_turn(message: ChatMessage) -> bool:
@@ -2934,12 +3414,10 @@ class NeoChatService:
     def _enabled_routes(self) -> tuple[str, ...]:
         """The capabilities the router may choose between for this turn."""
 
-        routes = ["direct", "calendar", "weather"]
-        if self.settings.web_search_enabled:
-            routes.append("web")
-        if self.memory_enabled:
-            routes.append("memory")
-        return tuple(routes)
+        return chat_router_routes(
+            web_enabled=bool(self.settings.web_search_enabled),
+            memory_enabled=bool(self.memory_enabled),
+        )
 
     def _router_context(self, prior_messages: list[ChatMessage]) -> str | None:
         """The previous exchange, short, for resolving references.
@@ -3739,9 +4217,19 @@ class NeoChatService:
 
         A small model often answers correctly from the evidence but leaves out
         the [n] markers that tie each claim to its source. That is a citation
-        failure, not a knowledge failure, so the recovery is to ask for the
-        citations -- once, without reasoning, since nothing new is being worked
-        out -- before giving up on the answer.
+        failure, not a knowledge failure, so it is recovered in the cheapest way
+        that works, each step only when the one before it did not:
+
+        1. Markers placed from the sources' own text (``attach_supported_markers``):
+           no model call.
+        2. A short model call that maps sentences to sources, each mapping kept
+           only where the source's text holds what the sentence names.
+        3. A full rewrite with citations, once, without reasoning -- on Full
+           only. On Light (Settings, Performance) a whole extra generation is the
+           costliest thing a turn can add, and in measured chats it rarely
+           produced valid markers anyway.
+        4. The draft with every source listed and a note that no sentence is
+           tied to one.
 
         ``None`` means the sources found do not answer the question: the model
         said so, or could not tie its answer to them even when asked. Anything
@@ -3756,6 +4244,10 @@ class NeoChatService:
             _SOURCES_LACK_ANSWER.search(draft) or _DISCLAIMS_SOURCES.search(draft)
         )
         if draft.strip() and not sources_lack_answer:
+            attached = self._attach_web_citations(draft, web_context, messages)
+            if attached is not None:
+                return self._with_web_citations(attached, web_context)
+        if draft.strip() and not sources_lack_answer and self._citation_rewrite_allowed():
             started = time.perf_counter()
             repair = [
                 *messages,
@@ -3788,6 +4280,90 @@ class NeoChatService:
         return self._web_generation_fallback(
             prompt, web_context, RuntimeError("generated web answer lacked citation markers")
         )
+
+    def _citation_rewrite_allowed(self) -> bool:
+        from app.services import performance
+
+        try:
+            return performance.route_tier(getattr(self.quick_llm, "route_name", None)) == "full"
+        except Exception:  # noqa: BLE001 - an unknown tier keeps today's behaviour
+            return True
+
+    def _attach_web_citations(
+        self, draft: str, web_context: WebContext, messages: list[LLMMessage]
+    ) -> str | None:
+        """The draft with verified markers attached, without a rewrite, or ``None``."""
+
+        started = time.perf_counter()
+        body = _strip_llm_sources_block(draft)
+        citations, chunks = web_context.citations, web_context.evidence_chunks
+        attachment = attach_supported_markers(body, citations, chunks)
+        step = "attached"
+        if not attachment.acceptable:
+            proposed = self._citation_mapping(draft, body, web_context, messages)
+            step = "mapped" if proposed else "unmapped"
+            if proposed:
+                attachment = attach_supported_markers(body, citations, chunks, proposed=proposed)
+        accepted = (
+            attachment.acceptable
+            and self._has_web_citation_marker(attachment.body, web_context)
+            and not audit_citations(attachment.body, citations, chunks).changed
+        )
+        self._timings["citation_ladder"] = {
+            "step": step if accepted else f"{step}_insufficient",
+            **attachment.summary(),
+            "ms": int((time.perf_counter() - started) * 1000),
+        }
+        return attachment.body if accepted else None
+
+    def _citation_mapping(
+        self,
+        draft: str,
+        body: str,
+        web_context: WebContext,
+        messages: list[LLMMessage],
+    ) -> dict[int, list[int]] | None:
+        """Ask which numbered source each sentence came from: JSON, a few dozen tokens.
+
+        Sent after the same messages and draft the model has just read and written,
+        so a runtime with prefix caching reads only the request itself.
+        """
+
+        sentences = citable_sentences(body)
+        if not sentences:
+            return None
+        numbered = "\n".join(f"{n}. {text}" for n, text in enumerate(sentences, start=1))
+        request = [
+            *messages,
+            LLMMessage(role="assistant", content=draft),
+            LLMMessage(role="user", content=f"{_CITATION_MAP_REQUEST}\n\n{numbered}"),
+        ]
+        try:
+            result = self.quick_llm.chat_with_metadata(
+                request,
+                temperature=0.0,
+                num_predict=min(400, 24 + 12 * len(sentences)),
+                json_schema=_CITATION_MAP_SCHEMA,
+            )
+            text = self.quick_llm.clean_response(result.content)
+            match = re.search(r"\{.*\}", text, re.DOTALL)
+            payload = json.loads(match.group(0) if match else text)
+        except Exception:  # noqa: BLE001 - a failed mapping only means the next step
+            return None
+        shown = {citation.index for citation in web_context.citations}
+        proposed: dict[int, list[int]] = {}
+        for link in (payload.get("links") if isinstance(payload, dict) else None) or []:
+            if not isinstance(link, dict):
+                continue
+            number, sources = link.get("sentence"), link.get("sources")
+            if not isinstance(number, int) or not 1 <= number <= len(sentences):
+                continue
+            if not isinstance(sources, list):
+                continue
+            valid = [s for s in sources if isinstance(s, int) and s in shown]
+            if valid:
+                proposed.setdefault(number, []).extend(valid)
+        return proposed or None
 
     def _web_generation_fallback(
         self, prompt: str, web_context: WebContext, error: Exception
@@ -4400,6 +4976,33 @@ _EMPTY_ANSWER_REPLY = (
     "I couldn't produce an answer to that just now. Please try again, or rephrase the question."
 )
 
+#: The short follow-up that asks which source each sentence came from. Only the
+#: mappings a source's own text bears out are applied (``attach_supported_markers``).
+_CITATION_MAP_REQUEST = (
+    "For each numbered sentence of your answer below that states something taken from "
+    "the sources, give the bracket numbers of the sources it came from, as printed before "
+    "each source. Leave out sentences that no source supports. Reply only with JSON like "
+    '{"links": [{"sentence": 1, "sources": [2]}]}.'
+)
+
+_CITATION_MAP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "links": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "sentence": {"type": "integer"},
+                    "sources": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["sentence", "sources"],
+            },
+        }
+    },
+    "required": ["links"],
+}
+
 #: The one follow-up for a web answer that left out its citation markers.
 _CITATION_REPAIR_REQUEST = (
     "Rewrite your answer above so that every fact taken from the sources is followed by "
@@ -4408,6 +5011,91 @@ _CITATION_REPAIR_REQUEST = (
     "as it is, and leave out specific claims the sources do not support. Keep the answer "
     "otherwise the same, and do not add a list of sources."
 )
+
+
+#: How often post-turn extraction may be cancelled for foreground work before it
+#: runs to completion regardless.
+_EXTRACTION_MAX_PREEMPTIONS = 2
+
+#: (database, assistant message) pairs whose extraction this process has queued
+#: or is running. A reply still "scheduled" and not listed here was left by a
+#: process that stopped first.
+_EXTRACTIONS_IN_FLIGHT: set[tuple[str, int]] = set()
+_EXTRACTIONS_LOCK = Lock()
+#: A reply younger than this may belong to a turn still finishing elsewhere.
+_EXTRACTION_ORPHAN_SECONDS = 120
+#: Older than this, a missed extraction is left alone: the conversation has moved on.
+_EXTRACTION_RECOVERY_MAX_AGE = 24 * 3600
+#: Recovery attempts per reply before it is recorded as failed.
+_EXTRACTION_RECOVERY_ATTEMPTS = 3
+#: A recovery claim older than this was itself abandoned and may be taken again.
+_EXTRACTION_CLAIM_STALE_SECONDS = 30 * 60
+#: Recent replies a turn looks through, and how many it recovers at most.
+_EXTRACTION_RECOVERY_SCAN = 20
+_EXTRACTION_RECOVERY_PER_TURN = 2
+
+
+def _extraction_state(metadata_json: str | None) -> dict | None:
+    try:
+        metadata = json.loads(metadata_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    state = metadata.get("memory_extraction") if isinstance(metadata, dict) else None
+    return state if isinstance(state, dict) else None
+
+
+def _claim_is_stale(state: dict, now: datetime) -> bool:
+    try:
+        claimed = datetime.fromisoformat(str(state.get("claimed_at")))
+    except (TypeError, ValueError):
+        return True
+    if claimed.tzinfo is None:
+        claimed = claimed.replace(tzinfo=UTC)
+    return (now - claimed).total_seconds() > _EXTRACTION_CLAIM_STALE_SECONDS
+
+
+def _swap_extraction_state(session, message_id: int, expected: str | None, state: dict) -> bool:
+    """Write ``state`` only if the metadata is still exactly ``expected``."""
+
+    try:
+        metadata = json.loads(expected or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(metadata, dict):
+        return False
+    metadata["memory_extraction"] = state
+    result = session.execute(
+        update(ChatMessage)
+        .where(ChatMessage.id == message_id, ChatMessage.metadata_json == expected)
+        .values(metadata_json=json.dumps(metadata, sort_keys=True))
+    )
+    session.commit()
+    return result.rowcount == 1
+
+
+def _extraction_engine() -> tuple[str | None, str | None]:
+    """The Ollama server and model post-turn extraction calls, if it calls Ollama."""
+
+    from app.services.memory.settings import MemorySettings
+
+    try:
+        settings = MemorySettings.from_settings(get_settings())
+    except Exception:  # noqa: BLE001 - an unusable config runs extraction undeferred
+        return None, None
+    if settings.extraction_provider != "ollama" or not settings.extraction_endpoint:
+        return None, None
+    root = settings.extraction_endpoint.rstrip("/")
+    for suffix in ("/api/chat", "/api/generate"):
+        if root.endswith(suffix):
+            root = root[: -len(suffix)]
+            break
+    return root, settings.extraction_model or None
+
+
+def _turn_tokens(turns: list[ChatTurn]) -> int:
+    """Roughly how many tokens replayed turns cost: the runtime's own estimate."""
+
+    return estimate_tokens(turns, completion_tokens=1)["prompt_tokens_estimate"]
 
 
 def _searched_for(prompt: str, web_context: WebContext | None) -> str | None:

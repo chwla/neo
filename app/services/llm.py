@@ -256,6 +256,18 @@ def _openai_messages(messages: list[LLMMessage]) -> list[dict[str, Any]]:
                     for image in message.images
                 ),
             ]
+        previous = payload[-1] if payload else None
+        if (
+            previous is not None
+            and item["role"] == previous["role"] == "user"
+            and isinstance(item["content"], str)
+            and isinstance(previous["content"], str)
+        ):
+            # Chat prompts carry context as user messages just before the user's
+            # own (recalled memory, this turn's sources). Some gateways reject two
+            # user messages in a row, so adjacent plain-text ones are sent as one.
+            previous["content"] = f"{previous['content']}\n\n{item['content']}"
+            continue
         payload.append(item)
     return payload
 
@@ -622,7 +634,92 @@ class OllamaClient(BaseLLMClient):
             # oldest tokens past it. Sizing the window to the request keeps a long prompt
             # intact instead of answering a quietly truncated version of it.
             options["num_ctx"] = self.num_ctx
+        num_batch = self._num_batch()
+        if num_batch:
+            options["num_batch"] = num_batch
         return options
+
+    def _num_batch(self) -> int | None:
+        """The prompt batch this engine is pinned to, if any (see ``performance``).
+
+        Every request to a model must send the same value, since a change reloads
+        it; deciding here means answers, helpers and preparation all agree.
+        """
+
+        try:
+            from app.services.performance import pinned_num_batch
+
+            return pinned_num_batch(self.base_url, self.model)
+        except Exception:  # noqa: BLE001 - never fail a request over a tuning option
+            return None
+
+    def prime(
+        self,
+        messages: list[LLMMessage],
+        *,
+        cancel: Any = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate ``messages`` into the engine's prompt cache and discard the reply.
+
+        Same options as a real request (context size, batch, keep-alive), so the
+        request that follows reuses the work instead of reloading the model. One
+        token is generated because Ollama evaluates nothing for an empty request.
+
+        ``cancel`` is a ``scheduler.CancelToken``: its socket shutdown is what
+        lets foreground work stop this mid-evaluation. Raises ``Preempted`` then.
+        """
+
+        import http.client
+        from urllib.parse import urlsplit
+
+        from app.services.provider_runtime.scheduler import Preempted
+
+        body = self._body(messages, 0.0, 1, stream=False)
+        parsed = urlsplit(self.base_url)
+        connection_type = (
+            http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        )
+        connection = connection_type(
+            parsed.hostname or "localhost",
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            timeout=timeout or self.timeout,
+        )
+        sock = None
+        try:
+            connection.connect()
+            sock = connection.sock
+            if cancel is not None:
+                cancel.attach(sock)
+                cancel.raise_if_cancelled()
+            prefix = parsed.path.rstrip("/")
+            connection.request(
+                "POST",
+                f"{prefix}/api/chat",
+                body=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            payload = json.loads(response.read(1_000_000) or b"{}")
+            if response.status >= 400:
+                raise requests.HTTPError(f"prime failed with status {response.status}")
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if cancel is not None and cancel.cancelled:
+                raise Preempted("prompt preparation was preempted") from None
+            raise requests.ConnectionError(str(exc)) from None
+        finally:
+            if cancel is not None:
+                cancel.detach(sock)
+            connection.close()
+        if cancel is not None and cancel.cancelled:
+            raise Preempted("prompt preparation was preempted")
+        return {
+            "prompt_tokens": payload.get("prompt_eval_count"),
+            "completion_tokens": payload.get("eval_count"),
+            "load_ms": _ns_to_ms(payload.get("load_duration")),
+            "prefill_ms": _ns_to_ms(payload.get("prompt_eval_duration")),
+            "decode_ms": _ns_to_ms(payload.get("eval_duration")),
+        }
 
     def chat_with_metadata(
         self,

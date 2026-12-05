@@ -198,7 +198,7 @@ class SymbolAwarenessService:
 
     def context_for_prompt(self, prompt: str, max_chars: int = 6000) -> str:
         if not _symbol_intent(prompt):
-            return "No symbol navigation context requested."
+            return ""
         names = _candidate_names(prompt)
         repos, _ = repo_store.list_repos(limit=20)
         blocks: list[str] = []

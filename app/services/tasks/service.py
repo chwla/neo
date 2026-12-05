@@ -240,7 +240,7 @@ class TaskContextService:
     def context_for_prompt(self, prompt: str) -> str:
         lowered = prompt.lower()
         if not _looks_task_related(lowered):
-            return "No task context loaded."
+            return ""
         intent = _task_query_intent(lowered) or "open"
         tasks = self._tasks_for_prompt(lowered, intent)
         if not tasks:

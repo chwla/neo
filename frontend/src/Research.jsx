@@ -208,6 +208,8 @@ export function plannedChild(plan, targetId) {
 export default function Research({ onOpenNote, memoryEnabled, memoryIncognito }) {
   const [question, setQuestion] = useState("");
   const [depth, setDepth] = useState("standard");
+  //: Set once the person picks a depth, so the default below never overrides it.
+  const depthChosenRef = useRef(false);
   const [preview, setPreview] = useState(null);
   const [planning, setPlanning] = useState(false);
 
@@ -247,6 +249,20 @@ export default function Research({ onOpenNote, memoryEnabled, memoryIncognito })
   useEffect(() => {
     loadRuns();
   }, [loadRuns]);
+
+  // On a computer where the research model is Light (Settings → Performance), a run starts
+  // in Quick. Only the default changes: Standard and Deep keep their full depth when picked.
+  useEffect(() => {
+    let alive = true;
+    api.performance("research")
+      .then((state) => {
+        if (alive && !depthChosenRef.current && state?.inference?.tier === "light") setDepth("quick");
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // Re-read whenever the composer opens: every finished run refines this machine's measured
   // pace, so the picker's estimates improve as Neo is used.
@@ -608,7 +624,10 @@ export default function Research({ onOpenNote, memoryEnabled, memoryIncognito })
                     role="radio"
                     aria-checked={depth === value}
                     className={`rs-depth ${depth === value ? "on" : ""}`.trim()}
-                    onClick={() => setDepth(value)}
+                    onClick={() => {
+                      depthChosenRef.current = true;
+                      setDepth(value);
+                    }}
                   >
                     <strong>{label}</strong>
                     <span>{detail}</span>

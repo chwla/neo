@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,12 @@ class FasterWhisperProvider:
         self._model: Any = None
         self._key: tuple[str, str, str] | None = None
         self._lock = threading.Lock()
+        # Idle unload (``voice_idle_unload_seconds``): a loaded model holds roughly
+        # half a gigabyte to a gigabyte, which a machine running a local chat model
+        # on its CPU needs back far more than it needs dictation to start instantly.
+        self._last_used = 0.0
+        self._active = 0
+        self._timer: threading.Timer | None = None
 
     # -- availability ------------------------------------------------------------
 
@@ -166,7 +173,37 @@ class FasterWhisperProvider:
                 local_files_only=True,
             )
             self._key = key
+            self._touch()
             return self._model
+
+    def _touch(self) -> None:
+        """Note a use and re-arm the idle unload. Called with ``_lock`` held."""
+
+        self._last_used = time.monotonic()
+        idle = int(getattr(get_settings(), "voice_idle_unload_seconds", 0) or 0)
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if idle <= 0:
+            return
+        timer = threading.Timer(idle, self._unload_if_idle, args=(idle,))
+        timer.daemon = True
+        timer.name = "voice-idle-unload"
+        self._timer = timer
+        timer.start()
+
+    def _unload_if_idle(self, idle: float) -> bool:
+        """Drop the model if nothing has used it for ``idle`` seconds. True if it did."""
+
+        with self._lock:
+            if self._model is None or self._active:
+                return False  # in use: the use that ends re-arms the timer
+            if time.monotonic() - self._last_used < idle:
+                return False  # used since this timer was armed
+            self._model = None
+            self._key = None
+            self._timer = None
+            return True
 
     def warm(self) -> None:
         """Load the model and run one tiny inference through it.
@@ -187,6 +224,9 @@ class FasterWhisperProvider:
         with self._lock:
             self._model = None
             self._key = None
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
 
     # -- transcription -----------------------------------------------------------
 
@@ -197,6 +237,22 @@ class FasterWhisperProvider:
         cancel: threading.Event | None = None,
     ) -> Transcript:
         model = self._ensure()
+        with self._lock:
+            self._active += 1
+        try:
+            return self._transcribe(model, audio, options, cancel)
+        finally:
+            with self._lock:
+                self._active -= 1
+                self._touch()
+
+    def _transcribe(
+        self,
+        model: Any,
+        audio: np.ndarray,
+        options: TranscribeOptions,
+        cancel: threading.Event | None,
+    ) -> Transcript:
         # Every keyword here was checked against the installed faster-whisper (1.2.x)
         # rather than recalled. In particular the threshold is `log_prob_threshold`,
         # with the underscore -- OpenAI's own whisper spells the same idea

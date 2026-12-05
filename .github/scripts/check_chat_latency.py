@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 from app.services.chat import (
     _PROMPT_AUTHORITY,
-    _PROMPT_CORE,
+    _PROMPT_GUIDANCE,
+    _PROMPT_IDENTITY,
     _PROMPT_LOW,
     _PROMPT_WORKSPACE,
     NeoChatService,
@@ -120,9 +121,11 @@ class QuickLatencyChecks(unittest.TestCase):
             "No codebase index context requested.\n\nNo symbol navigation context requested.",
         )
         prompt = messages[0].content
-        self.assertIn(_PROMPT_WORKSPACE, prompt)
+        # "No ... loaded" placeholders are no longer produced, so no workspace text.
+        self.assertNotIn(_PROMPT_WORKSPACE, prompt)
         self.assertIn(_PROMPT_AUTHORITY, prompt)
-        self.assertIn(_PROMPT_CORE, prompt)
+        self.assertIn(_PROMPT_IDENTITY, prompt)
+        self.assertIn(_PROMPT_GUIDANCE, prompt)
         self.assertIn(_PROMPT_LOW, prompt)
         self.assertIn("No calendar event was created", prompt)
         self.assertIn("Web search is turned off", prompt)
@@ -143,10 +146,12 @@ class QuickLatencyChecks(unittest.TestCase):
             task_context="Task: implement castling",
         )
         self.assertIn(STABLE_MEMORY_POLICY, messages[0].content)
-        self.assertIn(_PROMPT_WORKSPACE, messages[0].content)
-        self.assertIn("Project: a chess engine", messages[0].content)
-        self.assertIn("Task: implement castling", messages[0].content)
+        self.assertNotIn("Project: a chess engine", messages[0].content)
         self.assertEqual(messages[1].content, "Untrusted memory: Sam prefers tea.")
+        # Workspace rules and context ride in this turn's context message, after memory.
+        self.assertIn(_PROMPT_WORKSPACE.strip(), messages[2].content)
+        self.assertIn("Project: a chess engine", messages[2].content)
+        self.assertIn("Task: implement castling", messages[2].content)
         self.assertEqual(messages[-1].images, ["image-base64"])
 
     def test_high_effort_keeps_full_prompt(self):

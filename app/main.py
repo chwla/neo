@@ -50,6 +50,7 @@ from app.api.routes.memory_retrieval import router as memory_retrieval_router
 from app.api.routes.model_compare import router as model_compare_router
 from app.api.routes.notes import router as notes_router
 from app.api.routes.patches import router as patches_router
+from app.api.routes.performance import router as performance_router
 from app.api.routes.projects import router as projects_router
 from app.api.routes.provider_runtime import router as provider_runtime_router
 from app.api.routes.repos import router as repos_router
@@ -435,6 +436,7 @@ def create_app() -> FastAPI:
     app.include_router(lsp_router, prefix="/api")
     app.include_router(keybindings_router, prefix="/api")
     app.include_router(appearance_router, prefix="/api")
+    app.include_router(performance_router, prefix="/api")
     app.include_router(sidebar_nav_router, prefix="/api")
     app.include_router(llm_registry_router, prefix="/api")
     app.include_router(local_models_router, prefix="/api")

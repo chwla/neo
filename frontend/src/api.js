@@ -572,6 +572,9 @@ export const api = {
     request("/chat-config", { method: "POST", body: JSON.stringify(payload) }),
   keyboardConfig: () => request("/keybindings/config"),
   appearanceConfig: () => request("/appearance/config"),
+  performance: (route = "chat") => request(`/performance?route=${encodeURIComponent(route)}`),
+  updatePerformance: (mode) =>
+    request("/performance", { method: "PUT", body: JSON.stringify({ mode }) }),
   updateAppearanceConfig: (payload) =>
     request("/appearance/config", { method: "POST", body: JSON.stringify(payload) }),
   sidebarNavConfig: () => request("/sidebar-nav/config"),
