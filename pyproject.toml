@@ -61,6 +61,7 @@ include = ["app*"]
 # has nothing to recommend from.
 [tool.setuptools.package-data]
 "app.services.local_models" = ["data/*.json"]
+"app.services.native_runtime" = ["data/*.json"]
 
 [tool.ruff]
 line-length = 100

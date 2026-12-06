@@ -91,7 +91,8 @@ _busy = False
 _primed: dict[tuple[str, str], dict[str, Any]] = {}
 #: (engine, model) pairs this process has loaded once to learn their placement.
 _placement_probed: set[tuple[str, str]] = set()
-_history: deque[dict[str, Any]] = deque(maxlen=50)
+#: (profile key, outcome), newest last.
+_history: deque[tuple[str, dict[str, Any]]] = deque(maxlen=50)
 
 
 def submit(items: list[WarmItem] | tuple[WarmItem, ...], *, route_name: str = "chat") -> str:
@@ -162,12 +163,14 @@ def _digest(item: WarmItem, model: str, num_ctx: int, num_batch: int | None) -> 
 
 def _note(outcome: dict[str, Any]) -> None:
     outcome["at"] = time.time()
-    _history.append(outcome)
+    # Plans run in their profile's context, so this names the profile the plan was for.
+    _history.append((get_settings().database_url, outcome))
     _LOG.info("chat_model_warmup %s", {k: v for k, v in outcome.items() if k != "at"})
 
 
 def _run_plan(plan: _Plan) -> None:
     from app.services import performance
+    from app.services.llm_registry.engines import engine_traits
     from app.services.llm_registry.providers import build_client
     from app.services.provider_runtime.router import select
     from app.services.provider_runtime.service import _request_context
@@ -180,10 +183,11 @@ def _run_plan(plan: _Plan) -> None:
     provider, model = route["provider_record"], route["model_record"]
     base_url = str(provider.get("base_url") or "").rstrip("/")
     name = str(model.get("model_name") or "")
-    if provider.get("provider_type") != "ollama" or not base_url or not name:
+    if not engine_traits(provider).primes or not base_url or not name:
         _note({"status": "not_local"})
         return
-    local = memory_budget.is_local_engine(base_url)
+    managed = engine_traits(provider).managed
+    local = managed or memory_budget.is_local_engine(base_url)
     window = int(model.get("context_window") or DEFAULT_CONTEXT_WINDOW)
     for item in plan.items:
         if _superseded(plan):
@@ -221,7 +225,7 @@ def _run_plan(plan: _Plan) -> None:
                 num_ctx, _reason = _request_context(provider, model, needed)
                 num_batch = performance.pinned_num_batch(base_url, name)
                 digest = _digest(item, name, num_ctx, num_batch)
-                loaded = ollama_loaded_model(base_url, name)
+                loaded = _loaded(provider, model, base_url, name)
                 marker = (
                     performance.load_marker(base_url, name),
                     (loaded or {}).get("context_length"),
@@ -252,7 +256,7 @@ def _run_plan(plan: _Plan) -> None:
         if usage is None:
             continue
         performance.record_sample(base_url, name, usage)
-        loaded = ollama_loaded_model(base_url, name)
+        loaded = _loaded(provider, model, base_url, name)
         marker = (performance.load_marker(base_url, name), (loaded or {}).get("context_length"))
         _primed.setdefault((base_url, name), {})[digest] = marker
         _note(
@@ -270,6 +274,16 @@ def _run_plan(plan: _Plan) -> None:
         )
 
 
+def _loaded(provider: dict, model: dict, base_url: str, name: str) -> dict | None:
+    """The model's loaded instance, from whichever engine serves it."""
+
+    from app.services.llm_registry.engines import engine_traits, loaded_state
+
+    if engine_traits(provider).managed:
+        return loaded_state(provider, model)
+    return ollama_loaded_model(base_url, name)
+
+
 def _learn_placement(plan: _Plan, item: WarmItem, provider: dict, model: dict, needed: int) -> bool:
     """Load a model once, without a prompt, when where it runs is not known yet.
 
@@ -284,9 +298,12 @@ def _learn_placement(plan: _Plan, item: WarmItem, provider: dict, model: dict, n
     """
 
     from app.services import performance
+    from app.services.llm_registry.engines import engine_traits
     from app.services.llm_registry.providers import build_client
     from app.services.provider_runtime.service import _request_context
 
+    if engine_traits(provider).managed:
+        return True  # Neo decides where its own engine runs; nothing to learn by loading
     base_url = str(provider.get("base_url") or "").rstrip("/")
     name = str(model.get("model_name") or "")
     key = (base_url, name)
@@ -346,9 +363,16 @@ def _learn_placement(plan: _Plan, item: WarmItem, provider: dict, model: dict, n
 
 
 def recent() -> list[dict[str, Any]]:
-    """The last outcomes, newest last (diagnostics and tests)."""
+    """The last outcomes for every profile, newest last (tests)."""
 
-    return list(_history)
+    return [outcome for _key, outcome in _history]
+
+
+def recent_for_profile() -> list[dict[str, Any]]:
+    """The last outcomes of the current profile's plans, newest last (diagnostics)."""
+
+    key = get_settings().database_url
+    return [dict(outcome) for owner, outcome in _history if owner == key]
 
 
 def idle(timeout: float = 30.0) -> bool:

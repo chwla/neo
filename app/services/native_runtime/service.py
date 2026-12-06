@@ -1,0 +1,154 @@
+"""What the API and the setup script ask of the engine: its status, and one install at a time."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+from app.core.config import get_base_settings
+from app.services.native_runtime import host, installer, manifest, sandbox
+from app.services.native_runtime.paths import native_home
+
+_VERIFY_CACHE: dict[str, tuple[tuple, tuple[bool, str]]] = {}
+_VERIFY_LOCK = threading.Lock()
+
+
+def _fingerprint(folder: Path) -> tuple:
+    entries = []
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            path = Path(root) / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            entries.append((str(path.relative_to(folder)), info.st_size, info.st_mtime_ns))
+    return tuple(sorted(entries))
+
+
+def verified(folder: Path) -> tuple[bool, str]:
+    """``installer.verify_install``, re-hashed only when a file's size or time changed.
+
+    For status reports, which may be polled; every launch still hashes in full.
+    """
+
+    key = str(folder)
+    fingerprint = _fingerprint(folder)
+    with _VERIFY_LOCK:
+        cached = _VERIFY_CACHE.get(key)
+        if cached and cached[0] == fingerprint:
+            return cached[1]
+    result = installer.verify_install(folder)
+    with _VERIFY_LOCK:
+        _VERIFY_CACHE[key] = (fingerprint, result)
+    return result
+
+
+def runtime_status() -> dict:
+    settings = get_base_settings()
+    pin = manifest.load()
+    system, arch = host.host()
+    try:
+        package = installer.choose_package()
+        choice = {"package": package.name, "accelerators": list(package.accelerators),
+                  "download_bytes": package.size, "problems": host.preflight(package)}
+    except installer.InstallError as exc:
+        choice = {"package": None, "accelerators": [], "download_bytes": 0, "problems": [str(exc)]}
+
+    current = installer.read_current()
+    installed = None
+    install_id = current.get("install_id")
+    if settings.native_runtime_path:
+        installed = {"install_id": None, "build": None, "verified": False,
+                     "reason": "developer override (unverified)",
+                     "path": settings.native_runtime_path}
+    elif install_id:
+        folder = installer.install_dir(str(install_id))
+        record = installer.read_record(folder) or {}
+        ok, why = verified(folder) if folder.is_dir() else (False, "missing")
+        installed = {"install_id": install_id, "build": record.get("build"), "verified": ok,
+                     "reason": why, "package": record.get("package"),
+                     "devices": record.get("devices", [])}
+
+    instances: list[dict] = []
+    from app.services.native_runtime import supervisor as supervisor_module
+
+    if supervisor_module._SUPERVISOR is not None:  # never started just to report on it
+        instances = supervisor_module._SUPERVISOR.status()
+
+    return {
+        "enabled": bool(settings.native_runtime_enabled),
+        "pinned": {"release": pin.release, "build": pin.build},
+        "host": {"system": system, "arch": arch},
+        "choice": choice,
+        "installed": installed,
+        "previous": current.get("previous"),
+        "home": str(native_home()),
+        "protection": sandbox.protection().as_dict(),
+        "install": INSTALL_JOB.snapshot(),
+        "instances": instances,
+    }
+
+
+class InstallJob:
+    """One background install per Neo process (the machine lock covers other processes)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._cancel = threading.Event()
+        self._state: dict = {"state": "idle"}
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._state)
+
+    def running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self, package_name: str | None = None) -> dict:
+        package = None
+        if package_name:
+            package = manifest.load().packages.get(package_name)
+            if package is None:
+                raise installer.InstallError(f"There is no engine package called {package_name}.")
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("An engine install is already running.")
+            self._cancel = threading.Event()
+            self._state = {"state": "running", "stage": "starting", "done": 0, "total": 0,
+                           "message": "", "started_at": time.time()}
+            self._thread = threading.Thread(target=self._run, args=(package, self._cancel),
+                                            daemon=True, name="native-engine-install")
+            self._thread.start()
+            return dict(self._state)
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                return False
+            self._cancel.set()
+            return True
+
+    def _progress(self, progress: installer.Progress) -> None:
+        with self._lock:
+            self._state.update(stage=progress.stage, done=progress.done, total=progress.total,
+                               message=progress.message)
+
+    def _run(self, package: manifest.Package | None, cancel: threading.Event) -> None:
+        outcome: dict
+        try:
+            current = installer.install(package, progress=self._progress, cancel=cancel)
+            outcome = {"state": "done", "install_id": current.get("install_id")}
+        except installer.InstallError as exc:
+            outcome = {"state": "cancelled" if cancel.is_set() else "failed", "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - reported to the person, never raised into a thread
+            outcome = {"state": "failed", "error": f"The engine could not be installed: {exc}"}
+        with self._lock:
+            self._state.update(outcome, finished_at=time.time())
+
+
+INSTALL_JOB = InstallJob()

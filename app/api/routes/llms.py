@@ -61,17 +61,42 @@ def upsert_llm(config_id: str, request: LLMConfig) -> LLMListResponse:
     return LLMListResponse(active_id=active_id, llms=[item.public_dict() for item in configs])
 
 
+#: Why a picker entry cannot be selected: generation resolves its model through the
+#: registry, and this entry has no enabled model there to answer with.
+_NOT_BINDABLE = (
+    "This model cannot answer chat: it is missing or turned off in the model settings. "
+    "Turn it on there, or choose another model."
+)
+
+
 @router.put("/active/select", response_model=LLMListResponse)
 def select_active_llm(request: ActiveLLMRequest) -> LLMListResponse:
+    """Make a picker entry the active model, or refuse without changing anything.
+
+    The picker and the registry routes are separate stores. Selecting an entry the
+    routes cannot point at used to succeed anyway, so the picker named one model while
+    another answered. It is now refused before anything is written, and undone if the
+    registry changed between that check and the binding.
+    """
+
     registry = _registry()
+    service = LLMRegistryService()
+    configs, previous_id = registry.list()
+    wanted = next((item for item in configs if item.id == request.id and item.enabled), None)
+    if wanted is not None and service.picker_route_target(wanted.model, wanted.base_url) is None:
+        raise HTTPException(status_code=409, detail=_NOT_BINDABLE)
     try:
         configs, active_id = registry.select(request.id)
     except (ValueError, LookupError, RuntimeError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    service = LLMRegistryService()
     selected = next((item for item in configs if item.id == active_id), None)
-    if selected is not None:
-        service.bind_picker_routes(selected.model, selected.base_url)
+    if selected is not None and not service.bind_picker_routes(selected.model, selected.base_url):
+        if previous_id and previous_id != active_id:
+            try:
+                registry.select(previous_id)
+            except (ValueError, LookupError, RuntimeError):
+                pass  # the previous entry is gone too; the refusal below still stands
+        raise HTTPException(status_code=409, detail=_NOT_BINDABLE)
     return LLMListResponse(active_id=active_id, llms=[item.public_dict() for item in configs])
 
 

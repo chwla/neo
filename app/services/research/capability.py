@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.services.llm_registry.engines import engine_traits
+
 #: Used only when the registry has no recorded window for the routed model.
 FALLBACK_CONTEXT_WINDOW = 8192
 #: Used only when neither route nor model records an output limit.
@@ -69,9 +71,10 @@ def resolve_capability(route_name: str = "research") -> ModelCapability:
         else FALLBACK_CONTEXT_WINDOW,
         max_output_tokens=min(limits)
         if limits
-        # Ollama has no output limit of its own beyond the window: Neo sets it per request.
+        # A local engine has no output limit of its own beyond the window: Neo sets it
+        # per request.
         else 4096
-        if str(route.get("provider") or "").lower() == "ollama"
+        if engine_traits(str(route.get("provider") or "")).local
         else _assumed_output(window),
         supports_json=bool(model.get("supports_json")),
         route_name=str(route.get("route_name") or route_name),

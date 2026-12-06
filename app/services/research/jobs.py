@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.db.session import build_engine
 from app.repositories.memory import MemoryRepository
 from app.services.disclosure import Labeled, label_of
+from app.services.llm_registry.engines import engine_traits
 from app.services.memory.prompt import (
     RecallPromptOrchestrator,
     repository_usage_recorder,
@@ -64,7 +65,6 @@ _lock = threading.Lock()
 #: a time on most machines; two runs sharing it each go at half speed, time out, and both fail.
 _model_slots: dict[str, threading.Lock] = {}
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]", "0.0.0.0", "host.docker.internal")
-_LOCAL_TYPES = frozenset({"ollama", "llamacpp", "llama_cpp", "lmstudio", "local"})
 
 ResearchMemoryProvider = Callable[
     [dict[str, Any]], tuple[RecallPromptOrchestrator, MemoryQueryContext]
@@ -356,7 +356,7 @@ def model_slot_key(route_name: str = "research") -> str | None:
     provider = route.get("provider_record") or {}
     kind = str(provider.get("provider_type") or route.get("provider") or "").lower()
     base_url = str(provider.get("base_url") or "").lower()
-    if kind in _LOCAL_TYPES or any(host in base_url for host in _LOCAL_HOSTS):
+    if engine_traits(kind).local or any(host in base_url for host in _LOCAL_HOSTS):
         return base_url or kind
     return None
 

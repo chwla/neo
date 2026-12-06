@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from urllib.parse import urlsplit
 
 from app.core.config import get_settings
@@ -26,6 +27,12 @@ def sensitive_ports() -> tuple[int, ...]:
                 ports.add(parsed.port or (443 if parsed.scheme == "https" else 80))
         except ValueError:
             continue
+    # The built-in engine's instances listen on ports chosen at launch. Each needs its
+    # own key as well; this keeps a run from even reaching one that is up right now.
+    native = sys.modules.get("app.services.native_runtime.supervisor")
+    current = getattr(native, "_SUPERVISOR", None)
+    if current is not None:
+        ports.update(instance.port for instance in current.running() if instance.port)
     return tuple(sorted(ports))
 
 

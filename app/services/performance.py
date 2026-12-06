@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.core.config import get_base_settings, get_settings
+from app.services.llm_registry.engines import engine_traits
 
 _LOG = logging.getLogger("neo.performance")
 
@@ -249,9 +250,24 @@ def _ollama_version(base_url: str) -> str:
     return version
 
 
+def _engine_version(base_url: str) -> str:
+    """Part of every key: a new engine build starts its measurements afresh."""
+
+    from app.services.llm_registry.engines import is_native_key
+
+    if is_native_key(base_url):
+        try:
+            from app.services.native_runtime.installer import read_current
+
+            return str(read_current().get("install_id") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+    return _ollama_version(base_url)
+
+
 def _key(base_url: str, model: str) -> str:
     return "|".join(
-        (_machine_fingerprint(), base_url.rstrip("/"), model, _ollama_version(base_url))
+        (_machine_fingerprint(), base_url.rstrip("/"), model, _engine_version(base_url))
     )
 
 
@@ -277,7 +293,13 @@ def placement(base_url: str, model: str) -> str:
     """
 
     from app.services.llm import ollama_loaded_model
+    from app.services.llm_registry.engines import is_native_key
 
+    if is_native_key(base_url):
+        # Neo chooses where its own engine runs; nothing needs to be observed.
+        from app.services.native_runtime.residency import placement as native_placement
+
+        return native_placement()
     loaded = ollama_loaded_model(base_url, model)
     kind: str | None = None
     if loaded is not None:
@@ -322,11 +344,21 @@ def _record(base_url: str, model: str, usage: dict[str, Any]) -> None:
     prompt = usage.get("prompt_tokens")
     completion = usage.get("completion_tokens")
     loaded = isinstance(load_ms, (int, float)) and load_ms >= COLD_LOAD_MS
-    cold = (
-        _rate(prompt, usage.get("prefill_ms"))
-        if loaded and isinstance(prompt, int) and prompt >= MIN_COLD_PROMPT_TOKENS
-        else None
-    )
+    evaluated = usage.get("prefill_tokens")
+    if isinstance(evaluated, int) and isinstance(usage.get("cached_tokens"), int):
+        # The engine says how much of the prompt it evaluated and how much came from
+        # its cache, so every request is a cold-rate sample, loaded or not.
+        cold = (
+            _rate(evaluated, usage.get("prefill_ms"))
+            if evaluated >= MIN_COLD_PROMPT_TOKENS
+            else None
+        )
+    else:
+        cold = (
+            _rate(prompt, usage.get("prefill_ms"))
+            if loaded and isinstance(prompt, int) and prompt >= MIN_COLD_PROMPT_TOKENS
+            else None
+        )
     decode = (
         _rate(completion, usage.get("decode_ms"))
         if isinstance(completion, int) and completion >= MIN_DECODE_TOKENS
@@ -416,7 +448,7 @@ def describe(base_url: str | None, model: str | None, provider_type: str = "olla
     mode = performance_mode()
     if mode in ("light", "full"):
         return {"tier": mode, "reason": "chosen", "mode": mode}
-    if provider_type != "ollama" or not base_url or not model:
+    if not engine_traits(provider_type).local or not base_url or not model:
         return {"tier": "full", "reason": "remote_provider", "mode": mode}
     try:
         kind = placement(base_url, model)
@@ -443,7 +475,7 @@ def pinned_num_batch(
     change reloads the model.
     """
 
-    if provider_type != "ollama" or not base_url or not model:
+    if not engine_traits(provider_type).local or not base_url or not model:
         return None
     try:
         tier = inference_tier(base_url, model, provider_type)
@@ -502,7 +534,7 @@ def defers_background(
 ) -> bool:
     """Whether background model work on this engine must wait for, and yield to, foreground work."""
 
-    if provider_type != "ollama" or not base_url or not model:
+    if not engine_traits(provider_type).local or not base_url or not model:
         return False
     try:
         return inference_tier(base_url, model, provider_type) == "light"
@@ -550,7 +582,7 @@ def status(base_url: str | None, model: str | None, provider_type: str = "ollama
 
     described = describe(base_url, model, provider_type)
     summary: dict[str, Any] = {**described, "model": model or None}
-    if provider_type == "ollama" and base_url and model:
+    if engine_traits(provider_type).local and base_url and model:
         try:
             with _lock:
                 entry = dict(_entry(base_url, model))

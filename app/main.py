@@ -48,6 +48,7 @@ from app.api.routes.memory import router as memory_router
 from app.api.routes.memory_health import router as memory_health_router
 from app.api.routes.memory_retrieval import router as memory_retrieval_router
 from app.api.routes.model_compare import router as model_compare_router
+from app.api.routes.native_runtime import router as native_runtime_router
 from app.api.routes.notes import router as notes_router
 from app.api.routes.patches import router as patches_router
 from app.api.routes.performance import router as performance_router
@@ -101,6 +102,7 @@ from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.store import initialize_llm_registry_tables
 from app.services.lsp import initialize_lsp_tables
 from app.services.memory_retrieval import initialize_memory_retrieval_tables
+from app.services.native_runtime import supervisor as native_supervisor
 from app.services.notes.store import initialize_notes_tables
 from app.services.profile_accounts import (
     cleanup_guests,
@@ -357,6 +359,18 @@ def _claim_data_and_recover() -> None:
     """
 
     server_lock.hold(data_root())
+    # Engines a crashed run of this Neo left behind. Only processes whose pid, start
+    # time and executable still match their record are stopped; anything else is not
+    # Neo's and is left alone. Nothing to do (and nothing read) when native never ran.
+    try:
+        native_supervisor.reap_orphans()
+        if get_settings().native_runtime_enabled:
+            # Finish a model delete or clear an import a crash interrupted.
+            from app.services.local_models import store as native_models
+
+            native_models.recover()
+    except Exception:  # noqa: BLE001 - leftovers must never stop Neo from starting
+        _LOG.exception("native_reap_failed")
     # Guest sessions live only in this process's memory, so guest storage found at
     # startup belongs to a process that crashed or was killed before shutdown
     # cleanup ran, and no session can ever reach it again.
@@ -392,6 +406,7 @@ async def _lifespan(_app: FastAPI):
     # Long-lived streams watch this and end themselves, so the server is not left
     # waiting on a browser tab that would otherwise hold its connection forever.
     shutdown.begin()
+    await run_in_threadpool(native_supervisor.stop_all)
     cleanup_guests()
     await run_in_threadpool(checkpoint_databases)
 
@@ -441,6 +456,7 @@ def create_app() -> FastAPI:
     app.include_router(llm_registry_router, prefix="/api")
     app.include_router(local_models_router, prefix="/api")
     app.include_router(model_compare_router, prefix="/api")
+    app.include_router(native_runtime_router, prefix="/api")
     app.include_router(provider_runtime_router, prefix="/api")
     app.include_router(evaluation_router, prefix="/api")
     app.include_router(external_agents_router, prefix="/api")

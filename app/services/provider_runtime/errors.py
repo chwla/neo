@@ -42,12 +42,16 @@ class ProviderFailure(RuntimeError):
 _PROVIDER_LABELS = {
     "ollama": "Ollama",
     "openai_compatible": "The model provider",
+    "native": "Neo's built-in engine",
     "mock": "The mock provider",
     "disabled": "The model provider",
 }
 _DEFAULT_LABEL = "The model provider"
 #: How to word "make it reachable again" for a provider the user runs themselves.
-_RESTART_HINTS = {"ollama": "Check that Ollama is running, then try again."}
+_RESTART_HINTS = {
+    "ollama": "Check that Ollama is running, then try again.",
+    "native": "Check the built-in engine in Settings, then try again.",
+}
 _DEFAULT_RESTART_HINT = "Check that it is reachable, then try again."
 
 #: A connection that never reached the provider. ``requests`` wraps the urllib3 cause in

@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Any, Literal, Protocol
@@ -73,6 +76,10 @@ class LLMChatResult(BaseModel):
     load_ms: int | None = None
     prefill_ms: int | None = None
     decode_ms: int | None = None
+    #: Prompt tokens served from the engine's prompt cache, and those evaluated anew,
+    #: where the engine reports them (llama.cpp's ``timings``).
+    cached_tokens: int | None = None
+    prefill_tokens: int | None = None
 
 
 class ChatTurn(BaseModel):
@@ -111,7 +118,7 @@ class ProviderUsagePersistenceError(RuntimeError):
 class LLMConfig(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")
     name: str = Field(min_length=1, max_length=120)
-    provider: Literal["ollama", "openai_compatible"]
+    provider: Literal["ollama", "openai_compatible", "native"]
     model: str = Field(min_length=1, max_length=240)
     base_url: str = Field(min_length=1, max_length=500)
     api_key_env: str | None = Field(default=None, max_length=120)
@@ -842,12 +849,211 @@ class OllamaClient(BaseLLMClient):
             response.close()
 
 
+#: Endpoints that refused ``stream_options``: their streams are requested without it, so
+#: they report no token counts, for the rest of the process.
+_STREAM_USAGE_REFUSED: set[str] = set()
+_STREAM_USAGE_LOCK = RLock()
+#: How much of a provider's error text an exception carries (it is logged, never shown).
+_ERROR_EXCERPT_CHARS = 300
+
+
+def _error_excerpt(body: Any, fallback: str = "") -> str:
+    """The provider's own error text from an error body, bounded and on one line.
+
+    OpenAI-style servers answer ``{"error": {"message", "type", "code"}}``; others send
+    ``{"error": "..."}``, ``{"message": ...}``, ``{"detail": ...}`` or plain text. The
+    text is what lets a request too long for the model's window be told apart from a
+    configuration problem: both arrive as a 400.
+    """
+
+    text = ""
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict):
+            text = " ".join(
+                str(error[key]) for key in ("message", "type", "code") if error.get(key)
+            )
+            if not text:
+                text = str(error.get("detail") or "")
+        elif error:
+            text = str(error)
+    elif isinstance(body, str):
+        text = body
+    return " ".join((text or fallback).split())[:_ERROR_EXCERPT_CHARS]
+
+
+def _response_error_text(response: requests.Response) -> str:
+    try:
+        body: Any = response.json()
+    except ValueError:
+        body = None
+    try:
+        raw = response.text or ""
+    except Exception:  # noqa: BLE001 - an unreadable body just adds nothing
+        raw = ""
+    return _error_excerpt(body, raw)
+
+
+def _rejected_stream_options(exc: Exception) -> bool:
+    """Whether a 4xx says the server does not accept ``stream_options``."""
+
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status not in (400, 422):
+        return False
+    return "stream_options" in f"{exc} {getattr(response, 'text', '') or ''}".lower()
+
+
+#: How often a stream's watcher asks whether the caller has stopped.
+_STOP_CHECK_SECONDS = 0.05
+
+
+def _response_socket(response: Any) -> socket.socket | None:
+    """The socket a streamed ``requests`` reply is read from, or None if it cannot be found."""
+
+    raw = getattr(response, "raw", None)
+    sock = getattr(getattr(raw, "connection", None), "sock", None)
+    if not isinstance(sock, socket.socket):
+        try:  # the standard library response under urllib3's
+            sock = raw._fp.fp.raw._sock  # type: ignore[union-attr]
+        except AttributeError:
+            return None
+    return sock if isinstance(sock, socket.socket) else None
+
+
+@contextmanager
+def _closed_when_stopped(
+    response: Any, should_stop: Callable[[], bool] | None
+) -> Iterator[None]:
+    """Shut the reply's socket down as soon as ``should_stop`` says so.
+
+    Reading a stream asks ``should_stop`` only when a line arrives, and while a local
+    engine reads a long prompt nothing arrives for seconds (minutes on a slow CPU): the
+    engine went on reading a prompt nobody wanted, and the next message waited behind
+    it. A watcher shuts the socket down instead, which wakes the blocked read and is
+    what tells the server to stop. It needs the reply's headers, which llama-server and
+    hosted APIs send at once; a server that sends them only after reading the prompt
+    (Ollama) has no socket to shut here until then.
+    """
+
+    sock = _response_socket(response) if should_stop is not None else None
+    if sock is None or should_stop is None:
+        yield
+        return
+    lock = threading.Lock()
+    done = threading.Event()
+
+    def watch() -> None:
+        while not done.wait(_STOP_CHECK_SECONDS):
+            try:
+                stopping = bool(should_stop())
+            except Exception:  # noqa: BLE001 - a failing check leaves the per-line check
+                return
+            if stopping:
+                with lock:
+                    if not done.is_set():  # never a socket the reply has finished with
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                return
+
+    threading.Thread(target=watch, name="neo-stream-stop", daemon=True).start()
+    try:
+        yield
+    finally:
+        with lock:
+            done.set()
+
+
+def _stream_chunks(
+    response: requests.Response, should_stop: Callable[[], bool] | None = None
+) -> Iterator[dict[str, Any] | None]:
+    """The JSON chunks of an OpenAI-style event stream, then ``None`` once it is complete.
+
+    A stream is complete when it says so: ``data: [DONE]`` or a choice with a
+    ``finish_reason``. One that simply stops was cut off, so ``None`` never comes and
+    the caller must not treat what arrived as the whole reply. An error event raises,
+    the way a failed status would have, with the provider's own text for the logs.
+    ``should_stop`` is asked at every line, keep-alives included, and between lines a
+    watcher shuts the reply down when it says so (``_closed_when_stopped``); either way
+    the call ends in ``GenerationCancelled``.
+    """
+
+    finished = False
+    with _closed_when_stopped(response, should_stop):
+        try:
+            for raw_line in response.iter_lines():
+                if should_stop is not None and should_stop():
+                    raise GenerationCancelled("the model call was cancelled")
+                if not raw_line:
+                    continue
+                line = raw_line.decode() if isinstance(raw_line, bytes) else str(raw_line)
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    finished = True
+                    break
+                chunk = json.loads(data)
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    # A failure after the reply started arrives as an event, not a status code.
+                    raise requests.HTTPError(
+                        _error_excerpt(chunk, "the provider reported an error"),
+                        response=response,
+                    )
+                if any(choice.get("finish_reason") for choice in chunk.get("choices") or []):
+                    finished = True
+                yield chunk
+        except GenerationCancelled:
+            raise
+        except Exception:
+            if should_stop is not None and should_stop():
+                # The watcher shut the reply down under the read.
+                raise GenerationCancelled("the model call was cancelled") from None
+            raise
+        if not finished and should_stop is not None and should_stop():
+            raise GenerationCancelled("the model call was cancelled")
+    if finished:
+        yield None
+
+
+def _timing_metrics(timings: Any) -> dict[str, int]:
+    """llama.cpp's ``timings`` as Neo's metrics; empty for a server that sends none.
+
+    ``cache_n`` is the part of the prompt served from the prompt cache, ``prompt_n``
+    the part actually evaluated, so prefill speed can be measured on cold tokens only.
+    """
+
+    if not isinstance(timings, dict):
+        return {}
+    metrics: dict[str, int] = {}
+    for source, target in (("prompt_ms", "prefill_ms"), ("predicted_ms", "decode_ms")):
+        value = timings.get(source)
+        if isinstance(value, (int, float)) and value >= 0:
+            metrics[target] = int(round(value))
+    for source, target in (("cache_n", "cached_tokens"), ("prompt_n", "prefill_tokens")):
+        value = timings.get(source)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            metrics[target] = value
+    return metrics
+
+
 class OpenAICompatibleClient(BaseLLMClient):
+    #: Reported on results; a subclass serving another engine names itself.
+    provider_name = "openai_compatible"
+
     def __init__(
         self, model: str, base_url: str, timeout: int, num_predict: int, api_key: str | None = None
     ) -> None:
         self.model, self.base_url = model, base_url.rstrip("/")
         self.timeout, self.num_predict, self.api_key = timeout, num_predict, api_key
+
+    def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
+        return requests.post(url, **kwargs)
+
+    def _http_get(self, url: str, **kwargs: Any) -> requests.Response:
+        return requests.get(url, **kwargs)
 
     @property
     def headers(self) -> dict[str, str]:
@@ -868,13 +1074,51 @@ class OpenAICompatibleClient(BaseLLMClient):
                 "request elsewhere",
                 response=response,
             )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            # ``raise_for_status`` names only the status and the URL. The body is what
+            # says why: a request too long for the window is a 400 like a bad setting.
+            kind = "Client Error" if response.status_code < 500 else "Server Error"
+            detail = _response_error_text(response)
+            message = f"{response.status_code} {kind}: {response.reason or ''}".rstrip(": ")
+            raise requests.HTTPError(
+                f"{message}: {detail}" if detail else message, response=response
+            )
         return response
+
+    def _open_stream(self, body: dict[str, Any]) -> requests.Response:
+        """POST a streamed request, asking for token counts where the server allows it."""
+
+        body = {**body, "stream": True}
+        with _STREAM_USAGE_LOCK:
+            with_usage = self.base_url not in _STREAM_USAGE_REFUSED
+        if with_usage:
+            body["stream_options"] = {"include_usage": True}
+        try:
+            return self._post_stream(body)
+        except requests.HTTPError as exc:
+            if not (with_usage and _rejected_stream_options(exc)):
+                raise
+        with _STREAM_USAGE_LOCK:
+            _STREAM_USAGE_REFUSED.add(self.base_url)
+        body.pop("stream_options", None)
+        return self._post_stream(body)
+
+    def _post_stream(self, body: dict[str, Any]) -> requests.Response:
+        return self._checked(
+            self._http_post(
+                f"{self.base_url}/chat/completions",
+                headers=self.headers,
+                json=body,
+                stream=True,
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
+        )
 
     def is_available(self) -> bool:
         try:
             self._checked(
-                requests.get(
+                self._http_get(
                     f"{self.base_url}/models",
                     headers=self.headers,
                     timeout=3,
@@ -888,7 +1132,7 @@ class OpenAICompatibleClient(BaseLLMClient):
     def model_is_installed(self) -> bool:
         try:
             response = self._checked(
-                requests.get(
+                self._http_get(
                     f"{self.base_url}/models",
                     headers=self.headers,
                     timeout=3,
@@ -954,7 +1198,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 if should_stop is not None and not tools:
                     return self._streamed_result(body, messages, started, should_stop)
                 response = self._checked(
-                    requests.post(
+                    self._http_post(
                         f"{self.base_url}/chat/completions",
                         headers=self.headers,
                         json=body,
@@ -989,8 +1233,9 @@ class OpenAICompatibleClient(BaseLLMClient):
             total_tokens=usage.get("total_tokens"),
             duration_ms=int((time.perf_counter() - started) * 1000),
             finish_reason=str(payload["choices"][0].get("finish_reason") or "stop"),
-            provider_name="openai_compatible",
+            provider_name=self.provider_name,
             model_name=self.model,
+            **_timing_metrics(payload.get("timings")),
         )
 
     def _streamed_result(
@@ -1002,35 +1247,20 @@ class OpenAICompatibleClient(BaseLLMClient):
     ) -> LLMChatResult:
         """One answer read as a stream, so the caller can stop it, and a slow server is waited
         for piece by piece rather than for its whole answer at once."""
-        body = {**body, "stream": True}
-        response = self._checked(
-            requests.post(
-                f"{self.base_url}/chat/completions",
-                headers=self.headers,
-                json=body,
-                timeout=self.timeout,
-                allow_redirects=False,
-                stream=True,
-            )
-        )
+        response = self._open_stream(body)
         content: list[str] = []
         reasoning: list[str] = []
         finish_reason = "stop"
         usage: dict[str, Any] = {}
+        timings: dict[str, Any] | None = None
+        complete = False
         try:
-            for raw_line in response.iter_lines():
-                if should_stop():
-                    raise GenerationCancelled("the model call was cancelled")
-                if not raw_line:
-                    continue
-                line = raw_line.decode() if isinstance(raw_line, bytes) else str(raw_line)
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
+            for chunk in _stream_chunks(response, should_stop):
+                if chunk is None:
+                    complete = True
                     break
-                chunk = json.loads(data)
                 usage = chunk.get("usage") or usage
+                timings = chunk.get("timings") or timings
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
                     if delta.get("content"):
@@ -1042,6 +1272,8 @@ class OpenAICompatibleClient(BaseLLMClient):
                         finish_reason = str(choice["finish_reason"])
         finally:
             response.close()
+        if not complete:
+            raise requests.ConnectionError("The provider closed the reply before it finished.")
         raw = "".join(content)
         return LLMChatResult(
             content=self.clean_response(raw),
@@ -1052,35 +1284,34 @@ class OpenAICompatibleClient(BaseLLMClient):
             total_tokens=usage.get("total_tokens"),
             duration_ms=int((time.perf_counter() - started) * 1000),
             finish_reason=finish_reason,
-            provider_name="openai_compatible",
+            provider_name=self.provider_name,
             model_name=self.model,
+            **_timing_metrics(timings),
         )
 
     def chat_stream(
-        self, messages: list[LLMMessage], temperature: float = 0.4, num_predict: int | None = None
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.4,
+        num_predict: int | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
+        """``should_stop`` ends the call (``GenerationCancelled``) even before anything has
+        arrived, while the server is still reading the prompt."""
+
         started = time.perf_counter()
-        response = self._checked(
-            requests.post(
-                f"{self.base_url}/chat/completions",
-                headers=self.headers,
-                json=self._payload(messages, temperature, num_predict, True),
-                stream=True,
-                timeout=self.timeout,
-                allow_redirects=False,
-            )
-        )
+        response = self._open_stream(self._payload(messages, temperature, num_predict, True))
         usage: dict[str, Any] = {}
+        timings: dict[str, Any] | None = None
         finish_reason: str | None = None
+        complete = False
         try:
-            for line in response.iter_lines(decode_unicode=True):
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
+            for chunk in _stream_chunks(response, should_stop):
+                if chunk is None:
+                    complete = True
                     break
-                chunk = json.loads(data)
                 usage = chunk.get("usage") or usage
+                timings = chunk.get("timings") or timings
                 choice = (chunk.get("choices") or [{}])[0]
                 finish_reason = choice.get("finish_reason") or finish_reason
                 delta = choice.get("delta", {})
@@ -1099,6 +1330,10 @@ class OpenAICompatibleClient(BaseLLMClient):
             # Closing the response is what stops a hosted model generating (and
             # billing) a reply the person stopped.
             response.close()
+        if not complete:
+            # No final frame: the reply was cut off. Ending without "done" is how every
+            # client says so; the runtime then keeps what arrived and reports it.
+            return
         yield {
             "type": "done",
             "prompt_tokens": usage.get("prompt_tokens"),
@@ -1106,6 +1341,7 @@ class OpenAICompatibleClient(BaseLLMClient):
             "total_tokens": usage.get("total_tokens"),
             "duration_ms": int((time.perf_counter() - started) * 1000),
             "finish_reason": str(finish_reason or "stop"),
+            **_timing_metrics(timings),
         }
 
 
@@ -1217,6 +1453,11 @@ class LLMRegistry:
         }
         if config.provider == "ollama":
             return OllamaClient(**common)
+        if config.provider == "native":
+            from app.services.native_runtime.client import NativeClient
+
+            return NativeClient(config.model, timeout=common["timeout"],
+                                num_predict=common["num_predict"])
         return OpenAICompatibleClient(**common, api_key=config.resolved_api_key())
 
 

@@ -8,6 +8,7 @@ from app.services.llm import (
     call_label,
 )
 from app.services.llm_registry import key_policy
+from app.services.llm_registry.engines import engine_traits
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -73,6 +74,19 @@ def build_client(
         return DisabledClient(model.get("model_name") or "disabled")
     if provider_type == "mock":
         return MockClient(model["model_name"])
+    if engine_traits(provider).managed:
+        # Neo's own engine: no endpoint or key to configure; the instance is started on
+        # demand and its context is fixed per instance (``num_ctx`` is what is needed).
+        from app.core.config import get_settings
+        from app.services.native_runtime.client import NativeClient
+
+        return NativeClient(
+            model["model_name"],
+            timeout=timeout or provider["timeout_seconds"],
+            num_predict=num_predict or model.get("max_output_tokens") or 160,
+            num_ctx=num_ctx,
+            disable_thinking=disable_thinking,
+        ) if get_settings().native_runtime_enabled else DisabledClient(model["model_name"])
     base_url = provider.get("base_url")
     if not base_url:
         raise ProviderConfigurationError("LLM provider has no configured base URL.")

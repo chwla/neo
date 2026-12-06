@@ -169,6 +169,10 @@ def _boot() -> Any | None:
 
         add_deps_to_path()
 
+        # Importing searx sets the root logger's level for the whole process
+        # (searx/__init__.py: logging.root.setLevel(WARNING)), which silenced Neo's own
+        # INFO diagnostics even where logging had been configured to show them.
+        root_level = logging.root.level
         try:
             from searx.webapp import app  # noqa: PLC0415 -- import *is* the boot
         except SystemExit as exc:
@@ -185,6 +189,8 @@ def _boot() -> Any | None:
             _BOOT_ERROR = f"SearXNG failed to load: {exc}"
             logger.exception("Embedded SearXNG failed to boot")
             return None
+        finally:
+            logging.root.setLevel(root_level)
 
         _quiet_searx_logging()  # webapp's own init reconfigures logging
         _APP = app

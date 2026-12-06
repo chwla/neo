@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from app.services.llm import BaseLLMClient, LLMChatResult, LLMMessage, call_label
+from app.services.provider_runtime import streaming
 from app.services.provider_runtime.errors import (
     ContextTooLargeError,
     ProviderFailure,
@@ -113,6 +114,29 @@ class ProviderRuntimeClient(BaseLLMClient):
         except Exception:
             return False
 
+    def supports_vision(self) -> bool:
+        """Whether the routed model can be shown images.
+
+        Chat asks this before attaching gallery images; a model that cannot see gets
+        their captions instead. Without it chat always took the caption path, even for
+        a vision model. The registry flag is the user's own statement and wins; a
+        false there means "unknown", so the provider is asked next where it can say
+        (Ollama reports a model's capabilities). Anything that cannot answer is blind.
+        """
+
+        try:
+            from app.services.llm_registry.providers import build_client
+            from app.services.provider_runtime.router import select
+
+            route = select("chat", self.route_name)
+            if bool((route.get("model_record") or {}).get("supports_vision")):
+                return True
+            client = build_client(route["provider_record"], route["model_record"])
+            probe = getattr(client, "supports_vision", None)
+            return bool(probe()) if callable(probe) else False
+        except Exception:
+            return False
+
     def chat_with_metadata(
         self,
         messages: list[LLMMessage],
@@ -211,6 +235,9 @@ class ProviderRuntimeClient(BaseLLMClient):
                 # pressed Stop, or the turn was cancelled. Stop the model as well,
                 # rather than let it keep generating a reply nobody will see.
                 self.runtime.cancel_stream(session["id"])
+        scope = streaming.current_scope()
+        if session["status"] == "cancelled" and scope is not None and scope.stopped:
+            raise streaming.StreamStopped("the caller stopped this model call")
         if session["status"] == "completed":
             usage = session.get("provider_usage") or {}
             self.last_metadata = {

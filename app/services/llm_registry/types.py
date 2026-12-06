@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-ProviderType = Literal["ollama", "openai_compatible", "disabled", "mock"]
+ProviderType = Literal["ollama", "openai_compatible", "native", "disabled", "mock"]
 
 
 #: Keys Neo itself uses for web search. Named like provider keys, so the suffix

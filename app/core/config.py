@@ -114,6 +114,27 @@ class Settings(BaseSettings):
     #: a small model, minutes for a large one). That cost lands on whoever
     #: starts a new conversation, which is exactly when it is least expected.
     ollama_keep_alive: str = Field(default="30m")
+    #: The built-in llama.cpp engine ("native" provider). Off until its compatibility
+    #: and reliability have been demonstrated; nothing starts it while this is off.
+    native_runtime_enabled: bool = Field(default=False)
+    #: Machine-level home for the engine and its models. Empty means the platform's
+    #: application-data folder (``~/Library/Application Support/Neo`` on macOS,
+    #: ``%LOCALAPPDATA%\Neo`` on Windows, ``$XDG_DATA_HOME/neo`` elsewhere). Never
+    #: per profile: one engine and one copy of each model serve every profile.
+    native_home: str = Field(default="")
+    #: How long an engine instance nobody is using stays loaded (same as Ollama's).
+    native_keep_alive: str = Field(default="30m")
+    #: Developer override: run this ``llama-server`` instead of the pinned, verified
+    #: one. Reported as unverified everywhere it shows.
+    native_runtime_path: str = Field(default="")
+    #: Confine the engine with the platform's sandbox where Neo has one (macOS:
+    #: Seatbelt). Turning it off is shown as reduced protection, never hidden.
+    native_sandbox: bool = Field(default=True)
+    #: macOS: let the sandboxed engine write the per-user Metal shader caches.
+    #: Without it every load recompiles llama.cpp's shaders (about 8 s on an M5);
+    #: with it a compromised engine could write those caches, which every app of
+    #: this user shares. Off until that trade-off is decided.
+    native_sandbox_metal_cache: bool = Field(default=False)
     chat_num_predict: int = Field(default=2048)
     chat_history_turns: int = Field(default=8, ge=1, le=24)
     #: The history a prompt replays starts on a multiple of this many messages

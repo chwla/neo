@@ -47,6 +47,7 @@ from app.services.memory.contracts import DetachMemorySourceCommand, TargetRevis
 from app.services.memory.factory import build_memory_runtime
 from app.services.memory_chat import build_chat_memory_runtime
 from app.services.profile_accounts import database_identity_for_profile, profile_database
+from app.services.provider_runtime import streaming
 from app.services.provider_runtime.errors import (
     ContextTooLargeError,
     ProviderFailure,
@@ -76,6 +77,9 @@ _GENERATION_THREADS: dict[str, str] = {}
 #: Generations the person stopped whose worker thread is still letting go. Alive
 #: (profile deletion waits for them) but no longer holding a turn slot.
 _RELEASED_GENERATIONS: set[str] = set()
+#: Generation id -> the stop scope its model streams run in, so Stop reaches a model
+#: that is still reading the prompt and has sent nothing the worker could notice.
+_GENERATION_STOPS: dict[str, streaming.StopScope] = {}
 _GENERATION_THREADS_LOCK = Lock()
 
 
@@ -1031,6 +1035,12 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
         # touch an ORM instance that may be unbound (the claim itself raised),
         # rebound to ``None``, or expired by the rollback it performs first.
         llm_id: str | None = None
+        partial_response = ""
+        thinking = ""
+        stops = streaming.StopScope()
+        stops_token = streaming.enter_scope(stops)
+        with _GENERATION_THREADS_LOCK:
+            _GENERATION_STOPS[generation_id] = stops
         try:
             generation = _claim_generation(db, generation_id, lease_token)
             if generation is None:
@@ -1191,6 +1201,16 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                     agent_events.RUN_FAILED,
                     {"error": "The response ended without a completion event."},
                 )
+        except streaming.StreamStopped:
+            # Stop reached the model directly (``cancel_chat_generation``), before it
+            # sent anything this loop could notice: the same ending as a lost lease.
+            db.rollback()
+            _persist_cancelled_partial(db, generation_id, partial_response, thinking)
+            stopped_chat_id = _chat_id_for_generation(db, generation_id)
+            if stopped_chat_id is not None:
+                _ChatEventEmitter(stopped_chat_id, generation_id).event(
+                    agent_events.RUN_CANCELLED, {"reply": partial_response}
+                )
         except Exception as exc:
             db.rollback()
             if isinstance(exc, ContextTooLargeError):
@@ -1234,9 +1254,11 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 )
         finally:
             db.close()
+            streaming.exit_scope(stops_token)
             with _GENERATION_THREADS_LOCK:
                 _GENERATION_THREADS.pop(generation_id, None)
                 _RELEASED_GENERATIONS.discard(generation_id)
+                _GENERATION_STOPS.pop(generation_id, None)
             # After the discard, never before: until this turn has let go of its
             # slot, the pump would count it and find no room for the turn waiting
             # on it. Still inside ``profile_database``, so the pump reads the
@@ -1868,6 +1890,7 @@ def warm_chat_model(payload: ChatWarmRequest | None = None) -> dict[str, str]:
     done (``provider_runtime.warmup``).
     """
 
+    from app.services.llm_registry.engines import engine_traits
     from app.services.provider_runtime.router import select
 
     payload = payload or ChatWarmRequest()
@@ -1877,7 +1900,7 @@ def warm_chat_model(payload: ChatWarmRequest | None = None) -> dict[str, str]:
         route = select("chat", "chat")
     except Exception:
         return {"status": "no_route"}
-    if route["provider"] != "ollama":
+    if not engine_traits(route["provider"]).primes:
         return {"status": "not_local"}
     try:
         queued = _prepare_chat(
@@ -2572,6 +2595,11 @@ def cancel_chat_generation(
         with _GENERATION_THREADS_LOCK:
             if generation_id in _GENERATION_THREADS:
                 _RELEASED_GENERATIONS.add(generation_id)
+            stops = _GENERATION_STOPS.get(generation_id)
+        if stops is not None:
+            # The worker notices the row at its next event, which a model still
+            # reading the prompt does not send: stop its model call directly too.
+            stops.stop()
         # The worker will notice at its next event, but it may be blocked on the
         # provider for a while yet. Saying so here is what makes Stop feel like
         # it stopped something.

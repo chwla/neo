@@ -12,6 +12,7 @@ import requests
 from app.core.config import get_settings
 from app.services.llm import LLMConfig, LLMRegistry, ollama_supports_vision
 from app.services.llm_registry import key_policy, store
+from app.services.llm_registry.engines import NATIVE_ENGINE_KEY, engine_traits
 from app.services.llm_registry.types import (
     ModelCreate,
     ModelUpdate,
@@ -23,6 +24,9 @@ from app.services.llm_registry.types import (
 # Providers already attempted in this process, so an unreachable Ollama costs one
 # short timeout per provider per process rather than one per request.
 _DISCOVERY_ATTEMPTED: set[str] = set()
+#: The native model store's journal sequence last mirrored, per profile database.
+_NATIVE_SYNCED: dict[str, int] = {}
+NATIVE_PROVIDER_ID = "native-default"
 
 #: The routes the composer's model picker binds. Both chat and agent runs are
 #: started from the same dropdown, so a selection has to move both.
@@ -52,6 +56,9 @@ def _slug(value: str, fallback: str) -> str:
 
 class LLMRegistryService:
     def __init__(self, *, initialize: bool = True) -> None:
+        #: Native models this service instance added to the registry, so a discovery
+        #: reports a model that the sync at start-up already picked up.
+        self._native_added: list[str] = []
         if initialize:
             store.initialize_llm_registry_tables()
             self.ensure_defaults()
@@ -142,7 +149,79 @@ class LLMRegistryService:
         self._refresh_environment_default()
         self._migrate_legacy_json()
         self._autodiscover_once()
+        self._sync_native_models()
         self._ensure_default_routes()
+
+    def _sync_native_models(self, *, force: bool = False) -> list[str]:
+        """Mirror Neo's own model store into this profile's registry and picker.
+
+        Only while the built-in engine is turned on. Rows are added for new models and
+        turned off (never deleted) for models no longer in the store, so a route or a
+        user's edits are not lost if a model is imported again. Cheap when nothing
+        changed: the store's journal sequence is compared first.
+        """
+
+        settings = get_settings()
+        if not settings.native_runtime_enabled:
+            return []
+        from app.services.local_models import store as native_store
+
+        key = str(settings.database_url)
+        current = native_store.seq()
+        provider = self.get_provider(NATIVE_PROVIDER_ID)
+        if not force and provider and _NATIVE_SYNCED.get(key) == current:
+            return []
+        if provider is None:
+            provider = self.create_provider(
+                ProviderCreate(
+                    id=NATIVE_PROVIDER_ID,
+                    name="Neo built-in",
+                    provider_type="native",
+                    base_url=NATIVE_ENGINE_KEY,
+                    enabled=True,
+                    priority=50,
+                    timeout_seconds=settings.chat_timeout_seconds,
+                    metadata={"source": "native_store"},
+                )
+            )
+        entries = {entry["id"]: entry for entry in native_store.list_models()}
+        rows = {row["model_name"]: row for row in self.list_models(provider["id"])}
+        added: list[str] = []
+        for model_id, entry in entries.items():
+            row = rows.get(model_id)
+            if row is not None:
+                if not row.get("enabled") and (row.get("metadata") or {}).get("store_missing"):
+                    metadata = {**(row.get("metadata") or {}), "store_missing": False}
+                    self.update_model(row["id"], ModelUpdate(enabled=True, metadata=metadata))
+                continue
+            embedding = entry.get("kind") == "embedding"
+            self.create_model(
+                ModelCreate(
+                    id=_slug(f"{provider['id']}-{model_id}", str(uuid.uuid4())),
+                    provider_id=provider["id"],
+                    model_name=model_id,
+                    display_name=str(entry.get("name") or model_id)[:240],
+                    context_window=entry.get("context_length"),
+                    max_output_tokens=None if embedding else settings.chat_num_predict,
+                    # Grammar-constrained JSON works with any model on llama.cpp; tool
+                    # calling is left off for imports until it is verified (P5/P6).
+                    supports_json=not embedding,
+                    supports_vision=bool(entry.get("mmproj")),
+                    supports_embeddings=embedding,
+                    capabilities=dict(entry.get("capabilities") or {}),
+                    metadata={"source": "native_store", "sha256": entry["file"]["sha256"],
+                              "architecture": entry.get("architecture"),
+                              "verified_source": bool(entry.get("verified_source"))},
+                )
+            )
+            added.append(model_id)
+        for name, row in rows.items():
+            if name not in entries and row.get("enabled"):
+                metadata = {**(row.get("metadata") or {}), "store_missing": True}
+                self.update_model(row["id"], ModelUpdate(enabled=False, metadata=metadata))
+        _NATIVE_SYNCED[key] = current
+        self._native_added.extend(added)
+        return added
 
     def _autodiscover_once(self) -> None:
         """Register whatever the local Ollama already serves, once per provider.
@@ -588,6 +667,19 @@ class LLMRegistryService:
         provider = self.get_provider(provider_id)
         if not provider:
             raise LookupError("LLM provider not found.")
+        if engine_traits(provider).managed:
+            self._sync_native_models(force=True)
+            added_names = set(self._native_added)
+            models = self.list_models(provider_id)
+            return {
+                "added": [m for m in models if m["model_name"] in added_names],
+                "already_registered": sorted(
+                    m["model_name"] for m in models if m["model_name"] not in added_names
+                ),
+                "picker_added": [],
+                "context_repaired": [],
+                "vision_repaired": [],
+            }
         if provider.get("provider_type") != "ollama":
             raise ValueError("Model discovery is only supported for Ollama providers.")
         base_url = (provider.get("base_url") or "").rstrip("/")
@@ -657,24 +749,34 @@ class LLMRegistryService:
         selection moves both routes -- binding only chat would leave an agent run
         answering on whatever model it was seeded with.
         """
+        target = self.picker_route_target(model_name, base_url)
+        if target is None:
+            return False
+        provider, model = target
+        for route_name in PICKER_ROUTES:
+            self.update_route(
+                route_name,
+                RouteUpdate(
+                    provider_id=provider["id"],
+                    model_id=model["id"],
+                    metadata={"source": "picker_selection"},
+                ),
+            )
+        return True
+
+    def picker_route_target(
+        self, model_name: str, base_url: str | None
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """The enabled registry provider and model a picker entry would bind to, if any."""
+
         wanted = (base_url or "").rstrip("/")
         for provider in self.list_providers():
             if wanted and str(provider.get("base_url") or "").rstrip("/") != wanted:
                 continue
             for model in self.list_models(provider["id"]):
-                if model["model_name"] != model_name or not model.get("enabled"):
-                    continue
-                for route_name in PICKER_ROUTES:
-                    self.update_route(
-                        route_name,
-                        RouteUpdate(
-                            provider_id=provider["id"],
-                            model_id=model["id"],
-                            metadata={"source": "picker_selection"},
-                        ),
-                    )
-                return True
-        return False
+                if model["model_name"] == model_name and model.get("enabled"):
+                    return provider, model
+        return None
 
     def _picker_id(self, provider_id: str, model_name: str) -> str:
         return _slug(f"{provider_id}-{model_name}", "llm")
@@ -686,7 +788,8 @@ class LLMRegistryService:
         Settings is invisible in chat -- it shows in the registry but cannot be selected.
         """
         provider = self.get_provider(model["provider_id"])
-        if not provider or provider.get("provider_type") not in {"ollama", "openai_compatible"}:
+        traits = engine_traits(provider)
+        if not provider or not (traits.needs_base_url or traits.managed):
             return
         if model.get("supports_embeddings"):
             return

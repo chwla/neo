@@ -94,6 +94,7 @@ Thumbs.db
 !/scripts/manual_memory_v2_phase6.py
 !/scripts/memory_v2_index_worker.py
 !/scripts/setup_searxng.py
+!/scripts/setup_native_runtime.py
 !/scripts/research_live_check.py
 !/scripts/benchmark_optimizations.py
 # Profile storage. Every account's own SQLite database, uploaded files, gallery

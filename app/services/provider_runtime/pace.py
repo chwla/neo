@@ -51,6 +51,10 @@ MAX_RUN_SECONDS = 24 * 3600
 COLD_LOAD_MS = 500
 
 
+#: Fewest evaluated prompt tokens that make a cold-rate sample (as ``performance``).
+_MIN_COLD_TOKENS = 64
+
+
 def _prefill_rate(cold: list[float], any_start: list[float]) -> float | None:
     """How fast a prompt is read when nothing of it is cached.
 
@@ -144,7 +148,15 @@ def _measure(model: str, route: str, rows: list[sqlite3.Row]) -> ModelPace | Non
         if isinstance(completion, int) and completion > 0 and decode_ms:
             decode.append(completion / (decode_ms / 1000))
         prompt, prefill_ms = usage.get("prompt_tokens"), usage.get("prefill_ms")
-        if isinstance(prompt, int) and prompt > 0 and prefill_ms:
+        evaluated, cached = usage.get("prefill_tokens"), usage.get("cached_tokens")
+        if isinstance(evaluated, int) and isinstance(cached, int):
+            # The engine reported what it evaluated versus served from its cache, so the
+            # evaluated part alone measures the cold rate, on every request.
+            # A handful of tokens measures overhead, not reading speed.
+            if evaluated >= _MIN_COLD_TOKENS and prefill_ms:
+                prefill.append(evaluated / (prefill_ms / 1000))
+                cold.append(prefill[-1])
+        elif isinstance(prompt, int) and prompt > 0 and prefill_ms:
             prefill.append(prompt / (prefill_ms / 1000))
             if (usage.get("load_ms") or 0) >= COLD_LOAD_MS:
                 cold.append(prefill[-1])

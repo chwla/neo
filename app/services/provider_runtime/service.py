@@ -19,6 +19,7 @@ from app.services.llm import (
     ollama_loaded_model,
     ollama_loaded_model_names,
 )
+from app.services.llm_registry.engines import engine_key, engine_traits, loaded_model_names
 from app.services.llm_registry.providers import build_client
 from app.services.provider_runtime import memory_budget, pace, scheduler, store
 from app.services.provider_runtime.budget import (
@@ -63,6 +64,19 @@ def _accepts(method: Any) -> frozenset[str] | None:
     return _ACCEPTED[key]
 
 
+def _stream_options(client, max_tokens, metadata, cancelled) -> dict[str, Any]:
+    """A streamed call's options; Stop is passed on to clients that can act on it at once.
+
+    Without it the stream is checked for Stop only when the model sends something, and a
+    local engine reading a long prompt sends nothing until it has read all of it.
+    """
+    kwargs: dict[str, Any] = {"num_predict": max_tokens, **_sampling(metadata)}
+    accepted = _accepts(client.chat_stream)
+    if cancelled is not None and (accepted is None or "should_stop" in accepted):
+        kwargs["should_stop"] = cancelled.is_set
+    return kwargs
+
+
 def _chat(client, messages, max_tokens, tools, metadata, json_schema, should_stop):
     """One non-streamed call, passing structured output and cancellation where supported."""
     kwargs: dict[str, Any] = {"num_predict": max_tokens, "tools": tools, **_sampling(metadata)}
@@ -93,6 +107,8 @@ _USAGE_KEYS = (
     "load_ms",
     "prefill_ms",
     "decode_ms",
+    "cached_tokens",
+    "prefill_tokens",
 )
 
 
@@ -105,6 +121,22 @@ def _result_usage(result: Any) -> dict[str, Any]:
 
 
 #: Smallest output limit worth sending; below this a request is refused instead.
+def _prompt_basis(messages: list[LLMMessage]) -> str | None:
+    """Which built-in prompt a request carries, e.g. ``builtin:route_decision``.
+
+    Recorded on the request row so the request log can tell the router, the query
+    planner and the other built-in helpers apart. Only the basis of a public
+    built-in label is kept, never any message text.
+    """
+
+    for message in messages:
+        if getattr(message, "role", None) != "system":
+            continue
+        basis = getattr(getattr(message, "source_label", None), "basis", None)
+        return basis if isinstance(basis, str) and basis.startswith("builtin:") else None
+    return None
+
+
 _MIN_FITTED_OUTPUT = 256
 
 
@@ -137,11 +169,12 @@ def _reuse_loaded_context(provider: dict, model: dict, needed: int) -> int:
     memory (it is held either way) and avoids the reload. Growing is still
     allowed: a request that needs more than is loaded gets what it needs.
 
-    Only Ollama exposes the loaded size, and only when the setting allows it.
-    Anything unknown falls back to the size the request needs.
+    Only an engine whose requests carry their own context size reports it here,
+    and only when the setting allows it. Anything unknown falls back to the size
+    the request needs.
     """
 
-    if provider.get("provider_type") != "ollama":
+    if not engine_traits(provider).load_per_request:
         return needed
     if str(getattr(get_settings(), "ollama_context_reuse", "on")).lower() == "off":
         return needed
@@ -172,7 +205,7 @@ def _request_context(provider: dict, model: dict, needed: int) -> tuple[int, str
     base_url = str(provider.get("base_url") or "")
     name = str(model.get("model_name") or "")
     if (
-        provider.get("provider_type") == "ollama"
+        engine_traits(provider).load_per_request
         and base_url
         and name
         and str(getattr(get_settings(), "ollama_context_reuse", "on")).lower() != "off"
@@ -195,7 +228,7 @@ def _request_context(provider: dict, model: dict, needed: int) -> tuple[int, str
 
 
 def _num_batch_for(provider: dict, model: dict) -> int | None:
-    if provider.get("provider_type") != "ollama":
+    if not engine_traits(provider).load_per_request:
         return None
     try:
         from app.services.performance import pinned_num_batch
@@ -208,7 +241,7 @@ def _num_batch_for(provider: dict, model: dict) -> int | None:
 def _observe(provider: dict, model: dict, usage: dict | None) -> None:
     """Feed a completed request's own timings to the performance tier."""
 
-    if provider.get("provider_type") != "ollama" or not usage:
+    if not engine_traits(provider).local or not usage:
         return
     from app.services.performance import record_sample
 
@@ -344,12 +377,7 @@ class ProviderRuntimeService:
         provider_record = route["provider_record"]
         # Every call made through the runtime is one somebody is waiting for:
         # while it runs, background work on the same local engine yields to it.
-        engine = (
-            provider_record.get("base_url")
-            if provider_record.get("provider_type") == "ollama"
-            else None
-        )
-        with scheduler.foreground(engine, messages):
+        with scheduler.foreground(engine_key(provider_record), messages):
             return self._run_route(
                 route,
                 request_type,
@@ -396,7 +424,13 @@ class ProviderRuntimeService:
             estimates = estimate_tokens(messages, max_tokens)
         budget = context_check(estimates, route["model_record"].get("context_window"), max_tokens)
         safe_metadata, redaction = safe_value(
-            {**metadata, "budget": budget, "message_count": len(messages)}
+            {
+                **metadata,
+                "budget": budget,
+                "message_count": len(messages),
+                "prompt": _prompt_basis(messages),
+                "structured": json_schema is not None,
+            }
         )
         request = (
             store.get_request(existing_id)
@@ -514,7 +548,7 @@ class ProviderRuntimeService:
                     finish_reason: str | None = None
                     store.update_request(request["id"], status="streaming", metadata=safe_metadata)
                     for event in client.chat_stream(
-                        messages, num_predict=max_tokens, **_sampling(metadata)
+                        messages, **_stream_options(client, max_tokens, metadata, cancelled)
                     ):
                         if cancelled and cancelled.is_set():
                             return self._finish(
@@ -634,7 +668,7 @@ class ProviderRuntimeService:
                 # that was more than the request needs (room to grow), retry once at
                 # what it needs; either way nothing grows for a while.
                 memory_retry = False
-                if provider.get("provider_type") == "ollama" and _allocation_failure(exc):
+                if engine_traits(provider).load_per_request and _allocation_failure(exc):
                     memory_budget.note_allocation_failure(
                         str(provider.get("base_url") or ""), str(model.get("model_name") or "")
                     )
@@ -814,9 +848,12 @@ class ProviderRuntimeService:
         provider, model = route["provider_record"], route["model_record"]
         base_url = str(provider.get("base_url") or "").rstrip("/")
         name = str(model.get("model_name") or "")
-        if provider.get("provider_type") != "ollama" or not base_url or not name:
+        traits = engine_traits(provider)
+        if not traits.primes or not base_url or not name:
             return {"status": "not_local"}
-        loaded = ollama_loaded_model_names(base_url)
+        loaded = (
+            loaded_model_names(provider) if traits.managed else ollama_loaded_model_names(base_url)
+        )
         if loaded is None:
             return {"status": "unreachable"}
         if name in loaded and not prefix:
@@ -855,6 +892,9 @@ class ProviderRuntimeService:
                     [LLMMessage(role="system", content=prefix)],
                     temperature=0.0, num_predict=1,
                 )
+            elif traits.managed:
+                # Starting the instance is loading the weights; there is no prompt yet.
+                build_client(provider, model, num_predict=1, num_ctx=num_ctx).load()
             else:
                 requests.post(
                     f"{base_url}/api/chat",

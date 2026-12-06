@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from app.core.config import get_settings
 from app.services.disclosure import Destination, Label, Labeled, join, label_of, require, to_json
+from app.services.llm_registry.engines import engine_traits
 from app.services.provider_runtime import pace as model_pace
 from app.services.research import estimate as run_estimate
 from app.services.research import stopping, strategy
@@ -120,8 +121,6 @@ _STOP_OF_COMPLETION = {
 }
 
 
-#: Providers that run on this machine, where a first call may first have to load the model.
-_LOCAL_PROVIDERS = frozenset({"ollama", "llamacpp", "llama_cpp", "lmstudio", "local"})
 #: Time a run keeps past its research limit to finish: claims, the audit and the summary.
 #: At least this many seconds, whatever the measured pace says.
 _MIN_FINISHING_SECONDS = 120.0
@@ -151,7 +150,8 @@ def machine_hint(capability: ModelCapability) -> model_pace.ModelPace | None:
     written for a GPU. On a machine without one, the model's size and the memory bandwidth
     give a rough speed -- enough to size the first run's time limit so it is not cut short.
     """
-    if capability.provider.lower() not in _LOCAL_PROVIDERS:
+    # Only an engine on this machine may first have to load the model.
+    if not engine_traits(capability.provider).local:
         return None
     try:
         from app.services.local_models import probe, sizing
@@ -683,7 +683,7 @@ class _Run:
         One tiny call does that while nothing else waits on it, and a server that is not
         running at all is found before any searching is done. A slow answer is not a failure.
         """
-        if self.capability.provider.lower() not in _LOCAL_PROVIDERS:
+        if not engine_traits(self.capability.provider).local:
             return ""
         self._emit("planning", 2, "Loading model", "Waking the research model")
         ping = LLMBudget(

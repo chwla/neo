@@ -239,17 +239,16 @@ def _context_window() -> tuple[int | None, bool]:
     provider = route.get("provider_record") or {}
     base_url = str(provider.get("base_url") or "")
     model = str(record.get("model_name") or "")
-    if provider.get("provider_type") != "ollama" or not base_url or not model:
-        return native, False
     try:
-        from app.services import performance
-        from app.services.llm import ollama_loaded_model
+        from app.services.llm_registry import engines
         from app.services.provider_runtime import memory_budget
 
-        if performance.placement(base_url, model) != "cpu":
+        if not engines.engine_traits(provider).load_per_request or not base_url or not model:
+            return native, False
+        if engines.placement(provider, record) != "cpu":
             return native, False
         safe = memory_budget.safe_context(
-            base_url, model, loaded=ollama_loaded_model(base_url, model)
+            base_url, model, loaded=engines.loaded_state(provider, record)
         )
     except Exception:  # noqa: BLE001 - sizing falls back to the native window
         _LOG.debug("agent_context_budget_unavailable", exc_info=True)

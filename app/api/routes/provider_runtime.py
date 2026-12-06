@@ -42,6 +42,15 @@ def requests(limit: int = Query(default=100, ge=1, le=500)):
     return {"requests": service().requests(limit)}
 
 
+@router.get("/warmup")
+def warmup_outcomes():
+    """What background preparation did lately for this profile, newest last."""
+
+    from app.services.provider_runtime import warmup
+
+    return {"outcomes": warmup.recent_for_profile()}
+
+
 @router.get("/requests/{request_id}")
 def request(request_id: str):
     value = service().request(request_id)
