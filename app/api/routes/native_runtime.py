@@ -30,6 +30,10 @@ class ImportRequest(BaseModel):
     projector_path: str | None = Field(default=None, max_length=4096)
 
 
+class SpeedCheckRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+
+
 def _require_enabled() -> None:
     if not get_base_settings().native_runtime_enabled:
         raise HTTPException(status_code=409, detail=_TURNED_OFF)
@@ -77,6 +81,33 @@ def rollback() -> dict:
     except installer.InstallError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"install_id": current.get("install_id"), "previous": current.get("previous")}
+
+
+@router.post("/speed-check")
+def start_speed_check(request: SpeedCheckRequest) -> dict:
+    """Measure a model on this computer's processor and GPU; poll GET /speed-check."""
+
+    from app.services.native_runtime.calibration import CALIBRATION_JOB
+
+    _require_enabled()
+    try:
+        return CALIBRATION_JOB.start(request.model)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/speed-check")
+def speed_check() -> dict:
+    from app.services.native_runtime import calibration
+
+    return {"job": calibration.CALIBRATION_JOB.snapshot(), "results": calibration.results()}
+
+
+@router.post("/speed-check/cancel")
+def cancel_speed_check() -> dict:
+    from app.services.native_runtime.calibration import CALIBRATION_JOB
+
+    return {"cancelled": CALIBRATION_JOB.cancel()}
 
 
 @router.get("/models")

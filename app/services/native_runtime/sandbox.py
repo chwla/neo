@@ -11,9 +11,8 @@ sandbox limits what such an engine could then do. On macOS (Seatbelt) it:
   can only answer on its own loopback port.
 
 Measured on an Apple M5 (neo-tests evidence ``native-p0``): no change to generation
-speed; each load recompiles Metal shaders (about 8 s) because the shared shader cache
-is not writable. ``native_sandbox_metal_cache`` lifts that one restriction, and the
-protection status then names it.
+speed. The engine cannot write a shader cache either, so its GPU programs are compiled
+ahead of time by the engine binary alone (``shader_cache``).
 
 Linux (Landlock) and Windows (low integrity) come later. Until then those platforms run
 with the baseline protections every platform has, and the status says so.
@@ -21,8 +20,10 @@ with the baseline protections every platform has, and the status says so.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -63,7 +64,10 @@ class Confinement:
     denied_trees: tuple[Path, ...] = field(default_factory=tuple)
 
 
-def _metal_cache_dir() -> str | None:
+@functools.lru_cache(maxsize=1)
+def user_cache_dir() -> str | None:
+    """This user's cache folder, where macOS keeps compiled GPU programs."""
+
     try:
         out = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True,
                              text=True, timeout=5, check=False).stdout.strip()
@@ -77,9 +81,6 @@ def protection() -> Protection:
     if not settings.native_sandbox:
         return Protection("basic", None, reason="the engine sandbox is turned off in settings")
     if sys.platform == "darwin" and Path(SANDBOX_EXEC).exists():
-        exceptions = ()
-        if settings.native_sandbox_metal_cache:
-            exceptions = ("may write the shared Metal shader cache of this user account",)
         return Protection(
             "full",
             "seatbelt",
@@ -88,7 +89,6 @@ def protection() -> Protection:
                 "cannot write outside its own temporary folder",
                 "cannot make network connections",
             ),
-            exceptions=exceptions,
         )
     if sys.platform == "darwin":
         return Protection("basic", None, reason="macOS sandbox-exec is not available")
@@ -99,7 +99,7 @@ def _sbpl(path: str | Path) -> str:
     return json.dumps(os.path.realpath(os.fspath(path)))
 
 
-def macos_profile(confinement: Confinement, *, metal_cache: bool) -> str:
+def macos_profile(confinement: Confinement) -> str:
     """The Seatbelt profile; later rules override earlier ones."""
 
     home = os.path.realpath(os.path.expanduser("~"))
@@ -117,11 +117,38 @@ def macos_profile(confinement: Confinement, *, metal_cache: bool) -> str:
     rules += [f"(allow file-read* (literal {_sbpl(p)}))" for p in confinement.readable_files]
     rules.append(f"(allow file-read* (subpath {_sbpl(confinement.runtime_dir)}))")
     rules.append(f"(allow file-read* (subpath {_sbpl(confinement.writable_dir)}))")
-    if metal_cache:
-        cache = _metal_cache_dir()
-        if cache:
-            for name in ("com.apple.metal", "com.apple.metalfe"):
-                rules.append(f"(allow file-write* (subpath {_sbpl(os.path.join(cache, name))}))")
+    return "\n".join(rules)
+
+
+def macos_fill_profile(server: Path, cache: Path | None) -> str:
+    """For running the engine without a model: everything denied but listing the GPU.
+
+    It may run the engine binary, read the system's libraries and the engine's own
+    folder, and talk to the GPU and to macOS's shader compiler. ``cache`` is the one
+    folder it may write, Neo's own; None lets it write nothing. No network at all.
+    """
+
+    folder = _sbpl(server.parent)
+    rules = [
+        "(version 1)",
+        "(deny default)",
+        f"(allow process-exec (literal {_sbpl(server)}))",
+        "(allow file-read-metadata)",
+        '(allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/System")',
+        '  (subpath "/Library/Apple") (subpath "/private/var/db/dyld")',
+        '  (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")',
+        f"  (subpath {folder}))",
+        "(allow sysctl-read)",
+        "(allow iokit-open)",
+        '(allow mach-lookup (global-name "com.apple.bsd.dirhelper")',
+        '  (global-name "com.apple.MTLCompilerService")',
+        '  (xpc-service-name "com.apple.MTLCompilerService"))',
+    ]
+    root = user_cache_dir()
+    if root:
+        rules.append(f'(allow file-read* (regex #"^{re.escape(root)}/app[.]neo[.]engine[.]"))')
+    if cache is not None:
+        rules.append(f"(allow file-write* (subpath {_sbpl(cache)}))")
     return "\n".join(rules)
 
 
@@ -130,7 +157,5 @@ def wrap(argv: list[str], confinement: Confinement) -> tuple[list[str], Protecti
 
     level = protection()
     if level.sandbox == "seatbelt":
-        settings = get_base_settings()
-        profile = macos_profile(confinement, metal_cache=settings.native_sandbox_metal_cache)
-        return [SANDBOX_EXEC, "-p", profile, *argv], level
+        return [SANDBOX_EXEC, "-p", macos_profile(confinement), *argv], level
     return list(argv), level

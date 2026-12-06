@@ -29,6 +29,12 @@ class LaunchConfig:
     threads: int | None = None
     mmproj: Path | None = None
     embeddings: bool = False
+    #: ``gpu`` uses whatever accelerator the engine finds; ``cpu`` uses none.
+    device: str = "gpu"
+    #: Precision of the context's key/value cache: ``f16``, or ``q8_0`` for half the memory.
+    kv_type: str = "f16"
+    #: On the processor: a second copy of the weights, arranged for it.
+    repack: bool = True
 
     def key(self) -> str:
         """Identifies the configuration: an instance is reused only for the same one."""
@@ -59,6 +65,12 @@ def server_args(config: LaunchConfig, *, port: int, key_file: Path) -> list[str]
         "-fa", "auto",
         "--reasoning-format", "deepseek",
     ]
+    if config.device == "cpu":
+        args += ["--device", "none"]
+    if not config.repack:
+        args += ["--no-repack"]
+    if config.kv_type != "f16":
+        args += ["-ctk", config.kv_type, "-ctv", config.kv_type]
     if config.threads:
         args += ["-t", str(config.threads)]
     if config.mmproj is not None:

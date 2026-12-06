@@ -23,6 +23,7 @@ never written to disk.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import http.client
 import json
 import logging
@@ -37,13 +38,13 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.core.config import get_base_settings
 from app.core.paths import IS_WINDOWS, fsync_file, install_root, remove_tree, rename_durably
-from app.services.native_runtime import procinfo, sandbox
+from app.services.native_runtime import procinfo, sandbox, shader_cache
 from app.services.native_runtime.installer import active_runtime, clean_env
 from app.services.native_runtime.launch import HOST, LaunchConfig, server_args
 from app.services.native_runtime.paths import ensure_private_dir, instances_dir, native_home
@@ -60,11 +61,21 @@ _GRACE_SECONDS = 5.0
 #: Longest wait between readiness checks while the engine loads.
 _READY_POLL_MAX = 0.1
 _LOG_LINES = 200
-#: Assumed for the load timeout until a measured disk rate exists (P4).
-_ASSUMED_BYTES_PER_SECOND = 100 * 1024 * 1024
+#: The slowest disk the load timeout allows for (an old hard drive). The timeout only
+#: ends a load that hangs, so it is generous.
+_ASSUMED_BYTES_PER_SECOND = 40 * 1024 * 1024
 _BASE_READY_SECONDS = 30.0
 _IDLE_CHECK_SECONDS = 30.0
 _BIND_FAILURE = re.compile(r"couldn't bind|address already in use", re.IGNORECASE)
+#: What llama.cpp's backends print when memory runs out (CPU, Metal, Vulkan, CUDA).
+_MEMORY_FAILURE = re.compile(
+    r"out of memory|outof(?:device|host)memory|insufficient memory"
+    r"|(?:failed|unable) to allocate|cannot allocate|not enough memory|bad_alloc",
+    re.IGNORECASE,
+)
+#: Exits that mean the system ended the engine for using too much memory: SIGKILL (as the
+#: lifeline reports it, and raw), and Windows' no-memory and commit-limit codes.
+_MEMORY_EXITS = frozenset({137, -9, 0xC0000017, 0xC000012D})
 
 
 class EngineError(RuntimeError):
@@ -125,6 +136,24 @@ class Instance:
     #: Set once the launch has finished, ready or failed: what concurrent callers wait on.
     settled: threading.Event = field(default_factory=threading.Event)
     exited_event: threading.Event = field(default_factory=threading.Event)
+    #: Why this instance was told to stop; a launch still under way gives up.
+    abort_reason: str | None = None
+    #: Chosen to be replaced or evicted: serves what it already has, takes nothing new.
+    retiring: bool = False
+    #: Requests waiting for this launch to finish. They are served before it can go.
+    waiting: int = 0
+    #: Started for background work, and not yet used by anyone waiting for an answer.
+    background: bool = False
+    #: Expected memory in bytes, until it can be measured.
+    estimate: int = 0
+    #: Measured memory in bytes: ``{"resident", "private"}``.
+    memory: dict | None = None
+    #: (when, context needed) of recent requests, to tell whether it is larger than used.
+    needs: deque = field(default_factory=lambda: deque(maxlen=64))
+    #: macOS: where the engine finds GPU programs compiled ahead of time (``shader_cache``).
+    shader_env: dict = field(default_factory=dict)
+    #: Whether this instance's failure has already moved its model down the ladder.
+    failure_noted: bool = False
 
     @property
     def base_url(self) -> str:
@@ -142,6 +171,8 @@ class Instance:
             "id": self.id,
             "model": self.config.model.name,
             "ctx": self.config.ctx,
+            "device": self.config.device,
+            "kv_type": self.config.kv_type,
             "batch": self.config.batch,
             "ubatch": self.config.ubatch,
             "cache_ram_mib": self.config.cache_ram_mib,
@@ -154,6 +185,9 @@ class Instance:
             "ready_seconds": self.ready_seconds,
             "idle_seconds": round(time.monotonic() - self.last_used, 1) if self.active == 0 else 0,
             "active_requests": self.active,
+            "waiting_requests": self.waiting,
+            "retiring": self.retiring,
+            "memory": self.memory,
             "exit_code": self.exit_code,
             "protection": self.protection.as_dict(),
         }
@@ -240,7 +274,8 @@ def _kill_identity(record: dict, grace: float = _GRACE_SECONDS) -> bool:
 
 class Supervisor:
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        #: Guards every instance's bookkeeping; the memory manager decides under it.
+        self.lock = threading.RLock()
         self._instances: dict[str, Instance] = {}
         self._idle_thread: threading.Thread | None = None
         self._closed = threading.Event()
@@ -248,85 +283,132 @@ class Supervisor:
 
     # -- public -------------------------------------------------------------------
 
-    def ensure(self, config: LaunchConfig) -> Instance:
-        """A ready instance for ``config``: the running one, or a new one."""
+    def begin(
+        self,
+        config: LaunchConfig,
+        *,
+        before: Callable[[Instance], None] | None = None,
+        background: bool = False,
+        estimate: int = 0,
+    ) -> Instance:
+        """Start a launch on its own thread and return at once; ``settled`` says it ended.
 
-        key = config.key()
-        with self._lock:
+        ``before`` runs first on that thread (making room). Nobody's request owns the
+        launch, so stopping a request never throws away a model that is half loaded.
+        """
+
+        with self.lock:
             if self._final:
                 raise EngineError("stopping", "Neo is shutting down.")
-            existing = self._instances.get(key)
-            if existing is None or not (existing.alive or not existing.settled.is_set()):
-                existing = None
-                instance = self._prepare(config)
-                self._instances[key] = instance
-        if existing is not None:
-            # Running, or being started by another caller: share its outcome.
-            existing.settled.wait()
-            if existing.error is not None:
-                raise existing.error
-            if existing.state == "ready" and existing.alive:
-                existing.last_used = time.monotonic()
-                return existing
-            return self.ensure(config)
+            instance = Instance(
+                id=uuid.uuid4().hex[:12], config=config, port=0, key=secrets.token_urlsafe(32),
+                folder=instances_dir(), server=Path(), protection=sandbox.protection(),
+                runtime_build=None, verified=False, background=background, estimate=estimate,
+            )
+            instance.folder = instances_dir() / instance.id
+            self._instances[instance.id] = instance
+        context = contextvars.copy_context()
+        threading.Thread(
+            target=lambda: context.run(self._run_launch, instance, before),
+            daemon=True, name=f"native-launch-{instance.id}",
+        ).start()
+        return instance
+
+    def ensure(self, config: LaunchConfig) -> Instance:
+        """A ready instance for exactly ``config``: the running one, or a new one."""
+
+        while True:
+            with self.lock:
+                instance = next(
+                    (i for i in self._instances.values()
+                     if i.config == config and not i.retiring
+                     and (i.alive or not i.settled.is_set())),
+                    None,
+                ) or self.begin(config)
+            instance.settled.wait()
+            if instance.error is not None:
+                raise instance.error
+            if instance.state == "ready" and instance.alive:
+                instance.last_used = time.monotonic()
+                return instance
+
+    def _run_launch(
+        self, instance: Instance, before: Callable[[Instance], None] | None
+    ) -> None:
         try:
+            if before is not None:
+                before(instance)
+            self._check_abort(instance)
+            self._prepare(instance)
             self._launch(instance)
         except EngineError as exc:
             instance.error = exc
-            raise
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - handed to the waiting requests
+            _LOG.exception("native_launch_failed id=%s", instance.id)
             instance.error = EngineError(
                 "start_failed", "The engine could not be started.", repr(exc)
             )
-            raise
         finally:
-            instance.settled.set()
-            if instance.error is not None:
-                with self._lock:
-                    if self._instances.get(key) is instance:
-                        del self._instances[key]
-        return instance
+            with self.lock:
+                if instance.error is not None:
+                    instance.state = "stopped" if instance.abort_reason else "failed"
+                if not instance.alive:
+                    self._instances.pop(instance.id, None)
+                instance.settled.set()
+
+    @staticmethod
+    def _check_abort(instance: Instance) -> None:
+        if instance.abort_reason:
+            raise EngineError("stopped", f"The launch was stopped: {instance.abort_reason}.")
+
+    def take(self, instance: Instance) -> None:
+        """Count a request in flight, so nothing stops the instance under it."""
+
+        with self.lock:
+            instance.active += 1
+            instance.last_used = time.monotonic()
+
+    def release(self, instance: Instance) -> None:
+        with self.lock:
+            instance.active = max(0, instance.active - 1)
+            instance.last_used = time.monotonic()
 
     @contextlib.contextmanager
     def lease(self, instance: Instance) -> Iterator[Instance]:
-        """Mark a request in flight, so the idle stop leaves the instance alone."""
-
-        with self._lock:
-            instance.active += 1
-            instance.last_used = time.monotonic()
+        self.take(instance)
         try:
             yield instance
         finally:
-            with self._lock:
-                instance.active = max(0, instance.active - 1)
-                instance.last_used = time.monotonic()
+            self.release(instance)
 
     def running(self) -> list[Instance]:
-        with self._lock:
+        with self.lock:
             return [i for i in self._instances.values() if i.alive]
 
     def stop(self, instance: Instance, reason: str = "requested") -> None:
-        with self._lock:
-            if instance.state in {"stopping", "stopped"}:
-                pass
-            else:
+        with self.lock:
+            instance.retiring = True
+            instance.abort_reason = instance.abort_reason or reason
+            if instance.state in {"starting", "ready"}:
                 instance.state = "stopping"
         _LOG.info("native_instance_stop id=%s reason=%s", instance.id, reason)
         self._terminate(instance)
-        instance.exited_event.wait(timeout=_GRACE_SECONDS + 5)
-        if instance.settled.is_set():
+        # A launch under way sees the reason and ends itself, process and files included.
+        settled = instance.settled.wait(timeout=_GRACE_SECONDS + 5)
+        if instance.process is not None:
+            instance.exited_event.wait(timeout=_GRACE_SECONDS + 5)
+        if settled:
             self._cleanup_files(instance)
-        with self._lock:
-            if self._instances.get(instance.config.key()) is instance:
-                del self._instances[instance.config.key()]
+        with self.lock:
+            self._instances.pop(instance.id, None)
 
     def stop_all(self, reason: str = "shutdown", *, final: bool = False) -> None:
         """Stop every instance; ``final`` also refuses any launch after this."""
 
-        with self._lock:
+        with self.lock:
             self._final = self._final or final
         self._closed.set()
-        with self._lock:
+        with self.lock:
             instances = list(self._instances.values())
         threads = [threading.Thread(target=self.stop, args=(i, reason), daemon=True)
                    for i in instances]
@@ -336,12 +418,27 @@ class Supervisor:
             thread.join(timeout=_GRACE_SECONDS + 10)
 
     def status(self) -> list[dict]:
-        with self._lock:
-            return [i.as_dict() for i in self._instances.values()]
+        with self.lock:
+            instances = list(self._instances.values())
+        for instance in instances:
+            self.measure(instance)
+        with self.lock:
+            return [i.as_dict() for i in instances]
+
+    def measure(self, instance: Instance) -> dict | None:
+        """Read the memory an instance holds now; keeps the last reading if it cannot."""
+
+        if instance.engine is not None and instance.alive:
+            reading = procinfo.memory(instance.engine.pid)
+            if reading is not None:
+                instance.memory = reading
+        return instance.memory
 
     # -- launch -------------------------------------------------------------------
 
-    def _prepare(self, config: LaunchConfig) -> Instance:
+    def _prepare(self, instance: Instance) -> None:
+        """Check the engine and the model files, and make the instance's folder."""
+
         runtime = active_runtime()
         if runtime is None:
             raise EngineError("not_installed", "The built-in engine is not installed yet.")
@@ -356,24 +453,18 @@ class Supervisor:
             raise EngineError(
                 "not_installed", "The built-in engine is missing.", str(runtime.server)
             )
-        for path in config.readable_files():
+        for path in instance.config.readable_files():
             if not path.is_file():
                 raise EngineError("model_missing", f"The model file {path.name} is missing.")
-        instance_id = uuid.uuid4().hex[:12]
-        folder = ensure_private_dir(instances_dir()) / instance_id
-        ensure_private_dir(folder)
-        ensure_private_dir(folder / "tmp")
-        return Instance(
-            id=instance_id,
-            config=config,
-            port=0,
-            key=secrets.token_urlsafe(32),
-            folder=folder,
-            server=runtime.server,
-            protection=sandbox.protection(),
-            runtime_build=runtime.build,
-            verified=runtime.verified,
+        instance.server = runtime.server
+        instance.runtime_build, instance.verified = runtime.build, runtime.verified
+        # Also for a model on the processor: the engine starts Metal whatever it will use.
+        instance.shader_env = shader_cache.ensure(
+            runtime.server, runtime.install_id, verified=runtime.verified
         )
+        ensure_private_dir(instances_dir())
+        ensure_private_dir(instance.folder)
+        ensure_private_dir(instance.folder / "tmp")
 
     def _launch(self, instance: Instance) -> None:
         server = instance.server
@@ -387,7 +478,9 @@ class Supervisor:
             instance.port = _free_port(avoid)
             avoid.add(instance.port)
             try:
+                self._check_abort(instance)
                 self._spawn(instance, server, key_file)
+                self._check_abort(instance)
                 self._wait_ready(instance, ready_timeout)
                 self._ensure_idle_thread()
                 return
@@ -398,10 +491,14 @@ class Supervisor:
                 instance.exited_event.wait(timeout=_GRACE_SECONDS)
                 instance.exited_event.clear()
                 instance.log.clear()
-                instance.state = "starting"
+                with self.lock:
+                    if not instance.abort_reason:
+                        instance.state = "starting"
         self._terminate(instance)
-        instance.exited_event.wait(timeout=_GRACE_SECONDS + 5)
+        if instance.process is not None:
+            instance.exited_event.wait(timeout=_GRACE_SECONDS + 5)
         self._cleanup_files(instance)
+        self._check_abort(instance)
         assert last_error is not None
         raise last_error
 
@@ -414,7 +511,7 @@ class Supervisor:
             denied_trees=_denied_trees(),
         )
         argv, instance.protection = sandbox.wrap(argv, confinement)
-        env = clean_env(instance.folder / "tmp")
+        env = {**clean_env(instance.folder / "tmp"), **instance.shader_env}
         cwd = str(instance.folder / "tmp")
         started = time.monotonic()
         if IS_WINDOWS:
@@ -527,6 +624,8 @@ class Supervisor:
         # while loading is tidied (or retried) by the launch itself.
         if not expected and instance.settled.is_set():
             self._cleanup_files(instance)
+            with self.lock:
+                self._instances.pop(instance.id, None)
 
     def _wait_ready(self, instance: Instance, timeout: float) -> None:
         started = time.monotonic()
@@ -536,17 +635,22 @@ class Supervisor:
                 tail = instance.log_tail()
                 if _BIND_FAILURE.search(tail):
                     raise EngineError("port_in_use", "The engine's port was taken.", tail)
+                self._check_abort(instance)
                 raise EngineError(
-                    "load_failed",
+                    "memory" if ran_out_of_memory(instance) else "load_failed",
                     "The engine stopped while loading the model.",
                     tail,
                 )
+            self._check_abort(instance)
             status = _health(instance.port)
             if status == 200:
                 self._confirm_identity(instance)
                 instance.ready_seconds = round(time.monotonic() - started, 3)
-                instance.state = "ready"
-                instance.last_used = time.monotonic()
+                with self.lock:
+                    self._check_abort(instance)
+                    instance.state = "ready"
+                    instance.last_used = time.monotonic()
+                self.measure(instance)
                 _LOG.info(
                     "native_instance_ready id=%s model=%s ctx=%s seconds=%.2f protection=%s",
                     instance.id, instance.config.model.name, instance.config.ctx,
@@ -595,7 +699,7 @@ class Supervisor:
     # -- idle stop ----------------------------------------------------------------
 
     def _ensure_idle_thread(self) -> None:
-        with self._lock:
+        with self.lock:
             if self._idle_thread is not None and self._idle_thread.is_alive():
                 return
             self._closed.clear()
@@ -603,30 +707,59 @@ class Supervisor:
                                                  name="native-idle-stop")
             self._idle_thread.start()
 
-    def stop_idle(self, now: float | None = None) -> list[str]:
-        """Stop instances unused for longer than ``native_keep_alive``; their ids."""
+    def stop_idle(
+        self,
+        now: float | None = None,
+        limit_for: Callable[[Instance], float | None] | None = None,
+    ) -> list[str]:
+        """Stop instances unused for longer than their limit; their ids.
 
-        limit = keep_alive_seconds()
-        if limit is None:
-            return []
+        The limit is ``native_keep_alive`` unless ``limit_for`` gives another.
+        """
+
+        keep = keep_alive_seconds()
         now = time.monotonic() if now is None else now
-        with self._lock:
-            idle = [i for i in self._instances.values()
-                    if i.state == "ready" and i.active == 0 and now - i.last_used >= limit]
+        idle: list[Instance] = []
+        with self.lock:
+            for instance in self._instances.values():
+                limit = limit_for(instance) if limit_for is not None else keep
+                if limit is not None and self.idle(instance) and now - instance.last_used >= limit:
+                    # Under the lock: from here on no request can be given this instance.
+                    instance.retiring = True
+                    idle.append(instance)
         for instance in idle:
             self.stop(instance, reason="idle")
         return [i.id for i in idle]
 
+    @staticmethod
+    def idle(instance: Instance) -> bool:
+        return (
+            instance.state == "ready" and instance.alive and not instance.retiring
+            and instance.active == 0 and instance.waiting == 0
+        )
+
     def _idle_loop(self) -> None:
+        from app.services.native_runtime import residency
+
         while not self._closed.wait(_IDLE_CHECK_SECONDS):
             try:
-                self.stop_idle()
+                residency.trim(self)
             except Exception:  # noqa: BLE001 - the loop must survive one bad pass
                 _LOG.exception("native_idle_stop_failed")
-            with self._lock:
+            with self.lock:
                 if not self._instances:
                     self._idle_thread = None
                     return
+
+
+def ran_out_of_memory(instance: Instance) -> bool:
+    """Whether an engine that ended on its own ended for want of memory."""
+
+    if instance.abort_reason:
+        return False
+    return instance.exit_code in _MEMORY_EXITS or bool(
+        _MEMORY_FAILURE.search(instance.log_tail(_LOG_LINES))
+    )
 
 
 def _denied_trees() -> tuple[Path, ...]:

@@ -18,10 +18,12 @@ Rules it keeps:
 * One worker per process, and one plan per profile: a newer plan replaces a
   queued older one, so several tabs and repeated events collapse into one.
 * A prompt already read since the model last loaded is not read again.
-* It never starts while a foreground call runs on the engine, and on a Light
-  engine a foreground call cancels it unless it is reading exactly the start of
-  that call's own prompt (``scheduler``).
-* Same context size and batch as real requests, so it never causes a reload.
+* It never starts while a foreground call runs on the engine, and a foreground
+  call cancels it unless it is reading exactly the start of that call's own
+  prompt (``scheduler``).
+* It never reloads or enlarges a loaded model, and never loads one when that
+  would push another out of memory. It uses the same context size and batch as
+  real requests, so what it prepares is what they need.
   Both are decided once the work is admitted, never before a wait: the
   foreground call it waited for may have loaded the model differently.
 * A model whose placement (CPU, GPU or both) is not known yet is first loaded
@@ -45,13 +47,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.config import get_settings
-from app.services.llm import LLMMessage, forget_loaded_models, ollama_loaded_model
-from app.services.provider_runtime import memory_budget, scheduler
-from app.services.provider_runtime.budget import (
-    DEFAULT_CONTEXT_WINDOW,
-    estimate_tokens,
-    fit_context,
+from app.services.llm import (
+    LLMMessage,
+    forget_loaded_models,
+    ollama_loaded_model,
+    ollama_loaded_model_names,
 )
+from app.services.provider_runtime import memory_budget, scheduler
+from app.services.provider_runtime.budget import estimate_tokens
 
 _LOG = logging.getLogger("neo.provider_runtime.warmup")
 
@@ -173,7 +176,7 @@ def _run_plan(plan: _Plan) -> None:
     from app.services.llm_registry.engines import engine_traits
     from app.services.llm_registry.providers import build_client
     from app.services.provider_runtime.router import select
-    from app.services.provider_runtime.service import _request_context
+    from app.services.provider_runtime.service import _request_context, needed_context
 
     try:
         route = select("chat", plan.route_name)
@@ -188,7 +191,6 @@ def _run_plan(plan: _Plan) -> None:
         return
     managed = engine_traits(provider).managed
     local = managed or memory_budget.is_local_engine(base_url)
-    window = int(model.get("context_window") or DEFAULT_CONTEXT_WINDOW)
     for item in plan.items:
         if _superseded(plan):
             _note({"status": "superseded", "purpose": item.purpose})
@@ -200,12 +202,11 @@ def _run_plan(plan: _Plan) -> None:
             _note({"status": "memory_pressure", "purpose": item.purpose})
             return
         estimate = estimate_tokens(list(item.messages), item.output_tokens or 1)
-        needed = fit_context(
-            estimate["prompt_tokens_estimate"] + (item.output_tokens or 0), window
+        needed = needed_context(
+            provider, model, estimate["prompt_tokens_estimate"], item.output_tokens or 0
         )
         if not _learn_placement(plan, item, provider, model, needed):
             return
-        light = performance.defers_background(base_url, name)
         started = time.perf_counter()
         usage: dict[str, Any] | None = None
         try:
@@ -213,7 +214,7 @@ def _run_plan(plan: _Plan) -> None:
                 base_url,
                 kind=f"warmup:{item.purpose}",
                 defer=True,
-                preemptible=light,
+                preemptible=engine_traits(provider).preemptible,
                 prefix=list(item.messages),
                 priority=item.priority,
                 should_abort=lambda: _superseded(plan),
@@ -230,8 +231,12 @@ def _run_plan(plan: _Plan) -> None:
                     performance.load_marker(base_url, name),
                     (loaded or {}).get("context_length"),
                 )
+                unwanted = None if managed else _would_disturb(base_url, name, loaded, num_ctx)
                 if loaded is not None and _primed.get((base_url, name), {}).get(digest) == marker:
                     _note({"status": "already_prepared", "purpose": item.purpose})
+                elif unwanted:
+                    _note({"status": "skipped", "reason": unwanted, "purpose": item.purpose})
+                    return
                 else:
                     client = build_client(
                         provider,
@@ -272,6 +277,23 @@ def _run_plan(plan: _Plan) -> None:
                 "ms": int((time.perf_counter() - started) * 1000),
             }
         )
+
+
+def _would_disturb(base_url: str, name: str, loaded: dict | None, num_ctx: int) -> str | None:
+    """Why preparing this prompt would cost somebody a reload, or None.
+
+    The message itself loads or enlarges the model if it needs to; doing it ahead of time
+    throws away what is loaded for a message that may never be sent. Neo's own engine
+    decides this itself (``residency``).
+    """
+
+    if loaded is not None:
+        return "would_reload" if int(loaded.get("context_length") or 0) < num_ctx else None
+    others = [item for item in ollama_loaded_model_names(base_url) or [] if item != name]
+    if not others:
+        return None
+    safe = memory_budget.safe_context(base_url, name)
+    return "would_unload_another_model" if safe is not None and safe < num_ctx else None
 
 
 def _loaded(provider: dict, model: dict, base_url: str, name: str) -> dict | None:

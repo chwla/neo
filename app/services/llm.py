@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import socket
-import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ import requests
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.config import get_settings
+from app.services import stoppable_http
 from app.services.disclosure.labels import Label, join
 
 _registry_lock = RLock()
@@ -568,6 +568,41 @@ def _collect_ollama_stream(
     return final, message
 
 
+#: The function ``requests`` ships with; a replaced one is always honoured (see below).
+_REQUESTS_POST = requests.post
+
+
+@contextmanager
+def _stoppable_post(
+    url: str, should_stop: Callable[[], bool] | None, **kwargs: Any
+) -> Iterator[Any]:
+    """POST to a local engine; the reply, for as long as the block reads it.
+
+    With ``should_stop`` the connection is closed the moment the caller stops, whatever
+    the engine is doing, and the block ends in ``GenerationCancelled``. The request
+    itself is the one ``requests.post`` would send. Without it, over ``https``, or when
+    ``requests.post`` has been replaced, it is exactly ``requests.post``.
+    """
+
+    if (
+        should_stop is None
+        or not url.startswith("http://")
+        or requests.post is not _REQUESTS_POST
+    ):
+        yield requests.post(url, **kwargs)
+        return
+    with requests.Session() as session, stoppable_http.watching(should_stop) as watch:
+        stoppable_http.mount(session)
+        try:
+            yield stoppable_http.send(session, url, watch=watch, **kwargs)
+        except (GenerationCancelled, GeneratorExit):
+            raise
+        except Exception:
+            if should_stop():
+                raise GenerationCancelled("the model call was cancelled") from None
+            raise
+
+
 class OllamaClient(BaseLLMClient):
     def __init__(
         self,
@@ -755,14 +790,12 @@ class OllamaClient(BaseLLMClient):
                 body["format"] = inline_schema(json_schema)
             elif json_schema and level == 1:
                 body["format"] = "json"
-            response = requests.post(
-                f"{self.base_url}/api/chat",
-                json=body,
-                stream=True,
-                timeout=self.timeout,
-            )
             try:
-                payload, message = _collect_ollama_stream(response, should_stop)
+                with _stoppable_post(
+                    f"{self.base_url}/api/chat", should_stop,
+                    json=body, stream=True, timeout=self.timeout,
+                ) as response:
+                    payload, message = _collect_ollama_stream(response, should_stop)
             except requests.HTTPError as exc:
                 if "format" in body and _rejected_structured_output(exc):
                     _downgrade_structured(self.base_url, self.model)
@@ -797,15 +830,25 @@ class OllamaClient(BaseLLMClient):
         )
 
     def chat_stream(
-        self, messages: list[LLMMessage], temperature: float = 0.4, num_predict: int | None = None
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.4,
+        num_predict: int | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        started = time.perf_counter()
-        response = requests.post(
-            f"{self.base_url}/api/chat",
+        """``should_stop`` ends the call (``GenerationCancelled``) at any moment, also while
+        Ollama is still reading the prompt and has sent nothing at all."""
+
+        with _stoppable_post(
+            f"{self.base_url}/api/chat", should_stop,
             json=self._body(messages, temperature, num_predict, stream=True),
-            stream=True,
-            timeout=self.timeout,
-        )
+            stream=True, timeout=self.timeout,
+        ) as response:
+            yield from self._stream_events(response)
+
+    @staticmethod
+    def _stream_events(response: Any) -> Iterator[dict[str, Any]]:
+        started = time.perf_counter()
         try:
             response.raise_for_status()
             for line in response.iter_lines():
@@ -904,10 +947,6 @@ def _rejected_stream_options(exc: Exception) -> bool:
     return "stream_options" in f"{exc} {getattr(response, 'text', '') or ''}".lower()
 
 
-#: How often a stream's watcher asks whether the caller has stopped.
-_STOP_CHECK_SECONDS = 0.05
-
-
 def _response_socket(response: Any) -> socket.socket | None:
     """The socket a streamed ``requests`` reply is read from, or None if it cannot be found."""
 
@@ -931,39 +970,18 @@ def _closed_when_stopped(
     engine reads a long prompt nothing arrives for seconds (minutes on a slow CPU): the
     engine went on reading a prompt nobody wanted, and the next message waited behind
     it. A watcher shuts the socket down instead, which wakes the blocked read and is
-    what tells the server to stop. It needs the reply's headers, which llama-server and
-    hosted APIs send at once; a server that sends them only after reading the prompt
-    (Ollama) has no socket to shut here until then.
+    what tells the server to stop. This needs the reply's headers; calls to local
+    engines are watched from the moment they are sent (``stoppable_http``).
     """
 
     sock = _response_socket(response) if should_stop is not None else None
-    if sock is None or should_stop is None:
+    if sock is None:
         yield
         return
-    lock = threading.Lock()
-    done = threading.Event()
-
-    def watch() -> None:
-        while not done.wait(_STOP_CHECK_SECONDS):
-            try:
-                stopping = bool(should_stop())
-            except Exception:  # noqa: BLE001 - a failing check leaves the per-line check
-                return
-            if stopping:
-                with lock:
-                    if not done.is_set():  # never a socket the reply has finished with
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                return
-
-    threading.Thread(target=watch, name="neo-stream-stop", daemon=True).start()
-    try:
+    with stoppable_http.watching(should_stop) as watch:
+        if watch is not None:
+            watch.attach(sock)
         yield
-    finally:
-        with lock:
-            done.set()
 
 
 def _stream_chunks(

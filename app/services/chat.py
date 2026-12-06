@@ -2954,11 +2954,12 @@ class NeoChatService:
     def _extract_in_background(self, request, context, *, transport: str):
         """Run post-turn extraction as background work on its model's engine.
 
-        On an engine that defers (Light), it waits until nobody is waiting for
-        that engine, and a foreground call that starts meanwhile cancels it; it is
-        then run again from the start. After ``_EXTRACTION_MAX_PREEMPTIONS`` it
-        is no longer cancellable, so continuous use delays a memory, never loses
-        it. Elsewhere it runs at once, as it always did. Writes are idempotent per
+        On a local engine it waits until nobody is waiting for that engine, and a
+        foreground call that starts meanwhile cancels it; it is then run again
+        from the start. Once it has been cancelled ``_EXTRACTION_MAX_PREEMPTIONS``
+        times and kept waiting for ``_EXTRACTION_MAX_DELAY_SECONDS`` it is no
+        longer cancellable, so continuous use delays a memory, never loses it.
+        Elsewhere it runs at once, as it always did. Writes are idempotent per
         message, so a repeated run cannot save anything twice.
         """
 
@@ -2968,6 +2969,7 @@ class NeoChatService:
         engine, model = _extraction_engine()
         defer = defers_background(engine, model) if engine else False
         preemptions = 0
+        asked = time.monotonic()
         while True:
             token = None
             try:
@@ -2975,7 +2977,8 @@ class NeoChatService:
                     engine,
                     kind="memory_extraction",
                     defer=defer,
-                    preemptible=preemptions < _EXTRACTION_MAX_PREEMPTIONS,
+                    preemptible=preemptions < _EXTRACTION_MAX_PREEMPTIONS
+                    or time.monotonic() - asked < _EXTRACTION_MAX_DELAY_SECONDS,
                     priority=scheduler.PRIORITY_EXTRACTION,
                 ) as token:
                     result = self.memory_runtime.extraction.process(
@@ -5013,9 +5016,10 @@ _CITATION_REPAIR_REQUEST = (
 )
 
 
-#: How often post-turn extraction may be cancelled for foreground work before it
-#: runs to completion regardless.
+#: Post-turn extraction always gives way to foreground work, until it has been cancelled
+#: this often and kept waiting this long: then it runs to completion regardless.
 _EXTRACTION_MAX_PREEMPTIONS = 2
+_EXTRACTION_MAX_DELAY_SECONDS = 600.0
 
 #: (database, assistant message) pairs whose extraction this process has queued
 #: or is running. A reply still "scheduled" and not listed here was left by a

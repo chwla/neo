@@ -1,11 +1,11 @@
 """The model client for Neo's built-in engine: the OpenAI-compatible client, bound to an
 instance Neo supervises.
 
-Each call first makes sure an instance of the model is running (``residency.acquire``),
-then talks to it on its loopback port with its per-launch key, over a session that
-ignores proxy settings: the key never leaves this machine, whatever the environment
-says. A call holds a lease on the instance, so the idle stop never ends a model that
-is answering.
+Each call first gets an instance of the model from the memory manager
+(``residency.acquire``), then talks to it on its loopback port with its per-launch key,
+over a session that ignores proxy settings: the key never leaves this machine, whatever
+the environment says. The instance counts as in use until the call ends, so nothing
+stops a model that is answering.
 
 The wire format is llama.cpp's: ``cache_prompt`` keeps the prompt cache warm between
 turns, a low-effort turn turns the template's reasoning off, and the ``timings`` it
@@ -17,23 +17,36 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 import requests
 
-from app.services.llm import LLMChatResult, LLMMessage, OpenAICompatibleClient
+from app.services import stoppable_http
+from app.services.llm import (
+    GenerationCancelled,
+    LLMChatResult,
+    LLMMessage,
+    OpenAICompatibleClient,
+)
 from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 from app.services.native_runtime import residency
-from app.services.native_runtime.supervisor import EngineError, Instance, supervisor
+from app.services.native_runtime.supervisor import EngineError, Instance
 
 DEFAULT_NEEDED_CONTEXT = 8192
-_SESSION_LOCAL = requests.Session()
-_SESSION_LOCAL.trust_env = False  # never a proxy, never a .netrc: loopback only
+_OVERFLOW = re.compile(r"request \((\d+) tokens\) exceeds the available context size")
 
 
-class NativeModelMissing(RuntimeError):
-    pass
+def _loopback_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False  # never a proxy, never a .netrc: loopback only
+    return session
+
+
+_SESSION_LOCAL = _loopback_session()
 
 
 def _as_provider_error(exc: EngineError) -> Exception:
@@ -43,6 +56,10 @@ def _as_provider_error(exc: EngineError) -> Exception:
 
     if exc.category in {"not_installed", "unverified", "model_missing"}:
         return ProviderConfigurationError(str(exc))
+    if exc.category == "memory":
+        from app.services.provider_runtime.errors import OutOfMemoryError
+
+        return OutOfMemoryError(str(exc))
     if exc.category == "timeout":
         return TimeoutError(str(exc))
     return requests.ConnectionError(str(exc))
@@ -64,7 +81,7 @@ class NativeClient(OpenAICompatibleClient):
                          num_predict=num_predict, api_key=None)
         self.num_ctx = num_ctx
         self.disable_thinking = disable_thinking
-        self._instance: Instance | None = None
+        self._send: Callable[..., requests.Response] = _SESSION_LOCAL.post
 
     # -- binding to an instance -----------------------------------------------------
 
@@ -82,17 +99,45 @@ class NativeClient(OpenAICompatibleClient):
             raise ProviderConfigurationError(f"The model {self.model} cannot be used: {why}.")
         return entry
 
-    def _bind(self) -> Instance:
+    @contextmanager
+    def _running(self, should_stop: Callable[[], bool] | None = None) -> Iterator[Instance]:
+        """The model's instance, in use for as long as the block runs."""
+
+        from app.services.provider_runtime.scheduler import Preempted, current_token
+
         entry = self._entry()
-        needed = int(self.num_ctx or DEFAULT_NEEDED_CONTEXT)
+        # Set while background work runs: it uses what is loaded and never makes others
+        # wait for a reload (``residency``), and gives up the moment it is pre-empted.
+        token = current_token.get()
+
+        def stopped() -> bool:
+            return bool(
+                (should_stop is not None and should_stop())
+                or (token is not None and token.cancelled)
+            )
+
         try:
-            instance = residency.acquire(entry, needed, embeddings=entry.get("kind") == "embedding")
+            instance = residency.acquire(
+                entry, int(self.num_ctx or DEFAULT_NEEDED_CONTEXT),
+                embeddings=entry.get("kind") == "embedding", background=token is not None,
+                should_stop=stopped,
+            )
+        except residency.Interrupted as exc:
+            if should_stop is not None and should_stop():
+                raise GenerationCancelled("the model call was cancelled") from None
+            raise Preempted(str(exc)) from None
         except EngineError as exc:
             raise _as_provider_error(exc) from exc
-        self._instance = instance
-        self.base_url = instance.base_url
-        self.api_key = instance.key
-        return instance
+        try:
+            self.base_url, self.api_key = instance.base_url, instance.key
+            yield instance
+        except (GenerationCancelled, GeneratorExit, Preempted):
+            raise
+        except Exception:
+            residency.note_crash(entry, instance)
+            raise
+        finally:
+            residency.release(instance)
 
     def _load_ms(self, instance: Instance) -> int | None:
         """The launch time, reported once: by the first call the instance serves."""
@@ -105,18 +150,43 @@ class NativeClient(OpenAICompatibleClient):
     # -- transport --------------------------------------------------------------------
 
     def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
-        return _SESSION_LOCAL.post(url, **kwargs)
+        return self._send(url, **kwargs)
 
     def _http_get(self, url: str, **kwargs: Any) -> requests.Response:
         return _SESSION_LOCAL.get(url, **kwargs)
 
-    def _post_stream(self, body: dict[str, Any]) -> requests.Response:
-        return self._checked(
-            _SESSION_LOCAL.post(
-                f"{self.base_url}/chat/completions", headers=self.headers, json=body,
-                stream=True, timeout=self.timeout, allow_redirects=False,
-            )
-        )
+    @contextmanager
+    def _call(self, should_stop: Callable[[], bool] | None) -> Iterator[int | None]:
+        """One request to the model's instance; yields the launch time it has to report.
+
+        Stopping ends it at any moment: while the instance starts, while it reads the
+        prompt and while it answers, streamed or not.
+        """
+
+        def check() -> None:
+            if should_stop is not None and should_stop():
+                raise GenerationCancelled("the model call was cancelled")
+
+        check()
+        with (
+            self._running(should_stop) as instance,
+            # Its own connection, so stopping can never close one that another call has
+            # since taken from the shared pool.
+            stoppable_http.mount(_loopback_session()) as session,
+            stoppable_http.watching(should_stop) as watch,
+        ):
+            check()
+            if watch is not None:
+                self._send = partial(stoppable_http.send, session, watch=watch)
+            try:
+                yield self._load_ms(instance)
+            except (GenerationCancelled, GeneratorExit):
+                raise
+            except Exception:
+                check()  # the watch closed the connection under the read
+                raise
+            finally:
+                self._send = _SESSION_LOCAL.post
 
     def _payload(self, messages, temperature, num_predict, stream, tools=None) -> dict[str, Any]:
         payload = super()._payload(messages, temperature, num_predict, stream, tools)
@@ -161,12 +231,16 @@ class NativeClient(OpenAICompatibleClient):
         json_schema: dict[str, Any] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> LLMChatResult:
-        instance = self._bind()
-        with supervisor().lease(instance):
-            load_ms = self._load_ms(instance)
-            result = super().chat_with_metadata(
-                messages, temperature, num_predict, tools, json_schema, should_stop
-            )
+        for attempt in range(2):
+            try:
+                with self._call(should_stop) as load_ms:
+                    result = super().chat_with_metadata(
+                        messages, temperature, num_predict, tools, json_schema, should_stop
+                    )
+                break
+            except requests.HTTPError as exc:
+                if attempt or not self._needs_larger_context(exc, num_predict):
+                    raise
         if load_ms is not None:
             result.load_ms = load_ms
         return result
@@ -178,19 +252,45 @@ class NativeClient(OpenAICompatibleClient):
         num_predict: int | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        instance = self._bind()
-        with supervisor().lease(instance):
-            load_ms = self._load_ms(instance)
-            for event in super().chat_stream(messages, temperature, num_predict, should_stop):
-                if event.get("type") == "done" and load_ms is not None:
-                    event = {**event, "load_ms": load_ms}
-                yield event
+        started = False
+        for attempt in range(2):
+            try:
+                with self._call(should_stop) as load_ms:
+                    for event in super().chat_stream(
+                        messages, temperature, num_predict, should_stop
+                    ):
+                        started = True
+                        if event.get("type") == "done" and load_ms is not None:
+                            event = {**event, "load_ms": load_ms}
+                        yield event
+                return
+            except requests.HTTPError as exc:
+                if started or attempt or not self._needs_larger_context(exc, num_predict):
+                    raise
+
+    def _needs_larger_context(self, exc: Exception, num_predict: int | None) -> bool:
+        """Whether to ask again with room for the prompt length the engine counted.
+
+        Neo sizes a context from the text's length, which falls short for scripts that
+        take more tokens per character. The engine's refusal names the real number.
+        """
+
+        match = _OVERFLOW.search(str(exc))
+        if match is None:
+            return False
+        prompt, trained = int(match.group(1)), int(self._entry().get("context_length") or 0)
+        if trained and prompt >= trained:
+            return False
+        self.num_ctx = prompt + (num_predict or self.num_predict)
+        return True
 
     def load(self) -> dict[str, Any]:
         """Start the model's instance without a prompt (warm-up of the weights only)."""
 
-        instance = self._bind()
-        return {"load_ms": self._load_ms(instance) or 0, "context_length": instance.config.ctx}
+        with self._running() as instance:
+            return {
+                "load_ms": self._load_ms(instance) or 0, "context_length": instance.config.ctx
+            }
 
     def prime(self, messages: list[LLMMessage], *, cancel: Any = None,
               timeout: float | None = None) -> dict[str, Any]:
@@ -203,13 +303,12 @@ class NativeClient(OpenAICompatibleClient):
 
         from app.services.provider_runtime.scheduler import Preempted
 
-        instance = self._bind()
         body = self._payload(messages, 0.0, 1, stream=False)
-        connection = http.client.HTTPConnection("127.0.0.1", instance.port,
-                                                timeout=timeout or self.timeout)
         sock = None
-        with supervisor().lease(instance):
+        with self._running() as instance:
             load_ms = self._load_ms(instance)
+            connection = http.client.HTTPConnection("127.0.0.1", instance.port,
+                                                    timeout=timeout or self.timeout)
             try:
                 connection.connect()
                 sock = connection.sock

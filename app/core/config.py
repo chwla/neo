@@ -130,11 +130,14 @@ class Settings(BaseSettings):
     #: Confine the engine with the platform's sandbox where Neo has one (macOS:
     #: Seatbelt). Turning it off is shown as reduced protection, never hidden.
     native_sandbox: bool = Field(default=True)
-    #: macOS: let the sandboxed engine write the per-user Metal shader caches.
-    #: Without it every load recompiles llama.cpp's shaders (about 8 s on an M5);
-    #: with it a compromised engine could write those caches, which every app of
-    #: this user shares. Off until that trade-off is decided.
-    native_sandbox_metal_cache: bool = Field(default=False)
+    #: Where the engine runs models: ``auto`` (Apple Silicon and separate graphics
+    #: cards: the GPU; built-in graphics: the processor unless the speed check found
+    #: them faster), ``gpu`` or ``cpu``.
+    native_device: str = Field(default="auto")
+    #: macOS: after an engine install, let the verified engine binary compile its GPU
+    #: programs once into the system's cache, with no model and no network, so that
+    #: confined launches can read them instead of compiling for seconds each time.
+    native_metal_cache_fill: bool = Field(default=True)
     chat_num_predict: int = Field(default=2048)
     chat_history_turns: int = Field(default=8, ge=1, le=24)
     #: The history a prompt replays starts on a multiple of this many messages

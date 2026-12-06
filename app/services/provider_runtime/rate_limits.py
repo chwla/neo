@@ -1,10 +1,77 @@
+"""How many model requests Neo may send, and how fast.
+
+Hosted providers get ``decision``: requests and tokens per minute, requests per day.
+Those protect an account and a bill. A model on this computer has neither, and the same
+limits stopped ordinary long conversations on it, so it gets ``LocalGuard`` instead:
+only what protects the computer from a loop that has run away.
+"""
+
 from __future__ import annotations
 
+import threading
+import time
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 DEFAULT_RPM = 60
 DEFAULT_TPM = 100_000
 DEFAULT_DAILY = 10_000
+
+#: Requests one local engine may have running or queued at once. Each holds a thread and
+#: a connection while it waits its turn; nothing in Neo comes near this many.
+LOCAL_MAX_IN_FLIGHT = 64
+#: Requests a minute on one local route. A model call takes longer than 60 ms, and an
+#: engine answers one at a time, so only calls that fail at once can come this fast.
+LOCAL_RUNAWAY_PER_MINUTE = 1000
+
+
+class LocalGuard:
+    """Stops runaway request loops on engines that run on this computer."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: dict[str, int] = {}
+        self._recent: dict[tuple[str, str], deque[float]] = {}
+
+    @contextmanager
+    def request(self, engine: str, route_name: str) -> Iterator[str | None]:
+        """Hold a place for one request; yields why it must not run, or None."""
+
+        now = time.monotonic()
+        with self._lock:
+            recent = self._recent.setdefault((engine, route_name), deque())
+            while recent and now - recent[0] >= 60:
+                recent.popleft()
+            refused = None
+            if self._running.get(engine, 0) >= LOCAL_MAX_IN_FLIGHT:
+                refused = "too many requests are already waiting for the model on this computer"
+            elif len(recent) >= LOCAL_RUNAWAY_PER_MINUTE:
+                refused = "requests to the model on this computer are repeating too fast"
+            else:
+                recent.append(now)
+                self._running[engine] = self._running.get(engine, 0) + 1
+        try:
+            yield refused
+        finally:
+            if refused is None:
+                with self._lock:
+                    remaining = self._running.get(engine, 1) - 1
+                    if remaining > 0:
+                        self._running[engine] = remaining
+                    else:
+                        self._running.pop(engine, None)
+
+    def reset(self) -> None:
+        """Tests only."""
+
+        with self._lock:
+            self._running.clear()
+            self._recent.clear()
+
+
+local_guard = LocalGuard()
 
 
 def window_key(seconds: int, now: datetime | None = None) -> str:

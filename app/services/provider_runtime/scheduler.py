@@ -8,8 +8,8 @@ Two parts:
 
 * Every model call made through the provider runtime is foreground. It is
   registered for as long as it runs (``foreground``).
-* Background work runs inside ``background``. On an engine that defers (a Light
-  local engine), it starts only when no foreground call is live there, and the
+* Background work runs inside ``background``. On an engine that defers (every local
+  one, whatever its tier), it starts only when no foreground call is live there, and the
   moment one starts it is cancelled -- unless it is preparing exactly the prompt
   that call is about to send, in which case finishing it is the fastest thing
   for the foreground too.
@@ -19,8 +19,8 @@ is shut down, which is what makes Ollama stop the request (``CancelToken``). Oll
 stops only between prompt batches, which is why Light engines also pin a small
 batch (``performance.pinned_num_batch``): the wait is bounded by one batch.
 
-On engines that do not defer (Full, GPU, remote) background work starts at once
-and is never cancelled, exactly as before: a capable machine is not serialised.
+On engines that do not defer (remote ones) background work starts at once and is
+never cancelled: they serve many requests side by side.
 """
 
 from __future__ import annotations

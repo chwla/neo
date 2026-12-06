@@ -1,196 +1,647 @@
-"""Which engine instance serves a model, and how it is launched (P3's simple policy).
+"""The memory manager: which models are in memory, how big, and who waits for whom.
 
-Until the memory manager (P4) exists, the rule is deliberately plain:
+One model file never runs twice. Requests for a model share its instance; several models
+stay loaded together only while they fit. Everything is decided under one lock, and
+everything slow (waiting for requests to finish, stopping, loading) happens on the launch
+thread of the instance that needs it, so a request only ever waits for its own model.
 
-* one model at a time: starting a model first stops any other that is idle;
-* a running instance whose context is at least what the request needs is reused, so
-  requests of different sizes never reload the model;
-* a request needing more than the running instance has relaunches it larger only when
-  it is idle; while it is busy the request uses it as it is, and the runtime's own
-  prompt fitting and overflow handling apply;
-* starting, stopping and relaunching are decided one request at a time, and a request
-  is only ever given a ready instance;
-* the context is the smallest step at or above the need (at least 8192), capped by the
-  model's trained context, and stepped down while the estimate would not fit in memory.
+**Context.** An instance is as large as its requests need plus a quarter, so a growing
+conversation reloads its model a few times, not every turn. A request that needs more
+starts a larger instance: the old one finishes what it is answering, is stopped, and only
+then is the new one loaded. One left much larger than its recent use is let go early.
 
-Launch profiles follow the performance tier: Light pins a small prompt batch (Stop stays
-quick on a CPU) and a 1 GiB prompt cache at most; Full reads prompts 512 tokens at a time
-and keeps up to 4 GiB of prompt cache. Neither ever uses upstream's 8 GiB default.
+**Room.** What is free now (the operating system's figure, so a browser or Ollama
+counts), less a headroom, decides what fits. When a model does not, in this order: idle
+models are unloaded (those only background work used, then the longest unused), the new
+model is made as small as its request allows, it waits for models still answering, it
+gives up the room that keeps a conversation from being read again (``SIZES``), and
+finally it may dip into the headroom. Past that the person gets an honest error. The
+model they chose is never swapped for another.
+
+**Background work** (preparing a prompt, say) uses what is loaded. It may load its model
+when nothing has to make room for it, and never reloads, enlarges or evicts anything. A
+load it started is abandoned if someone waiting needs something else.
+
+**When memory runs out anyway,** the model moves down a ladder for half an hour: the
+smallest size its request allows, then the processor instead of the GPU, then a
+half-precision context where that has been verified for the model, then the error.
 """
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.services.native_runtime import devices
 from app.services.native_runtime.launch import LaunchConfig
-from app.services.native_runtime.supervisor import Instance, supervisor
+from app.services.native_runtime.supervisor import (
+    EngineError,
+    Instance,
+    Supervisor,
+    keep_alive_seconds,
+    ran_out_of_memory,
+    supervisor,
+)
 
-CONTEXT_STEPS = (4096, 8192, 16384, 32768, 65536, 131072)
-MIN_CONTEXT = 8192
-LIGHT_BATCH = 512
-FULL_BATCH = 512
+_LOG = logging.getLogger("neo.native_runtime.memory")
+_MIB = 1024**2
 _GIB = 1024**3
-#: Held while a request decides to start, stop or relaunch an instance (and while it does).
-_DECIDING = threading.Lock()
+
+#: The usual smallest context, so short and ordinary turns share one instance ...
+MIN_CONTEXT = 8192
+#: ... and the smallest when memory is short.
+TIGHT_CONTEXT = 4096
+#: Room to grow beyond what a request needs, and the steps sizes come in.
+GROWTH = 1.25
+CONTEXT_STEP = 1024
+
+BATCH = 512
+#: Prompt cache. Each turn sends short prompts of its own (routing, search planning) before
+#: the conversation's, and the engine sets the conversation aside here meanwhile. One that
+#: does not fit is dropped and read again in full, every turn (measured on b12977), so there
+#: is always room for a full context plus those prompts ...
+CACHE_HELPER_TOKENS = 2048
+#: ... and for a few other chats up to (tokens, MiB, share of total memory) on Light and Full.
+CACHE_LIGHT = (8192, 1024, 0.10)
+CACHE_FULL = (12288, 4096, 0.15)
+#: The last resort: only the short prompts are kept, and a conversation is read again.
+LEAST_CACHE_MIB = 128
+#: Ways to launch, in the order they are tried when memory is short: as usual; with the
+#: usual context and a cache for what the request needs now; with the smallest context it
+#: allows; and without room to set a conversation aside.
+SIZES = ("normal", "snug", "tight", "least")
+#: For a model whose context cost is unknown.
+UNKNOWN_KV_PER_TOKEN = 100 * 1024
+#: Compute buffers and the engine itself.
+OVERHEAD_BYTES = int(0.35 * _GIB)
+#: How far into the headroom a request someone is waiting for may go: the share of total
+#: memory beyond what is free. The system compresses or swaps other programs' idle memory.
+STRETCH_SHARE = 0.15
+
+#: An instance left larger than it is used for, whose model was switched away from, or that
+#: only background work has used, is let go after this long idle instead of
+#: ``native_keep_alive``.
+SPARE_IDLE_SECONDS = 300.0
+OVERSIZED = 1.5
+RECENT_SECONDS = 900.0
+#: Under memory pressure an instance idle this long may be unloaded at once.
+PRESSURE_IDLE_SECONDS = 60.0
+
+#: How long a model stays on a lower rung after memory ran out.
+LADDER_SECONDS = 1800.0
+RUNGS = ("normal", "tight", "cpu", "half_precision")
+#: Crashes with no sign of their cause count as memory trouble when they repeat.
+CRASH_WINDOW_SECONDS = 600.0
+_MAX_ROUNDS = 12
+_POLL = 0.05
+
+#: model id -> (rung, until)
+_ladder: dict[str, tuple[int, float]] = {}
+_crashes: dict[str, list[float]] = {}
+_events: deque[dict[str, Any]] = deque(maxlen=50)
+_guard = threading.Lock()
 
 
-def placement() -> str:
-    """Where the built-in engine runs models here: ``gpu`` (Apple Silicon) or ``cpu``.
-
-    Integrated GPUs elsewhere run on the CPU by default (plan §9.2); calibration (P4)
-    may change that when it measures the GPU faster.
-    """
-
-    import platform
-
-    if sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
-        return "gpu"
-    return "cpu"
+class Interrupted(RuntimeError):
+    """The caller stopped waiting: Stop was pressed, or foreground work needed the engine."""
 
 
-def _tier(model_id: str) -> str:
+@dataclass(frozen=True)
+class Request:
+    entry: dict[str, Any]
+    model: Path
+    projector: Path | None
+    needed: int
+    embeddings: bool
+    background: bool
+
+    @property
+    def model_id(self) -> str:
+        return str(self.entry["id"])
+
+    @property
+    def trained(self) -> int:
+        return int(self.entry.get("context_length") or 0)
+
+    @property
+    def weights(self) -> int:
+        projector = self.entry.get("mmproj") if self.projector is not None else None
+        return int(self.entry["file"]["size"]) + int((projector or {}).get("size") or 0)
+
+    @property
+    def kv_per_token(self) -> int:
+        return int(self.entry.get("kv_bytes_per_token") or UNKNOWN_KV_PER_TOKEN)
+
+    def same_model(self, instance: Instance) -> bool:
+        config = instance.config
+        return (config.model, config.mmproj, config.embeddings) == (
+            self.model, self.projector, self.embeddings
+        )
+
+    def satisfied_by(self, instance: Instance) -> bool:
+        return instance.config.ctx >= self.needed or instance.config.ctx >= self.trained > 0
+
+
+def _note(event: str, model: str, reason: str = "", **details: Any) -> None:
+    record = {"at": time.time(), "event": event, "model": model, "reason": reason, **details}
+    _events.append(record)
+    _LOG.info("native_memory %s", {k: v for k, v in record.items() if k != "at"})
+
+
+def events() -> list[dict[str, Any]]:
+    """What the memory manager did lately and why, newest last."""
+
+    return [dict(item) for item in list(_events)]
+
+
+# --------------------------------------------------------------------------- sizes
+
+
+def rung(model_id: str) -> int:
+    with _guard:
+        level, until = _ladder.get(model_id, (0, 0.0))
+        if level and time.monotonic() >= until:
+            _ladder.pop(model_id, None)
+            return 0
+        return level
+
+
+def placement(model_id: str | None = None) -> str:
+    """Where the built-in engine runs a model here: ``gpu`` or ``cpu``."""
+
+    if model_id and rung(model_id) >= RUNGS.index("cpu"):
+        return "cpu"
+    return devices.choose(model_id)[0]
+
+
+def _light(model_id: str) -> bool:
     from app.services import performance
     from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 
     try:
-        return performance.inference_tier(NATIVE_ENGINE_KEY, model_id, "native")
-    except Exception:  # noqa: BLE001 - unknown tier means the conservative default
-        return "light"
+        return performance.inference_tier(NATIVE_ENGINE_KEY, model_id, "native") == "light"
+    except Exception:  # noqa: BLE001 - an unknown tier means the conservative one
+        return True
 
 
-def _memory_gb() -> tuple[float, float, float]:
-    from app.services.provider_runtime.memory_budget import system_memory
-
-    reading = system_memory()
-    return reading.total_gb, reading.available_gb, reading.headroom_gb
-
-
-def plan_context(entry: dict[str, Any], needed: int, *, file_bytes: int) -> int:
-    trained = int(entry.get("context_length") or 0) or None
-    want = max(int(needed or 0), MIN_CONTEXT)
-    ctx = next((step for step in CONTEXT_STEPS if step >= want), CONTEXT_STEPS[-1])
-    if trained:
-        ctx = min(ctx, trained)
-    per_token = entry.get("kv_bytes_per_token")
-    total_gb, available_gb, headroom_gb = _memory_gb()
-    if per_token and total_gb:
-        floor = max(int(needed or 0), CONTEXT_STEPS[0])
-
-        def fits(size: int) -> bool:
-            need_gb = (file_bytes + int(per_token) * size) / _GIB
-            return need_gb <= max(0.0, available_gb - headroom_gb)
-
-        while ctx > floor and not fits(ctx):
-            smaller = [step for step in CONTEXT_STEPS if step < ctx]
-            if not smaller:
-                break
-            ctx = max(smaller[-1], floor)
-    return int(ctx)
-
-
-def launch_config(entry: dict[str, Any], model: Path, projector: Path | None, ctx: int,
-                  *, embeddings: bool) -> LaunchConfig:
-    total_gb, _available, _headroom = _memory_gb()
-    light = _tier(str(entry["id"])) == "light"
-    share, cap = (0.10, 1024) if light else (0.15, 4096)
-    cache = int(min(cap, total_gb * 1024 * share)) if total_gb else cap // 4
-    if embeddings:
-        cache = 0
+def _batch(model_id: str, light: bool) -> int:
     # The engine stops a cancelled prompt read only between batches, so a batch larger
     # than the 512-token micro-batch the GPU computes in only makes a pre-empted
     # background read hold the engine longer. Measured on an M5 (neo-tests evidence
     # native-p3-checkpoint): no slower to read prompts of 1k-8k tokens than 2048, and the
     # longest wait behind a pre-empted read fell from 2.4 s to 1.8 s.
-    batch = FULL_BATCH
-    if light:
-        # The same pinned prompt batch the low-end work chose for Ollama on this machine
-        # (measured, or 128 on a CPU): a small batch is what keeps Stop quick.
-        from app.services import performance
-        from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
+    if not light:
+        return BATCH
+    # The same pinned prompt batch the low-end work chose for Ollama on this machine
+    # (measured, or 128 on a CPU): a small batch is what keeps Stop quick.
+    from app.services import performance
+    from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 
-        try:
-            pinned = performance.pinned_num_batch(NATIVE_ENGINE_KEY, str(entry["id"]), "native")
-        except Exception:  # noqa: BLE001
-            pinned = None
-        batch = int(pinned or LIGHT_BATCH)
+    try:
+        pinned = performance.pinned_num_batch(NATIVE_ENGINE_KEY, model_id, "native")
+    except Exception:  # noqa: BLE001
+        pinned = None
+    return int(pinned or BATCH)
+
+
+def context_size(needed: int, trained: int, *, tight: bool) -> int:
+    """The context to launch with: what is needed, with room to grow unless ``tight``."""
+
+    wanted = max(needed, TIGHT_CONTEXT) if tight else max(int(needed * GROWTH), MIN_CONTEXT)
+    size = -(-wanted // CONTEXT_STEP) * CONTEXT_STEP
+    return min(size, trained) if trained else size
+
+
+def prompt_cache_mib(ctx: int, kv_per_token: int, total_gb: float, *, light: bool) -> int:
+    tokens, most, share = CACHE_LIGHT if light else CACHE_FULL
+    others = min(tokens * kv_per_token // _MIB, most)
+    if total_gb:
+        others = min(others, int(total_gb * 1024 * share))
+    conversation = (ctx + CACHE_HELPER_TOKENS) * kv_per_token // _MIB
+    return int(max(LEAST_CACHE_MIB, others, conversation))
+
+
+def plan(request: Request, total_gb: float, size: str = "normal") -> LaunchConfig:
+    """The launch settings for a request, on the rung its model is on."""
+
+    level = rung(request.model_id)
+    if level >= RUNGS.index("tight"):
+        size = "least"
+    light = _light(request.model_id)
+    ctx = context_size(request.needed, request.trained, tight=size in {"tight", "least"})
+    batch = _batch(request.model_id, light)
+    if request.embeddings:
+        cache = 0
+    else:
+        cache = prompt_cache_mib(ctx, request.kv_per_token, total_gb, light=light)
+        if size == "least":
+            cache = LEAST_CACHE_MIB
+        elif size != "normal":
+            now = max(request.needed, TIGHT_CONTEXT) * request.kv_per_token // _MIB
+            cache = min(cache, max(LEAST_CACHE_MIB, now))
+    half = level >= RUNGS.index("half_precision")
+    device = placement(request.model_id)
+    # Measured on an M5 with a 3B Q4_K_M model: the engine's copy of the weights for the
+    # processor takes 1.9 GB and halves the time to read a short prompt (a long one takes
+    # a fifth longer). Other processors have not been measured and always keep it.
+    repack = not (device == "cpu" and size == "least" and devices.apple_silicon())
     return LaunchConfig(
-        model=model, ctx=ctx, batch=batch, ubatch=min(batch, 512), cache_ram_mib=max(0, cache),
-        mmproj=projector, embeddings=embeddings,
+        model=request.model, ctx=ctx, batch=batch, ubatch=min(batch, 512), cache_ram_mib=cache,
+        mmproj=request.projector, embeddings=request.embeddings,
+        device=device, kv_type="q8_0" if half else "f16", repack=repack,
     )
 
 
-def acquire(entry: dict[str, Any], needed: int, *, embeddings: bool = False) -> Instance:
-    """A ready instance for ``entry`` with at least ``needed`` context where possible."""
+def footprint(request: Request, config: LaunchConfig) -> int:
+    """The computer's memory an instance is expected to take, in bytes."""
+
+    weights = request.weights
+    context = request.kv_per_token * config.ctx
+    if config.kv_type == "q8_0":
+        context = context * 17 // 32
+    if config.device == "gpu" and not devices.unified_memory():
+        # The card holds the model and its context; the engine fits what it can there
+        # itself (``--fit``) and leaves the rest here.
+        weights, context = weights // 4, context // 4
+    return weights + context + config.cache_ram_mib * _MIB + OVERHEAD_BYTES
+
+
+def _held(instance: Instance) -> int:
+    """What stopping an instance gives back to the system's "available" figure."""
+
+    reading = instance.memory
+    if not reading:
+        return instance.estimate
+    # Linux already counts mapped weights as available; macOS and Windows do not while
+    # a process is using them.
+    return int(reading["private"] if sys.platform.startswith("linux") else reading["resident"])
+
+
+# --------------------------------------------------------------------------- deciding
+
+
+@dataclass(frozen=True)
+class _Room:
+    """What the memory figures allow, read once per decision."""
+
+    total: int
+    free: int
+    headroom: int
+
+    def comfortable(self, size: int, given_back: int) -> bool:
+        return not self.total or size <= self.free + given_back - self.headroom
+
+    def possible(self, size: int, given_back: int) -> bool:
+        stretch = int(self.total * STRETCH_SHARE)
+        return not self.total or size <= self.free + given_back + stretch
+
+
+def _room(sup: Supervisor) -> _Room:
+    from app.services.provider_runtime.memory_budget import system_memory
+
+    reading = system_memory(fresh=True)
+    # A launch under way has not taken its memory yet, but it will.
+    coming = sum(i.estimate for i in sup.running() if not i.settled.is_set())
+    return _Room(
+        total=int(reading.total_gb * _GIB),
+        free=int(reading.available_gb * _GIB) - coming,
+        headroom=int(reading.headroom_gb * _GIB),
+    )
+
+
+def _make_room(
+    request: Request, sup: Supervisor, replaced: list[Instance]
+) -> tuple[LaunchConfig, int, list[Instance]]:
+    """Launch settings that fit, their size, and the other models that make way for them."""
+
+    room = _room(sup)
+    total_gb = room.total / _GIB
+    normal, snug, tight, least = (plan(request, total_gb, size) for size in SIZES)
+    given = sum(_held(i) for i in replaced)
+    others = [i for i in sup.running() if i not in replaced and not i.retiring]
+    if request.background:
+        size = footprint(request, normal)
+        if any(not i.settled.is_set() for i in others) or not room.comfortable(size, given):
+            raise Interrupted("no free memory for background work")
+        return normal, size, []
+
+    # Those already on their way out, then those only background work used, then the
+    # longest unused.
+    idle = [i for i in sup.running() if i.retiring and i not in replaced]
+    idle += sorted((i for i in others if Supervisor.idle(i)),
+                   key=lambda i: (not i.background, i.last_used))
+    busy = [i for i in others if i not in idle]
+    for config, queue in (
+        (normal, idle), (snug, idle), (tight, idle), (tight, idle + busy), (least, idle + busy),
+    ):
+        size = footprint(request, config)
+        for count in range(len(queue) + 1):
+            victims = queue[:count]
+            if room.comfortable(size, given + sum(_held(i) for i in victims)):
+                return config, size, victims
+    everything = idle + busy
+    given += sum(_held(i) for i in everything)
+    for config in (tight, least):
+        size = footprint(request, config)
+        if room.possible(size, given):
+            return config, size, everything
+    raise EngineError(
+        "memory",
+        f"This model needs about {size / _GIB:.1f} GB of free memory and "
+        f"{max(0, room.free + given) / _GIB:.1f} GB is free. "
+        "Close some apps, or choose a smaller model.",
+    )
+
+
+def _make_way(sup: Supervisor, instance: Instance, leaving: list[tuple[Instance, str]]) -> None:
+    """On the new instance's launch thread: let those leaving finish, then stop them."""
+
+    for other, reason in leaving:
+        while not instance.abort_reason:
+            with sup.lock:
+                done = other.settled.is_set() and (
+                    not other.alive or not (other.waiting or other.active)
+                )
+            if done:
+                break
+            time.sleep(_POLL)
+        if instance.abort_reason:
+            return
+        sup.stop(other, reason=reason)
+
+
+def _choose(request: Request, sup: Supervisor) -> Instance:
+    """The instance that will serve a request, started if need be (lock held)."""
+
+    mine = [i for i in sup.running() if request.same_model(i) and not i.retiring]
+    mine.sort(key=lambda i: (i.state == "ready", i.config.ctx), reverse=True)
+    for instance in mine:
+        if request.satisfied_by(instance):
+            return instance
+    if request.background and mine:
+        raise Interrupted("background work never reloads a model")
+    if not request.background:
+        for instance in sup.running():
+            if instance.background and not instance.settled.is_set() and not instance.retiring:
+                # Half loaded for background work, and not what is needed now.
+                instance.abort_reason = "someone is waiting for another model"
+                if instance not in mine:
+                    mine.append(instance)
+    config, size, victims = _make_room(request, sup, mine)
+    leaving = [(i, "replaced") for i in mine]
+    leaving += [(i, f"made room for {request.model_id}") for i in victims]
+    evicted = [i for i in victims if not i.retiring]
+    for instance, _reason in leaving:
+        instance.retiring = True
+    for instance in evicted:
+        _note("evict", instance.config.model.name, f"made room for {request.model_id}",
+              bytes=_held(instance))
+    started = sup.begin(
+        config, background=request.background, estimate=size,
+        before=lambda new: _make_way(sup, new, leaving),
+    )
+    grown = any(request.same_model(i) for i in mine)
+    _note("grow" if grown else "load", request.model_id,
+          "background" if request.background else "request",
+          ctx=config.ctx, needed=request.needed, cache_mib=config.cache_ram_mib,
+          device=config.device, rung=RUNGS[rung(request.model_id)], bytes=size)
+    return started
+
+
+def acquire(
+    entry: dict[str, Any],
+    needed: int,
+    *,
+    embeddings: bool = False,
+    background: bool = False,
+    should_stop: Callable[[], bool] | None = None,
+) -> Instance:
+    """A ready instance for ``entry``, counted as in use until ``release``.
+
+    Raises ``Interrupted`` when ``should_stop`` says so, or when this is background work
+    that would have to reload, enlarge or evict a model.
+    """
 
     from app.services.local_models import store
 
-    model = store.model_path(entry)
-    projector = None if embeddings else store.projector_path(entry)
+    trained = int(entry.get("context_length") or 0)
+    request = Request(
+        entry=entry, model=store.model_path(entry),
+        projector=None if embeddings else store.projector_path(entry),
+        needed=min(int(needed or 0), trained) if trained else int(needed or 0),
+        embeddings=embeddings, background=background,
+    )
     sup = supervisor()
-    ready = _reusable(sup, entry, model, projector, needed, embeddings, ready_only=True)
-    if ready is not None:
-        return ready
-    # Decided one request at a time. Two requests deciding at once handed one of them an
-    # instance that was still starting (its requests were refused: measured in the P3
-    # checkpoint benchmark, a turn failed while a long message relaunched the model), or
-    # launched a second copy of the model while the first was being replaced.
-    with _DECIDING:
-        found = _reusable(sup, entry, model, projector, needed, embeddings, ready_only=False)
-        if found is not None:
-            # Still starting: wait for it, and share its outcome.
-            return found if found.state == "ready" else sup.ensure(found.config)
-        for instance in sup.running():
-            if instance.active == 0 and instance.config.embeddings == embeddings:
-                sup.stop(instance, reason="replaced")
-        ctx = plan_context(entry, needed, file_bytes=int(entry["file"]["size"]))
-        return sup.ensure(launch_config(entry, model, projector, ctx, embeddings=embeddings))
+    for _round in range(_MAX_ROUNDS):
+        with sup.lock:
+            instance = _choose(request, sup)
+            instance.waiting += 1
+        stopped = False
+        while not instance.settled.wait(_POLL) and not stopped:
+            stopped = should_stop is not None and should_stop()
+        stopped = stopped or (should_stop is not None and should_stop())
+        with sup.lock:  # one step, so the instance cannot be stopped in between
+            instance.waiting -= 1
+            ready = instance.error is None and instance.state == "ready" and instance.alive
+            if ready and not stopped:
+                sup.take(instance)
+                instance.background = instance.background and request.background
+                instance.needs.append((time.monotonic(), request.needed))
+                return instance
+        if stopped:
+            raise Interrupted("the caller stopped waiting")
+        error = instance.error
+        if error is None or instance.abort_reason:
+            continue  # it stopped, or made way for something else, before it could serve
+        if not _step_down(request, instance, error):
+            raise error
+    raise EngineError("busy", "The built-in engine kept restarting; try again.")
 
 
-def _reusable(sup, entry: dict[str, Any], model: Path, projector: Path | None, needed: int,
-              embeddings: bool, *, ready_only: bool) -> Instance | None:
-    """A running instance of this model that can serve the request as it is, if any."""
+def release(instance: Instance) -> None:
+    supervisor().release(instance)
 
-    mine = [i for i in sup.running() if i.config.model == model
-            and i.config.embeddings == embeddings and i.config.mmproj == projector
-            and (i.state == "ready" or not ready_only)]
-    mine.sort(key=lambda i: i.config.ctx, reverse=True)
-    for instance in mine:
-        if instance.config.ctx >= needed or instance.config.ctx >= int(
-            entry.get("context_length") or 0
-        ) > 0:
-            return instance
-    # Grow later, when idle; never pull a model from under a request.
-    return next((i for i in mine if i.active > 0), None)
+
+@contextmanager
+def hold(entry: dict[str, Any], needed: int, **kwargs: Any) -> Iterator[Instance]:
+    instance = acquire(entry, needed, **kwargs)
+    try:
+        yield instance
+    finally:
+        release(instance)
+
+
+# --------------------------------------------------------------------------- recovery
+
+
+def _next_rung(request_entry: dict[str, Any], level: int) -> int | None:
+    """The rung below ``level`` that can help this model, or None at the bottom."""
+
+    for candidate in range(level + 1, len(RUNGS)):
+        name = RUNGS[candidate]
+        if name == "cpu" and devices.choose(str(request_entry["id"]))[0] == "cpu":
+            continue
+        if name == "half_precision" and not (request_entry.get("verified") or {}).get("kv_q8_0"):
+            continue
+        return candidate
+    return None
+
+
+def _lower(entry: dict[str, Any], why: str) -> bool:
+    model_id = str(entry["id"])
+    level = _next_rung(entry, rung(model_id))
+    if level is None:
+        return False
+    with _guard:
+        _ladder[model_id] = (level, time.monotonic() + LADDER_SECONDS)
+    _note("step_down", model_id, why, rung=RUNGS[level])
+    return True
+
+
+def _step_down(request: Request, instance: Instance, error: EngineError) -> bool:
+    """After a failed launch: whether to try again with less."""
+
+    if error.category not in {"memory", "load_failed"}:
+        return False
+    with supervisor().lock:
+        if instance.failure_noted:
+            return True  # another request waiting for the same launch already did
+        instance.failure_noted = True
+    _note("load_failed", request.model_id, error.category, ctx=instance.config.ctx,
+          device=instance.config.device)
+    if _lower(request.entry, "memory ran out" if error.category == "memory" else "load failed"):
+        return True
+    if error.category == "memory":
+        raise EngineError(
+            "memory",
+            "There is not enough free memory to run this model. Close some apps, or choose "
+            "a smaller model.",
+            error.detail,
+        )
+    with _guard:
+        _ladder.pop(request.model_id, None)  # not a matter of size: start afresh next time
+    return False
+
+
+def note_crash(entry: dict[str, Any], instance: Instance) -> None:
+    """An engine ended while it was answering; decide what its next launch should change."""
+
+    if not instance.exited_event.wait(1.0) or instance.abort_reason:
+        return
+    with supervisor().lock:
+        if instance.failure_noted:
+            return
+        instance.failure_noted = True
+    model_id, now = str(entry["id"]), time.monotonic()
+    memory = ran_out_of_memory(instance)
+    with _guard:
+        recent = [at for at in _crashes.get(model_id, []) if now - at < CRASH_WINDOW_SECONDS]
+        _crashes[model_id] = [*recent, now]
+    _note("crash", model_id, "memory" if memory else "unknown", exit_code=instance.exit_code,
+          ctx=instance.config.ctx)
+    if memory or recent:
+        _lower(entry, "memory ran out" if memory else "the engine kept crashing")
+
+
+# --------------------------------------------------------------------------- letting go
+
+
+def _idle_limit(sup: Supervisor, instance: Instance) -> float | None:
+    """How long an idle instance may stay loaded; None for as long as it likes."""
+
+    keep = keep_alive_seconds()
+    if keep is None:
+        return None
+    # Counted back from its last use: a long conversation someone returns to after a break
+    # is still the size it needs.
+    recent = [need for at, need in instance.needs if instance.last_used - at < RECENT_SECONDS]
+    oversized = (
+        instance.config.ctx > MIN_CONTEXT
+        and instance.config.ctx > OVERSIZED * max([TIGHT_CONTEXT, *recent])
+    )
+    switched = not instance.config.embeddings and any(
+        other.last_used > instance.last_used
+        for other in sup.running()
+        if other is not instance and not other.background and not other.config.embeddings
+    )
+    spare = oversized or switched or instance.background
+    return min(keep, SPARE_IDLE_SECONDS) if spare else keep
+
+
+def trim(sup: Supervisor, now: float | None = None) -> list[str]:
+    """Unload what has been idle too long, and under memory pressure what is idle at all."""
+
+    from app.services.provider_runtime import memory_budget
+
+    now = time.monotonic() if now is None else now
+    stopped = sup.stop_idle(now, limit_for=lambda i: _idle_limit(sup, i))
+    if not stopped and memory_budget.under_sustained_pressure():
+        with sup.lock:
+            idle = sorted(
+                (i for i in sup.running()
+                 if Supervisor.idle(i) and now - i.last_used >= PRESSURE_IDLE_SECONDS),
+                key=lambda i: (not i.background, i.last_used),
+            )[:1]
+            for instance in idle:
+                instance.retiring = True
+        for instance in idle:
+            _note("evict", instance.config.model.name, "the computer is short of memory",
+                  bytes=_held(instance))
+            sup.stop(instance, reason="memory pressure")
+        stopped = [i.id for i in idle]
+    return stopped
+
+
+# --------------------------------------------------------------------------- reporting
+
+
+def _current() -> Supervisor | None:
+    from app.services.native_runtime import supervisor as supervisor_module
+
+    return supervisor_module._SUPERVISOR
 
 
 def loaded(model_id: str) -> dict[str, Any] | None:
     """``{"context_length", "size", "size_vram"}`` for a running model, like Ollama's."""
 
     from app.services.local_models import store
-    from app.services.native_runtime import supervisor as supervisor_module
 
-    current = supervisor_module._SUPERVISOR
+    current = _current()
     entry = store.get(model_id)
     if current is None or entry is None:
         return None
     model = store.model_path(entry)
     for instance in current.running():
-        if instance.config.model == model and instance.state == "ready":
+        if instance.config.model == model and instance.state == "ready" and not instance.retiring:
             size = int(entry["file"]["size"])
             return {"context_length": instance.config.ctx, "size": size,
-                    "size_vram": size if placement() == "gpu" else 0}
+                    "size_vram": size if instance.config.device == "gpu" else 0}
     return None
 
 
 def loaded_names() -> list[str]:
     from app.services.local_models import store
-    from app.services.native_runtime import supervisor as supervisor_module
 
-    current = supervisor_module._SUPERVISOR
+    current = _current()
     if current is None:
         return []
     paths = {store.model_path(entry): entry["id"] for entry in store.list_models()}
-    return [paths[i.config.model] for i in current.running() if i.config.model in paths]
+    return [paths[i.config.model] for i in current.running()
+            if i.config.model in paths and not i.retiring]
+
+
+def reset() -> None:
+    """Tests only: forget the ladder, crashes and events."""
+
+    with _guard:
+        _ladder.clear()
+        _crashes.clear()
+    _events.clear()

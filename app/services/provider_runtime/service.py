@@ -6,7 +6,8 @@ from __future__ import annotations
 import inspect
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import requests
@@ -19,7 +20,12 @@ from app.services.llm import (
     ollama_loaded_model,
     ollama_loaded_model_names,
 )
-from app.services.llm_registry.engines import engine_key, engine_traits, loaded_model_names
+from app.services.llm_registry.engines import (
+    engine_key,
+    engine_traits,
+    loaded_model_names,
+    runs_on_this_machine,
+)
 from app.services.llm_registry.providers import build_client
 from app.services.provider_runtime import memory_budget, pace, scheduler, store
 from app.services.provider_runtime.budget import (
@@ -28,9 +34,14 @@ from app.services.provider_runtime.budget import (
     estimate_tokens,
     fit_context,
 )
-from app.services.provider_runtime.errors import IncompleteResponse, safe_error, user_message
+from app.services.provider_runtime.errors import (
+    IncompleteResponse,
+    OutOfMemoryError,
+    safe_error,
+    user_message,
+)
 from app.services.provider_runtime.health import check
-from app.services.provider_runtime.rate_limits import decision
+from app.services.provider_runtime.rate_limits import decision, local_guard
 from app.services.provider_runtime.redaction import safe_stream_text, safe_value
 from app.services.provider_runtime.retries import MAX_RETRIES, backoff_ms, retryable
 from app.services.provider_runtime.router import select
@@ -193,6 +204,21 @@ def _reuse_loaded_context(provider: dict, model: dict, needed: int) -> int:
     return loaded_context
 
 
+def needed_context(provider: dict, model: dict, prompt_tokens: int, output_tokens: int) -> int:
+    """The context a request needs on an engine.
+
+    Rounded up to a coarse step for engines that reload when the size changes. Neo's own
+    engine sizes instances itself (``residency``) and is told the real need: a doubled
+    context is memory held for nothing. The margin covers the estimate, which counts
+    characters.
+    """
+
+    window = int(model.get("context_window") or DEFAULT_CONTEXT_WINDOW)
+    if engine_traits(provider).managed:
+        return min(window, int(prompt_tokens * 1.1) + 64 + output_tokens)
+    return fit_context(prompt_tokens + output_tokens, window)
+
+
 def _request_context(provider: dict, model: dict, needed: int) -> tuple[int, str]:
     """The context size to request, and why.
 
@@ -273,6 +299,18 @@ def _timing_metadata(usage: dict | None, latency_ms: int | None) -> dict[str, in
     return {"other_ms": max(0, int(latency_ms) - accounted)} if accounted else {}
 
 
+@contextmanager
+def _local_place(route: dict) -> Iterator[str | None]:
+    """A place among the requests to an engine on this computer; yields why not, or None."""
+
+    if not runs_on_this_machine(route["provider_record"], route["model_record"]):
+        yield None
+        return
+    engine = scheduler.engine_key(engine_key(route["provider_record"]))
+    with local_guard.request(engine, route["route_name"]) as refused:
+        yield refused
+
+
 class ProviderRuntimeService:
     def __init__(self, *, initialize: bool = True, disable_thinking: bool = False) -> None:
         if initialize:
@@ -344,6 +382,7 @@ class ProviderRuntimeService:
         timeout: int | None = None,
         json_schema: dict[str, Any] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        turn_stopped: Callable[[], bool] | None = None,
     ) -> RuntimeResult:
         return self._run(
             request_type,
@@ -356,6 +395,7 @@ class ProviderRuntimeService:
             timeout=timeout,
             json_schema=json_schema,
             should_stop=should_stop,
+            turn_stopped=turn_stopped,
         )
 
     def _run(
@@ -372,12 +412,15 @@ class ProviderRuntimeService:
         timeout: int | None = None,
         json_schema: dict[str, Any] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        turn_stopped: Callable[[], bool] | None = None,
     ) -> RuntimeResult:
         route = select(request_type, route_name)
         provider_record = route["provider_record"]
         # Every call made through the runtime is one somebody is waiting for:
         # while it runs, background work on the same local engine yields to it.
-        with scheduler.foreground(engine_key(provider_record), messages):
+        with _local_place(route) as refused, scheduler.foreground(
+            engine_key(provider_record) if refused is None else None, messages
+        ):
             return self._run_route(
                 route,
                 request_type,
@@ -391,7 +434,24 @@ class ProviderRuntimeService:
                 timeout=timeout,
                 json_schema=json_schema,
                 should_stop=should_stop,
+                turn_stopped=turn_stopped,
+                refused=refused,
             )
+
+    @staticmethod
+    def _hosted_limit(provider, model, route_name: str, estimates: dict) -> dict | None:
+        """The rate limit that stops this request, or None. Hosted providers only."""
+
+        if runs_on_this_machine(provider, model):
+            return None
+        tokens = estimates["total_tokens_estimate"]
+        limit = decision(store.rate_records(route_name), route_name, tokens)
+        if limit["allowed"]:
+            return None
+        store.record_rate(
+            route_name, provider["provider_type"], model["model_name"], tokens, True
+        )
+        return limit
 
     def _run_route(
         self,
@@ -408,6 +468,8 @@ class ProviderRuntimeService:
         timeout: int | None = None,
         json_schema: dict[str, Any] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        turn_stopped: Callable[[], bool] | None = None,
+        refused: str | None = None,
     ) -> RuntimeResult:
         estimates = estimate_tokens(messages, max_tokens)
         # An output limit is a ceiling. When the prompt fits but prompt plus limit
@@ -464,19 +526,22 @@ class ProviderRuntimeService:
                 [],
                 redaction,
             )
-        limit = decision(
-            store.rate_records(route["route_name"]),
-            route["route_name"],
-            estimates["total_tokens_estimate"],
-        )
-        if not limit["allowed"]:
-            store.record_rate(
-                route["route_name"],
-                route["provider"],
-                route["model"],
-                estimates["total_tokens_estimate"],
-                True,
+        if refused is not None:
+            _LOG.warning("local_request_refused request=%s reason=%s", request["id"], refused)
+            return self._finish(
+                request["id"],
+                "blocked",
+                route,
+                "rate_limited",
+                f"Neo stopped this request: {refused}. Try again in a minute.",
+                0,
+                [],
+                redaction,
             )
+        limit = self._hosted_limit(
+            route["provider_record"], route["model_record"], route["route_name"], estimates
+        )
+        if limit is not None:
             return self._finish(
                 request["id"],
                 "blocked",
@@ -487,6 +552,25 @@ class ProviderRuntimeService:
                 [],
                 redaction,
             )
+        stops = [
+            stop
+            for stop in (
+                should_stop, turn_stopped, cancelled.is_set if cancelled is not None else None
+            )
+            if stop is not None
+        ]
+
+        def stopped() -> bool:
+            return any(stop() for stop in stops)
+
+        def finish_cancelled(partial: str | None = None) -> RuntimeResult:
+            # The caller stopped it on purpose; nothing failed and nothing is retried.
+            _LOG.info("provider_request_cancelled request=%s", request["id"])
+            return self._finish(
+                request["id"], "cancelled", route, None, None, attempts, fallback_chain,
+                redaction, partial=partial,
+            )
+
         attempts, fallback_chain, started = 0, [], time.perf_counter()
         targets = [(route["provider_record"], route["model_record"], False)]
         raw = route["route_record"]
@@ -500,19 +584,27 @@ class ProviderRuntimeService:
             )
             if provider and model:
                 targets.append((provider, model, True))
-        for provider, model, _fallback in targets:
-            if should_stop is not None and should_stop():
-                # Cancelled: never start the fallback model on a request no one wants.
+        for provider, model, fallback in targets:
+            if stopped():
+                # Cancelled: never start a model on a request no one wants.
+                return finish_cancelled()
+            if fallback and self._hosted_limit(
+                provider, model, route["route_name"], estimates
+            ) is not None:
+                # A hosted fallback keeps its own limits behind a model on this computer.
+                fallback_chain.append(f"{provider['id']}:rate_limited")
                 break
+            # Stopping reaches into the call itself on an engine that runs here. A hosted
+            # provider is sent exactly what it was sent before: only what its caller asked.
+            call_stop = stopped if stops and engine_traits(provider).local else should_stop
             # What has already reached the person in this attempt; read in the handler below.
             partial = ""
             num_ctx = needed_ctx = 0
             try:
                 # The fallback model has its own window, so size the request against the
                 # model actually about to serve it rather than reusing the primary's.
-                needed_ctx = fit_context(
-                    budget["required_tokens"],
-                    model.get("context_window") or DEFAULT_CONTEXT_WINDOW,
+                needed_ctx = needed_context(
+                    provider, model, budget["prompt_tokens"], budget["output_tokens"]
                 )
                 num_ctx, context_reason = _request_context(provider, model, needed_ctx)
                 safe_metadata = {
@@ -551,17 +643,7 @@ class ProviderRuntimeService:
                         messages, **_stream_options(client, max_tokens, metadata, cancelled)
                     ):
                         if cancelled and cancelled.is_set():
-                            return self._finish(
-                                request["id"],
-                                "cancelled",
-                                route,
-                                None,
-                                None,
-                                attempts,
-                                fallback_chain,
-                                redaction,
-                                partial=partial,
-                            )
+                            return finish_cancelled(partial)
                         if event.get("type") == "chunk":
                             partial += event.get("content", "")
                             self._partial(request["id"], partial)
@@ -586,7 +668,7 @@ class ProviderRuntimeService:
                     )
                 else:
                     result = _chat(
-                        client, messages, max_tokens, tools, metadata, json_schema, should_stop
+                        client, messages, max_tokens, tools, metadata, json_schema, call_stop
                     )
                     result_content = result.content
                     tool_calls = result.tool_calls
@@ -594,13 +676,14 @@ class ProviderRuntimeService:
                     usage = _result_usage(result)
                     finish_reason = result.finish_reason
                 _observe(provider, model, usage)
-                store.record_rate(
-                    route["route_name"],
-                    provider["provider_type"],
-                    model["model_name"],
-                    estimates["total_tokens_estimate"],
-                    False,
-                )
+                if not runs_on_this_machine(provider, model):
+                    store.record_rate(
+                        route["route_name"],
+                        provider["provider_type"],
+                        model["model_name"],
+                        estimates["total_tokens_estimate"],
+                        False,
+                    )
                 return self._finish(
                     request["id"],
                     "completed",
@@ -619,19 +702,7 @@ class ProviderRuntimeService:
                 )
             except Exception as exc:
                 if isinstance(exc, GenerationCancelled):
-                    # The caller stopped it on purpose; nothing failed and nothing is retried.
-                    _LOG.info("provider_request_cancelled request=%s", request["id"])
-                    return self._finish(
-                        request["id"],
-                        "cancelled",
-                        route,
-                        None,
-                        None,
-                        attempts,
-                        fallback_chain,
-                        redaction,
-                        partial=partial,
-                    )
+                    return finish_cancelled(partial)
                 category, detail, error_redaction = safe_error(exc)
                 redaction = error_redaction
                 _LOG.warning(
@@ -664,6 +735,7 @@ class ProviderRuntimeService:
                         detail=detail,
                     )
                 failure = exc
+                explained = str(exc) if isinstance(exc, OutOfMemoryError) else ""
                 # The engine could not allocate the context it was asked for. When
                 # that was more than the request needs (room to grow), retry once at
                 # what it needs; either way nothing grows for a while.
@@ -675,8 +747,8 @@ class ProviderRuntimeService:
                     if num_ctx > needed_ctx > 0:
                         num_ctx, memory_retry = needed_ctx, True
                 while (memory_retry or retryable(failure)) and attempts < MAX_RETRIES:
-                    if should_stop is not None and should_stop():
-                        break
+                    if stopped():
+                        return finish_cancelled()
                     if not memory_retry:
                         time.sleep(backoff_ms(attempts) / 1000)
                     memory_retry = False
@@ -691,7 +763,7 @@ class ProviderRuntimeService:
                             disable_thinking=self.disable_thinking,
                         )
                         result = _chat(
-                            client, messages, max_tokens, tools, metadata, json_schema, should_stop
+                            client, messages, max_tokens, tools, metadata, json_schema, call_stop
                         )
                         _observe(provider, model, _result_usage(result))
                         return self._finish(
@@ -713,9 +785,13 @@ class ProviderRuntimeService:
                             # retried answer never reached the chat.
                             partial=safe_stream_text(result.content) if stream else None,
                         )
+                    except GenerationCancelled:
+                        return finish_cancelled()
                     except Exception as retry_exc:
                         category, detail, redaction = safe_error(retry_exc)
                         failure = retry_exc
+                        if isinstance(retry_exc, OutOfMemoryError):
+                            explained = str(retry_exc)
                         _LOG.warning(
                             "provider_retry_failed request=%s route=%s category=%s",
                             request["id"],
@@ -733,7 +809,8 @@ class ProviderRuntimeService:
             "failed",
             route,
             category,
-            user_message(category, route.get("provider")),
+            (explained if category == "out_of_memory" else "")
+            or user_message(category, route.get("provider")),
             attempts,
             fallback_chain,
             redaction,

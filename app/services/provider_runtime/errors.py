@@ -15,6 +15,14 @@ class ContextTooLargeError(RuntimeError):
     """
 
 
+class OutOfMemoryError(RuntimeError):
+    """A model on this computer does not fit in memory.
+
+    Raised by Neo's own engine. The text is Neo's: it says how much is needed and what
+    to do, so it is shown as it stands.
+    """
+
+
 class ProviderFailure(RuntimeError):
     """A provider request that failed, carrying only text that is safe to show.
 
@@ -96,6 +104,8 @@ class IncompleteResponse(Exception):
 def classify(exc: Exception) -> str:
     if isinstance(exc, IncompleteResponse):
         return "incomplete_response"
+    if isinstance(exc, OutOfMemoryError):
+        return "out_of_memory"
     message = str(exc).lower()
     if isinstance(exc, ProviderConfigurationError) or any(
         key in message for key in ("api key", "auth", "unauthorized", "forbidden", "configured")
@@ -148,6 +158,11 @@ def user_message(category: str | None, provider_type: str | None = None) -> str:
         return f"{label} is not set up correctly. Check the model settings, then try again."
     if category == "unsupported_capability":
         return f"{label} does not support this request. Choose a different model."
+    if category == "out_of_memory":
+        return (
+            "There is not enough free memory to run this model. Close some apps, or choose "
+            "a smaller model."
+        )
     if category == "incomplete_response":
         return f"{label} stopped before finishing the reply. What arrived is kept; try again."
     return f"{label} could not finish this response. Try again."

@@ -39,7 +39,7 @@ from urllib.parse import urlsplit
 import requests
 
 from app.core.paths import IS_WINDOWS, fsync_file, remove_tree, rename_durably, restrict_to_owner
-from app.services.native_runtime import host, manifest
+from app.services.native_runtime import host, manifest, sandbox
 from app.services.native_runtime.paths import ensure_private_dir, machine_lock, runtime_root
 
 CURRENT = "current.json"
@@ -326,24 +326,45 @@ def clean_env(tmpdir: Path) -> dict[str, str]:
     return env
 
 
+def _check_commands(server: Path, args: list[str], tmp: Path) -> list[list[str]]:
+    """How to run the engine without a model: confined where there is a sandbox.
+
+    The tightest profile first. Should a macOS version need more than it allows, the one
+    every model launch uses is next; never unconfined while the sandbox is on.
+    """
+
+    command = [str(server), *args]
+    if sandbox.protection().sandbox != "seatbelt":
+        return [command]
+    usual = sandbox.macos_profile(sandbox.Confinement(
+        readable_files=(), runtime_dir=server.parent, writable_dir=tmp
+    ))
+    return [
+        [sandbox.SANDBOX_EXEC, "-p", profile, *command]
+        for profile in (sandbox.macos_fill_profile(server, None), usual)
+    ]
+
+
 def _run_checked(server: Path, args: list[str]) -> str:
     with tempfile.TemporaryDirectory(prefix="neo-engine-check-") as tmp:
-        try:
-            done = subprocess.run(  # noqa: S603 - fixed argv, verified binary
-                [str(server), *args], cwd=server.parent, env=clean_env(Path(tmp)),
-                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                timeout=SMOKE_TIMEOUT, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise InstallError("The engine did not start in time when it was checked.") from None
-        except OSError as exc:
-            raise InstallError(
-                f"The engine could not be started on this computer ({exc.strerror})."
-            ) from None
-    output = (done.stdout or "") + (done.stderr or "")
-    if done.returncode != 0:
-        raise InstallError("The engine failed its start-up check on this computer.")
-    return output
+        for command in _check_commands(server, args, Path(tmp)):
+            try:
+                done = subprocess.run(  # noqa: S603 - fixed argv, verified binary
+                    command, cwd=server.parent, env=clean_env(Path(tmp)),
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=SMOKE_TIMEOUT, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise InstallError(
+                    "The engine did not start in time when it was checked."
+                ) from None
+            except OSError as exc:
+                raise InstallError(
+                    f"The engine could not be started on this computer ({exc.strerror})."
+                ) from None
+            if done.returncode == 0:
+                return (done.stdout or "") + (done.stderr or "")
+    raise InstallError("The engine failed its start-up check on this computer.")
 
 
 def smoke_test(server: Path, build: str) -> dict:
@@ -483,6 +504,10 @@ def install(
             raise
         result = _switch_to(install_id, int(before.get("seq") or 0))
         clear_staging()
+        # So the first message does not wait for it. Best effort: a launch does it too.
+        from app.services.native_runtime import shader_cache
+
+        shader_cache.ensure(destination / package.server_name, install_id, verified=True)
         progress(Progress("done"))
         return result
 

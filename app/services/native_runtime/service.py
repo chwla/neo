@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from app.core.config import get_base_settings
-from app.services.native_runtime import host, installer, manifest, sandbox
+from app.services.native_runtime import host, installer, manifest, sandbox, shader_cache
 from app.services.native_runtime.paths import native_home
 
 _VERIFY_CACHE: dict[str, tuple[tuple, tuple[bool, str]]] = {}
@@ -73,6 +73,7 @@ def runtime_status() -> dict:
                      "devices": record.get("devices", [])}
 
     instances: list[dict] = []
+    from app.services.native_runtime import devices, residency
     from app.services.native_runtime import supervisor as supervisor_module
 
     if supervisor_module._SUPERVISOR is not None:  # never started just to report on it
@@ -87,8 +88,11 @@ def runtime_status() -> dict:
         "previous": current.get("previous"),
         "home": str(native_home()),
         "protection": sandbox.protection().as_dict(),
+        "gpu_programs": shader_cache.status(),
         "install": INSTALL_JOB.snapshot(),
+        "device": dict(zip(("chosen", "reason"), devices.choose(), strict=True)),
         "instances": instances,
+        "memory_events": residency.events()[-20:],
     }
 
 

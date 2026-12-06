@@ -1,9 +1,9 @@
 """How much a machine can afford: one Auto / Light / Full choice, and what Auto measured.
 
-Light changes how Neo *uses* the machine, never what Neo can do. On Light, model
-work a person is not waiting for (memory extraction, prompt preparation) yields to
-work they are waiting for, prompts are evaluated in small batches so a foreground
-request never queues long behind background work, and the rendering stays simple.
+Light changes how Neo *uses* the machine, never what Neo can do. On Light, prompts are
+evaluated in small batches so a foreground request never queues long behind background
+work, and the rendering stays simple. On every tier, model work a person is not waiting
+for (memory extraction, prompt preparation) yields to work they are waiting for.
 Routing, recall, extraction, tools, verification, answer length and the model
 itself are the same on both tiers.
 
@@ -265,10 +265,29 @@ def _engine_version(base_url: str) -> str:
     return _ollama_version(base_url)
 
 
+def _model_identity(base_url: str, model: str) -> str:
+    """The model in a key. For Neo's own engine also the file's content and where it runs:
+    a replaced file, or the same one moved from the GPU to the processor, starts afresh."""
+
+    from app.services.llm_registry.engines import is_native_key
+
+    if not is_native_key(base_url):
+        return model
+    try:
+        from app.services.local_models import store
+        from app.services.native_runtime import residency
+
+        sha256 = str(((store.get(model) or {}).get("file") or {}).get("sha256") or "")
+        return f"{model}@{sha256[:12]}:{residency.placement(model)}"
+    except Exception:  # noqa: BLE001 - an unknown file is just part of the key
+        return model
+
+
 def _key(base_url: str, model: str) -> str:
-    return "|".join(
-        (_machine_fingerprint(), base_url.rstrip("/"), model, _engine_version(base_url))
-    )
+    return "|".join((
+        _machine_fingerprint(), base_url.rstrip("/"), _model_identity(base_url, model),
+        _engine_version(base_url),
+    ))
 
 
 def _entry(base_url: str, model: str) -> dict[str, Any]:
@@ -299,7 +318,7 @@ def placement(base_url: str, model: str) -> str:
         # Neo chooses where its own engine runs; nothing needs to be observed.
         from app.services.native_runtime.residency import placement as native_placement
 
-        return native_placement()
+        return native_placement(model)
     loaded = ollama_loaded_model(base_url, model)
     kind: str | None = None
     if loaded is not None:
@@ -532,14 +551,15 @@ def known_num_batch(base_url: str | None, model: str | None) -> int | None:
 def defers_background(
     base_url: str | None, model: str | None, provider_type: str = "ollama"
 ) -> bool:
-    """Whether background model work on this engine must wait for, and yield to, foreground work."""
+    """Whether background model work on this engine must wait for, and yield to, foreground work.
 
-    if not engine_traits(provider_type).local or not base_url or not model:
-        return False
-    try:
-        return inference_tier(base_url, model, provider_type) == "light"
-    except Exception:  # noqa: BLE001
-        return False
+    On every tier: one local engine answers one request at a time however fast it is, so
+    work nobody is waiting for would hold up an answer somebody is. Only an engine that
+    cannot be interrupted, or one that is not on this machine, is left as it was.
+    """
+
+    traits = engine_traits(provider_type)
+    return bool(traits.local and traits.preemptible and base_url and model)
 
 
 def load_marker(base_url: str, model: str) -> float | None:
@@ -570,6 +590,24 @@ def route_tier(route_name: str | None) -> Tier:
         str(record.get("model_name") or "") or None,
         str(provider.get("provider_type") or "ollama"),
     )
+
+
+def calibrations() -> list[dict[str, Any]]:
+    """Stored results of the optional speed check (``native_runtime.calibration``)."""
+
+    with _lock:
+        return [dict(item) for item in _load().get("calibrations") or [] if isinstance(item, dict)]
+
+
+def save_calibration(result: dict[str, Any]) -> None:
+    """Keep a speed check's result, replacing the model's earlier one."""
+
+    with _lock:
+        state = _load()
+        kept = [item for item in state.get("calibrations") or []
+                if isinstance(item, dict) and item.get("model") != result.get("model")]
+        state["calibrations"] = [*kept[-(_MAX_ENTRIES - 1):], result]
+        _save()
 
 
 def cold_prefill_tps(base_url: str, model: str) -> float | None:

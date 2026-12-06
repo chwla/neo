@@ -19,6 +19,7 @@ from app.services.agent_core import events, store
 from app.services.agent_core.completion import CompletionAdjudicator
 from app.services.agent_core.loop import AgentLoop, resume_after_approval
 from app.services.agent_core.types import EXTERNAL_EXECUTORS, TERMINAL_STATUSES
+from app.services.provider_runtime import streaming
 
 _LOG = logging.getLogger(__name__)
 
@@ -38,6 +39,9 @@ _ACTIVE: dict[str, str] = {}
 #: longer holds a turn slot, or one stuck call would block the slot for as long
 #: as the provider took to answer.
 _RELEASED: set[str] = set()
+#: Session id -> the stop scope its model calls run in, so cancelling a run ends the call
+#: it is waiting on instead of leaving a local engine to finish it.
+_STOPS: dict[str, streaming.StopScope] = {}
 _LOCK = threading.Lock()
 
 
@@ -100,10 +104,21 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
             external_agents.run(session_id)
         else:
             loop = loop_factory()
-            if approval_id:
-                resume_after_approval(loop, session_id, approval_id)
-            else:
-                loop.run(session_id)
+            stops = streaming.StopScope()
+            with _LOCK:
+                _STOPS[session_id] = stops
+            token = streaming.enter_scope(stops)
+            try:
+                if approval_id:
+                    resume_after_approval(loop, session_id, approval_id)
+                else:
+                    loop.run(session_id)
+            finally:
+                streaming.exit_scope(token)
+    except streaming.StreamStopped:
+        # ``release_slot``: the row already says cancelled, as it does when the loop
+        # itself notices between steps.
+        _LOG.info("agent_session_stopped session=%s", session_id)
     except Exception as exc:
         _LOG.warning("agent_session_failed session=%s", session_id, exc_info=exc)
         session = store.get_session(session_id)
@@ -130,6 +145,7 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
             with _LOCK:
                 _ACTIVE.pop(session_id, None)
                 _RELEASED.discard(session_id)
+                _STOPS.pop(session_id, None)
 
 
 def start(session_id: str, *, approval_id: str | None = None, loop_factory=None) -> None:
@@ -191,11 +207,14 @@ def slot_holders() -> set[str]:
 
 
 def release_slot(session_id: str) -> None:
-    """Give back a cancelled run's turn slot without waiting for its thread."""
+    """Give back a cancelled run's turn slot, and end the model call it is waiting on."""
 
     with _LOCK:
         if session_id in _ACTIVE:
             _RELEASED.add(session_id)
+        stops = _STOPS.get(session_id)
+    if stops is not None:
+        stops.stop()
 
 
 def default_loop_factory() -> AgentLoop:

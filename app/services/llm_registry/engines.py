@@ -12,6 +12,7 @@ by dispatching to the code that already knows how to ask each engine. Each retur
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -92,6 +93,28 @@ def engine_key(provider: Mapping[str, Any]) -> str | None:
     return provider.get("base_url") or None
 
 
+#: Ollama serves these through its own cloud, whatever address the request goes to.
+_CLOUD_TAG = re.compile(r"[:-]cloud$", re.IGNORECASE)
+
+
+def runs_on_this_machine(provider: Mapping[str, Any], model: Mapping[str, Any]) -> bool:
+    """Whether a model's requests are served by this computer, and cost nobody else anything.
+
+    Decides which limits apply (``rate_limits``), so anything that could reach a hosted
+    service is not counted: an Ollama on another host, one of Ollama's cloud models, and
+    an OpenAI-style server even on localhost, which may be a proxy to a hosted one.
+    """
+
+    traits = engine_traits(provider)
+    if not traits.local or _CLOUD_TAG.search(str(model.get("model_name") or "")):
+        return False
+    if traits.managed:
+        return True
+    from app.services.provider_runtime.memory_budget import is_local_engine
+
+    return is_local_engine(provider.get("base_url"))
+
+
 def is_native_key(base_url: str | None) -> bool:
     """Whether an engine address names Neo's own engine rather than a server."""
 
@@ -141,7 +164,7 @@ def placement(provider: Mapping[str, Any], model: Mapping[str, Any]) -> str | No
     if engine_traits(provider).managed:
         from app.services.native_runtime import residency
 
-        return residency.placement()
+        return residency.placement(str(model.get("model_name") or "") or None)
     target = _ollama_target(provider, model)
     if target is None:
         return None

@@ -39,6 +39,11 @@ def _failure(
     )
 
 
+def _raise_if_stopped(scope: streaming.StopScope | None) -> None:
+    if scope is not None and scope.stopped:
+        raise streaming.StreamStopped("the caller stopped this model call")
+
+
 class ProviderRuntimeClient(BaseLLMClient):
     def __init__(
         self,
@@ -146,6 +151,11 @@ class ProviderRuntimeClient(BaseLLMClient):
         json_schema: dict[str, Any] | None = None,
         should_stop: Any = None,
     ) -> LLMChatResult:
+        # The turn this call is part of, if any. Stopping it ends the call at once on a
+        # local engine, which would otherwise finish a helper's work (reading a long
+        # message to route it, say) while the next message waited behind it.
+        scope = streaming.current_scope()
+        _raise_if_stopped(scope)
         result = self.runtime.complete(
             request_type="chat",
             route_name=self.route_name,
@@ -156,7 +166,9 @@ class ProviderRuntimeClient(BaseLLMClient):
             timeout=self.timeout,
             json_schema=json_schema,
             should_stop=should_stop,
+            **({"turn_stopped": lambda: scope.stopped} if scope is not None else {}),
         )
+        _raise_if_stopped(scope)
         if result.status != "completed":
             raise _failure(
                 result.content,
