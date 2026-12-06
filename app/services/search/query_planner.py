@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from app.services.current_time import today_for_prompt
 from app.services.disclosure import Label, content_hash, label_of, public, to_json
 from app.services.llm import LLMMessage
+from app.services.search.long_input import decision_text, is_long, likely_request
 
 if TYPE_CHECKING:
     from app.services.llm import LLMClient
@@ -356,6 +357,10 @@ def fallback_provider_query(query: str) -> str:
     The per-entity rules it used to carry are gone -- the planner handles those.
     """
     cleaned = " ".join(query.split())
+    if is_long(query):
+        # A pasted document is not a search query, and must not be sent out as one.
+        cleaned = likely_request(query, MAX_PROVIDER_QUERY_CHARS)
+        query = cleaned
     cleaned = re.sub(r"^(hi|hello|hey)\s+neo[:,\s-]*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^(hi|hello|hey)[:,\s-]*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(
@@ -441,6 +446,9 @@ class QueryPlanner:
         query: str, llm: LLMClient, hint: str | None, user_text: str | None = None,
         *, source_label: Label | None = None,
     ) -> dict[str, object] | None:
+        if is_long(query):
+            query = decision_text(query)
+            hint = hint and decision_text(hint)
         user_content = query if not hint or hint == query else f"{query}\n\n(topic: {hint})"
         if user_text and " ".join(user_text.split()) != " ".join(query.split()):
             user_content = f"{user_content}\nUSER'S OWN WORDS: {' '.join(user_text.split())[:400]}"
@@ -536,7 +544,8 @@ def _validated_query(raw: str, asked: str) -> str | None:
         return None
     requested_years = set(re.findall(r"\b(?:19|20)\d{2}\b", asked))
     planned_years = set(re.findall(r"\b(?:19|20)\d{2}\b", provider_query))
-    if requested_years - planned_years:
+    # The years in pasted material are its own, not what the user asked about.
+    if requested_years - planned_years and not is_long(asked):
         return None
     oldest_resolvable = int(today_for_prompt()[:4]) - 1
     for year in planned_years - requested_years:

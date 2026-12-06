@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from app.services.current_time import today_for_prompt
 from app.services.disclosure import Label, join, label_of, public, to_json
 from app.services.llm import LLMMessage
+from app.services.search.long_input import decision_text, request_text
 from app.services.search.types import ResolvedSearchIntent, SearchIntentKind
 
 if TYPE_CHECKING:
@@ -671,7 +672,7 @@ class SearchIntentResolver:
         enabled, unfamiliar factual questions still reach the semantic router.
         Memory recall remains part of answer context on the direct route.
         """
-        cleaned = _SPACE.sub(" ", query or "").strip()
+        cleaned = request_text(query)
         # These English cues cannot exclude a capability in another language.
         if any(char.isalpha() and not char.isascii() for char in cleaned):
             return None
@@ -683,7 +684,7 @@ class SearchIntentResolver:
         if web_enabled and (current_status_cue(cleaned) or not _QUICK_LOCAL_TASK.search(cleaned)):
             return None
         return self._result(
-            SearchIntentKind.NONE, query, cleaned,
+            SearchIntentKind.NONE, query, _SPACE.sub(" ", query).strip(),
             "Answer directly without an auxiliary routing call.",
             _DETERMINISTIC_CONFIDENCE, decision_source="structured", route="direct",
             timezone=timezone, locale=locale,
@@ -732,10 +733,13 @@ class SearchIntentResolver:
         enabled = tuple(
             route for route in ROUTER_ROUTES if route in set(routes) or route == "direct"
         )
+        # Of a long message only what reads like the request, so that routing a pasted
+        # document neither costs reading it twice nor is decided by the document's words.
+        asked = decision_text(query)
         user_content = (
-            f"CONVERSATION EXCERPT:\n{context.strip()}\n\nLATEST MESSAGE: {cleaned}"
+            f"CONVERSATION EXCERPT:\n{context.strip()}\n\nLATEST MESSAGE: {asked}"
             if context and context.strip()
-            else f"LATEST MESSAGE: {cleaned}"
+            else f"LATEST MESSAGE: {asked}"
         )
         messages = [
             LLMMessage(
