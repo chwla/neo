@@ -81,6 +81,8 @@ class NativeClient(OpenAICompatibleClient):
                          num_predict=num_predict, api_key=None)
         self.num_ctx = num_ctx
         self.disable_thinking = disable_thinking
+        #: What the model's publisher recommends, where Neo does not choose per task.
+        self._sampling: dict[str, Any] = {}
         self._send: Callable[..., requests.Response] = _SESSION_LOCAL.post
 
     # -- binding to an instance -----------------------------------------------------
@@ -97,6 +99,7 @@ class NativeClient(OpenAICompatibleClient):
         ok, why = store.check_files(entry)
         if not ok:
             raise ProviderConfigurationError(f"The model {self.model} cannot be used: {why}.")
+        self._sampling = dict(entry.get("sampling") or {})
         return entry
 
     @contextmanager
@@ -190,7 +193,7 @@ class NativeClient(OpenAICompatibleClient):
 
     def _payload(self, messages, temperature, num_predict, stream, tools=None) -> dict[str, Any]:
         payload = super()._payload(messages, temperature, num_predict, stream, tools)
-        payload["cache_prompt"] = True
+        payload = {**self._sampling, **payload, "cache_prompt": True}
         if self.disable_thinking:
             # Read by templates that can reason (Qwen 3, DeepSeek-R1 distills...); ignored
             # by the rest. Measured on the pinned build in neo-tests' P0 spike.

@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.services.local_models import catalog, installer, probe, wording
-from app.services.local_models.sizing import evaluate, rank
+from app.services.local_models.sizing import choices, evaluate, rank
 from app.services.local_models.types import GOALS, Machine, Recommendation
 
 # The question the wizard asks first, in the words it asks it. Deliberately phrased as
@@ -127,6 +127,44 @@ class LocalModelsService:
                 for model in catalog.get_models()
                 if model.get("ollama") and model["ollama"] in tags
             ),
+        }
+
+    def native_catalogue(
+        self, *, goals: Sequence[str] = ("chat",), fresh: bool = False
+    ) -> dict[str, Any]:
+        """Models for the built-in engine, judged for this computer, and three to pick from."""
+
+        from app.services.local_models import downloads
+
+        chosen = _checked_goals(goals)
+        found = probe.detect_native(fresh=fresh)
+        models = catalog.native_models()
+        ranked = rank(models, found, goals=chosen, limit=len(models), include_unfit=True)
+
+        def present(item: Recommendation) -> dict[str, Any]:
+            stored = downloads.installed(item.model["native"])
+            return {
+                "id": item.model["id"], "name": item.model.get("display_name"),
+                "download_bytes": item.model["download_bytes"],
+                "licence": catalog.licence(item.model),
+                "capabilities": catalog.capabilities(item.model),
+                "fit": item.fit.as_dict(), "score": round(item.score, 1),
+                "plain": wording.plain(item.model, item.fit),
+                "store_id": stored["id"] if stored else None,
+            }
+
+        return {
+            "machine": {**found.as_dict(), "summary": wording.describe_machine(found)},
+            "goals": chosen,
+            "choices": {name: item.model["id"] for name, item in choices(ranked).items()},
+            "models": [present(item) for item in ranked],
+            "support": [
+                {"id": model["id"], "name": model.get("display_name"),
+                 "purpose": model.get("purpose"), "download_bytes": model["download_bytes"],
+                 "licence": catalog.licence(model),
+                 "store_id": (downloads.installed(model["native"]) or {}).get("id")}
+                for model in catalog.support_models()
+            ],
         }
 
     def _present(

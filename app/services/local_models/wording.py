@@ -128,7 +128,7 @@ def describe_compression(fit: Fit) -> str:
         return "Full quality, as the makers released it."
     if quantization in ("Q6_K", "Q5_K_M"):
         return "Made slightly smaller to fit, with no noticeable difference in quality."
-    if quantization == "Q4_K_M":
+    if quantization in ("Q4_K_M", "Q4_0_QAT"):
         return "Made smaller to fit comfortably. The difference in quality is hard to notice."
     if quantization in ("Q3_K_M", "Q4_0"):
         return "Made considerably smaller to fit. Answers may be a little less reliable."

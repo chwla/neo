@@ -25,6 +25,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -315,6 +316,12 @@ def clean_env(tmpdir: Path) -> dict[str, str]:
     else:
         search_path = "/usr/bin:/bin"
     env = {"PATH": search_path, "HOME": str(tmpdir), "TMPDIR": str(tmpdir), "LANG": "C"}
+    if sys.platform == "darwin":
+        # macOS keeps large blocks a program has freed, in case it wants them again. Every
+        # turn the engine frees a copy of the model's state of a new size, so they pile up:
+        # 2.3 GB became 9.4 GB in 26 turns (12B model, M5). Without it: 2.0 GB throughout,
+        # and turns take as long.
+        env["MallocLargeCache"] = "0"
     if IS_WINDOWS:
         for name in ("SystemRoot", "windir", "SystemDrive", "NUMBER_OF_PROCESSORS",
                      "PROCESSOR_ARCHITECTURE"):

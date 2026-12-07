@@ -32,7 +32,8 @@
   },
   "catalog_notes": {
     "ollama_weights_gb": "The bare Ollama tag's download, summed from the registry manifests (weights, vision encoder and draft model). Ollama ships many tags as two builds, llama.cpp for Windows, Linux and graphics cards and MLX for Apple silicon, and this is the larger of the two: overstating memory is the safe direction. ollama_quantization names the llama.cpp build's format.",
-    "cache_fields": "layers, kv_heads, key_length and value_length describe the layers whose key/value cache grows with the conversation, read from each model's config.json and checked against the files Ollama ships. Qwen3.5, Qwen3.6, Qwen3.8, Qwen3 Coder Next, Nemotron 3.5 and LFM2.5 interleave linear-attention, Mamba or convolution layers that keep a fixed-size state; Gemma 4, gpt-oss, Muse Glimmer and North Mini Code interleave sliding-window layers whose cache stops at the window (128 to 4,096 tokens), and Gemma 4 E4B's last 18 layers reuse earlier layers' caches. None of those grow, so only full-attention layers are counted. The fixed part left out is at most about 0.8 GB (Gemma 4 31B's sliding-window cache) and under 0.35 GB for every other model."
+    "cache_fields": "layers, kv_heads, key_length and value_length describe the layers whose key/value cache grows with the conversation, read from each model's config.json and checked against the files Ollama ships. Qwen3.5, Qwen3.6, Qwen3.8, Qwen3 Coder Next, Nemotron 3.5 and LFM2.5 interleave linear-attention, Mamba or convolution layers that keep a fixed-size state; Gemma 4, gpt-oss, Muse Glimmer and North Mini Code interleave sliding-window layers whose cache stops at the window (128 to 4,096 tokens), and Gemma 4 E4B's last 18 layers reuse earlier layers' caches. None of those grow, so only full-attention layers are counted. The fixed part left out is at most about 0.8 GB (Gemma 4 31B's sliding-window cache) and under 0.35 GB for every other model.",
+    "native": "The files Neo downloads for its built-in engine: a repository of the model's maker or of ggml-org, pinned to a commit, with each file's size and sha256. verified says what passed on the named engine build (neo-tests scripts/native_catalogue.py); on any other build it counts as untested. sampling holds the publisher's values from generation_config.json, without temperature, which Neo chooses per task. Q4_0_QAT is Q4_0 made from weights trained for it."
   },
   "models": [
     {
@@ -60,7 +61,35 @@
       "key_length": 256,
       "value_length": 256,
       "context_length": 262144,
-      "vision": true
+      "vision": true,
+      "native": {
+        "repo": "ggml-org/Qwen3.5-0.8B-GGUF",
+        "revision": "1c0b5292de5ccd62235595d1557c0d70d46c3d9d",
+        "quantization": "Q8_0",
+        "files": [
+          {
+            "role": "model",
+            "name": "Qwen3.5-0.8B-Q8_0.gguf",
+            "sha256": "49738991d8d1441056f9048043a518bf61ff8c83bb51eed9b621358f7797da30",
+            "size": 833590240
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-Qwen3.5-0.8B-Q8_0.gguf",
+            "sha256": "6c956be1be0cedf25f0c0452c0ec3d084608a5207ffca064f28ced88ace4d84d",
+            "size": 115923616
+          }
+        ],
+        "sampling": {},
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "ibm-granite/granite-4.2-3b",
@@ -85,7 +114,31 @@
       "kv_heads": 8,
       "key_length": 64,
       "value_length": 64,
-      "context_length": 131072
+      "context_length": 131072,
+      "native": {
+        "repo": "ibm-granite/granite-4.2-3b-GGUF",
+        "revision": "c40945d71cd90f249a56985e8155551a9188dc30",
+        "quantization": "Q4_K_M",
+        "files": [
+          {
+            "role": "model",
+            "name": "granite-4.2-3b-Q4_K_M.gguf",
+            "sha256": "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5",
+            "size": 2244011552
+          }
+        ],
+        "sampling": {
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": false
+        }
+      }
     },
     {
       "id": "mistralai/Ministral-3-3B-Instruct-2512",
@@ -165,7 +218,35 @@
       "key_length": 256,
       "value_length": 256,
       "context_length": 262144,
-      "vision": true
+      "vision": true,
+      "native": {
+        "repo": "ggml-org/Qwen3.5-4B-GGUF",
+        "revision": "8d43d974efc48399cb58957ad49c8b26bf5a109c",
+        "quantization": "Q4_K_M",
+        "files": [
+          {
+            "role": "model",
+            "name": "Qwen3.5-4B-Q4_K_M.gguf",
+            "sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
+            "size": 3032091584
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-Qwen3.5-4B-Q8_0.gguf",
+            "sha256": "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654",
+            "size": 366894560
+          }
+        ],
+        "sampling": {},
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "LiquidAI/LFM2.5-8B-A1B",
@@ -193,7 +274,31 @@
       "sparse": true,
       "experts": 32,
       "experts_used": 4,
-      "active_parameters_b": 1.5
+      "active_parameters_b": 1.5,
+      "native": {
+        "repo": "LiquidAI/LFM2.5-8B-A1B-GGUF",
+        "revision": "49c14831707011e64d70b2ebd8462ba08d608434",
+        "quantization": "Q4_K_M",
+        "files": [
+          {
+            "role": "model",
+            "name": "LFM2.5-8B-A1B-Q4_K_M.gguf",
+            "sha256": "4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0",
+            "size": 5155564768
+          }
+        ],
+        "sampling": {
+          "top_k": 80
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "always",
+          "json_schema": true,
+          "tools": true,
+          "vision": false
+        }
+      }
     },
     {
       "id": "ibm-granite/granite-4.2-8b",
@@ -218,7 +323,31 @@
       "kv_heads": 8,
       "key_length": 128,
       "value_length": 128,
-      "context_length": 131072
+      "context_length": 131072,
+      "native": {
+        "repo": "ibm-granite/granite-4.2-8b-GGUF",
+        "revision": "40810e10af3567962da08f06a982d795f4238bd5",
+        "quantization": "Q4_K_M",
+        "files": [
+          {
+            "role": "model",
+            "name": "granite-4.2-8b-Q4_K_M.gguf",
+            "sha256": "16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311",
+            "size": 5347917952
+          }
+        ],
+        "sampling": {
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": false
+        }
+      }
     },
     {
       "id": "mistralai/Ministral-3-8B-Instruct-2512",
@@ -299,7 +428,38 @@
       "key_length": 512,
       "value_length": 512,
       "context_length": 262144,
-      "vision": true
+      "vision": true,
+      "native": {
+        "repo": "ggml-org/gemma-4-12B-it-GGUF",
+        "revision": "501d13dba70e3c02b1b12c78fd9e6b08ad413960",
+        "quantization": "Q4_0_QAT",
+        "files": [
+          {
+            "role": "model",
+            "name": "gemma-4-12B-it-Q4_0.gguf",
+            "sha256": "3712b9bd32cae83a22f67ee7a4466d8d7a4f21646ac8a07d19bf9418e8767a70",
+            "size": 7219673216
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-gemma-4-12B-it-Q8_0.gguf",
+            "sha256": "6b1088334bda27d7f293dcf426c0efaf1f1f20b65415ea354b695dbed9a0d65d",
+            "size": 158987648
+          }
+        ],
+        "sampling": {
+          "top_k": 64,
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "mistralai/Ministral-3-14B-Instruct-2512",
@@ -351,7 +511,38 @@
       "key_length": 512,
       "value_length": 512,
       "context_length": 131072,
-      "vision": true
+      "vision": true,
+      "native": {
+        "repo": "ggml-org/gemma-4-E4B-it-GGUF",
+        "revision": "8903cb408c7df39cde2ed15fac397e6d7be92951",
+        "quantization": "Q4_0_QAT",
+        "files": [
+          {
+            "role": "model",
+            "name": "gemma-4-E4B-it-Q4_0.gguf",
+            "sha256": "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2",
+            "size": 4590807392
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-gemma-4-E4B-it-Q8_0.gguf",
+            "sha256": "9257f21a0f5358204b4a612cff83fad2e56412f4f607f0049331ce60c0cf9d34",
+            "size": 559874848
+          }
+        ],
+        "sampling": {
+          "top_k": 64,
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "openai/gpt-oss-20b",
@@ -377,7 +568,29 @@
       "sparse": true,
       "experts": 32,
       "experts_used": 4,
-      "active_parameters_b": 4.193
+      "active_parameters_b": 4.193,
+      "native": {
+        "repo": "ggml-org/gpt-oss-20b-GGUF",
+        "revision": "41e8a94d15d62070b36cf4553a0250717ecf46b8",
+        "quantization": "MXFP4",
+        "files": [
+          {
+            "role": "model",
+            "name": "gpt-oss-20b-MXFP4.gguf",
+            "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
+            "size": 12109566624
+          }
+        ],
+        "sampling": {},
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "always",
+          "json_schema": true,
+          "tools": true,
+          "vision": false
+        }
+      }
     },
     {
       "id": "ibm-granite/granite-4.2-30b",
@@ -457,7 +670,38 @@
       "key_length": 256,
       "value_length": 256,
       "context_length": 262144,
-      "vision": true
+      "vision": true,
+      "native": {
+        "repo": "ggml-org/Qwen3.8-27B-GGUF",
+        "revision": "04022f64f79dd60cc01a1916a0021683f6bf5a06",
+        "quantization": "Q4_K_M",
+        "files": [
+          {
+            "role": "model",
+            "name": "Qwen3.8-27B-Q4_K_M.gguf",
+            "sha256": "53c76c79094c8f908c185c12a7b341454be014f18bf43f140c4589890657c8cb",
+            "size": 19403678976
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-Qwen3.8-27B-Q8_0.gguf",
+            "sha256": "2e968a6af97ce35d8971890b257b9b7edabf20ad91450501fa53162a19ee33eb",
+            "size": 629247008
+          }
+        ],
+        "sampling": {
+          "top_k": 20,
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "CohereLabs/North-Mini-Code-1.0",
@@ -517,7 +761,38 @@
       "sparse": true,
       "experts": 128,
       "experts_used": 8,
-      "active_parameters_b": 3.8
+      "active_parameters_b": 3.8,
+      "native": {
+        "repo": "ggml-org/gemma-4-26B-A4B-it-GGUF",
+        "revision": "1ca99aae748b4b01f609fa51eb23682ee5f00b85",
+        "quantization": "Q4_0_QAT",
+        "files": [
+          {
+            "role": "model",
+            "name": "gemma-4-26B-A4B-it-Q4_0.gguf",
+            "sha256": "d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03",
+            "size": 14618145824
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
+            "sha256": "cc4e855736da450bf1e162d8cccfe0ad685727d0c9e04ef7dd8d884f3121039b",
+            "size": 806408320
+          }
+        ],
+        "sampling": {
+          "top_k": 64,
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "google/gemma-4-31B-it",
@@ -579,7 +854,38 @@
       "sparse": true,
       "experts": 256,
       "experts_used": 8,
-      "active_parameters_b": 3.0
+      "active_parameters_b": 3.0,
+      "native": {
+        "repo": "ggml-org/Qwen3.6-35B-A3B-GGUF",
+        "revision": "52f9f9b8052fb9c8b69bba4a95eda0f319ac3d2a",
+        "quantization": "Q4_K_M",
+        "files": [
+          {
+            "role": "model",
+            "name": "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+            "sha256": "f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8",
+            "size": 20542732576
+          },
+          {
+            "role": "mmproj",
+            "name": "mmproj-Qwen3.6-35B-A3B-Q8_0.gguf",
+            "sha256": "904cbf8c8e876220066ab3bf676c7efa40f3da372276fdaf8b01d2fb2a37a51d",
+            "size": 614194304
+          }
+        ],
+        "sampling": {
+          "top_k": 20,
+          "top_p": 0.95
+        },
+        "verified": {
+          "runtime": "b12977",
+          "chat": true,
+          "thinking": "optional",
+          "json_schema": true,
+          "tools": true,
+          "vision": true
+        }
+      }
     },
     {
       "id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
@@ -661,6 +967,46 @@
       "experts": 128,
       "experts_used": 4,
       "active_parameters_b": 5.75
+    }
+  ],
+  "licences": {
+    "Apache 2.0": {
+      "id": "apache-2.0",
+      "custom": false,
+      "url": "https://www.apache.org/licenses/LICENSE-2.0"
+    },
+    "LFM Open License 1.0": {
+      "id": "lfm-open-1.0",
+      "custom": true,
+      "url": "https://huggingface.co/LiquidAI/LFM2.5-8B-A1B/blob/main/LICENSE",
+      "summary": "Free for personal use, research and non-profits. Commercial use is free only for organisations with less than 10 million US dollars in yearly revenue."
+    }
+  },
+  "support_models": [
+    {
+      "id": "nomic-ai/nomic-embed-text-v1.5",
+      "display_name": "Nomic Embed Text 1.5",
+      "purpose": "memory_search",
+      "license": "Apache 2.0",
+      "parameters_b": 0.137,
+      "native": {
+        "repo": "nomic-ai/nomic-embed-text-v1.5-GGUF",
+        "revision": "0188c9bf409793f810680a5a431e7b899c46104c",
+        "quantization": "F16",
+        "files": [
+          {
+            "role": "model",
+            "name": "nomic-embed-text-v1.5.f16.gguf",
+            "sha256": "f7af6f66802f4df86eda10fe9bbcfc75c39562bed48ef6ace719a251cf1c2fdb",
+            "size": 274290560
+          }
+        ],
+        "sampling": {},
+        "verified": {
+          "runtime": "b12977",
+          "embeddings": true
+        }
+      }
     }
   ]
 }

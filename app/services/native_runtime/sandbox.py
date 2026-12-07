@@ -3,8 +3,8 @@
 The main risk is a crafted model file exploiting a parsing bug in the engine. The
 sandbox limits what such an engine could then do. On macOS (Seatbelt) it:
 
-* reads nothing under the home folder, Neo's data folder or Neo's install folder
-  (``.env``, chats, memories) except the model files it was given, its key file and
+* reads nothing under the home folder, on external drives, or in Neo's data and install
+  folders (``.env``, chats, memories) except the model files it was given, its key file and
   its own runtime folder;
 * writes nothing except its own temporary folder (and ``/dev``);
 * sends no network traffic: outbound connections and local sockets are refused; it
@@ -112,6 +112,7 @@ def macos_profile(confinement: Confinement) -> str:
         f"(allow file-write* (subpath {_sbpl(confinement.writable_dir)}))",
         '(allow file-write* (subpath "/dev"))',
         f"(deny file-read* (subpath {json.dumps(home)}))",
+        '(deny file-read* (subpath "/Volumes"))',  # external drives, which can hold models
     ]
     rules += [f"(deny file-read* (subpath {_sbpl(tree)}))" for tree in confinement.denied_trees]
     rules += [f"(allow file-read* (literal {_sbpl(p)}))" for p in confinement.readable_files]

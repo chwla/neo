@@ -1456,9 +1456,81 @@ def detect(*, fresh: bool = False) -> Machine:
     return machine
 
 
+def detect_native(*, fresh: bool = False) -> Machine:
+    """This computer as the built-in engine uses it.
+
+    That engine always runs beside Neo, so wherever Ollama is does not matter. Whether it
+    runs on the graphics is its own decision (``native_runtime.devices``): graphics built
+    into an Intel or AMD processor are left alone unless the speed check found them
+    faster, and then a model has the processor's speed and the computer's memory.
+    """
+
+    global _native_cache
+    from app.services.native_runtime import devices
+
+    with _cache_lock:
+        cached = _native_cache
+    if fresh or cached is None or time.time() - cached[0] >= CACHE_TTL_SECONDS:
+        cached = (time.time(), _scan_local(_Scan()))
+        with _cache_lock:
+            _native_cache = cached
+    return _as_engine_uses(cached[1], devices.choose()[0], devices.found(), _engine_packaged_for())
+
+
+def _engine_packaged_for() -> tuple[str, ...] | None:
+    """What the engine Neo would install can run on; None once one is installed."""
+
+    from app.services.native_runtime import installer
+
+    if installer.read_current().get("install_id") or get_settings().native_runtime_path:
+        return None
+    try:
+        return installer.choose_package().accelerators
+    except installer.InstallError:
+        return ("cpu",)
+
+
+def _as_engine_uses(
+    local: Machine, device: str, engine_gpus, packaged_for: tuple[str, ...] | None
+) -> Machine:
+    cards = [gpu for gpu in local.gpus if not gpu.integrated]
+    if local.accelerator == "metal":
+        on_gpu = device == "gpu"
+    elif packaged_for is not None:
+        # Not installed yet, so it has not listed its devices: go by what the scan found.
+        setting = str(get_settings().native_device or "auto").strip().lower()
+        on_gpu = setting != "cpu" and "vulkan" in packaged_for and bool(
+            local.gpus if setting == "gpu" else cards
+        )
+    else:
+        on_gpu = device == "gpu"
+    if not on_gpu:
+        if local.accelerator == "cpu":
+            return local
+        scan = _Scan()
+        usable = _system_memory_budget_gb(scan, local.total_memory_gb, local.available_memory_gb)
+        return replace(local, accelerator="cpu", unified_memory=False, usable_memory_gb=usable,
+                       probe_notes=(*local.probe_notes, *scan.notes))
+    if local.accelerator != "cpu" or not engine_gpus:
+        return local
+    # The engine can use a graphics card that the scan did not recognise.
+    gpus = tuple(
+        Gpu(index=index, name=gpu.description or gpu.name,
+            memory_gb=(gpu.total_mib or 0) / 1024, integrated=gpu.integrated,
+            memory_unknown=not gpu.total_mib)
+        for index, gpu in enumerate(engine_gpus)
+    )
+    own = max((gpu.memory_gb for gpu in gpus if not gpu.integrated), default=0.0)
+    return replace(local, accelerator="vulkan", gpus=gpus, unified_memory=not own,
+                   usable_memory_gb=own or local.usable_memory_gb)
+
+
+_native_cache: tuple[float, Machine] | None = None
+
+
 def reset_cache() -> None:
     """Drop the cached scan. Used by tests and by an explicit rescan."""
 
-    global _cache
+    global _cache, _native_cache
     with _cache_lock:
-        _cache = None
+        _cache = _native_cache = None

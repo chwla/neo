@@ -69,6 +69,7 @@ QUANTIZATION_BYTES: dict[str, float] = {
     # figure is that model's whole-file density (13.79 GB over 20.9B) -- the larger
     # of the two published sizes, since overstating memory is the safe direction.
     "Q4_0": 0.5625,
+    "Q4_0_QAT": 0.5625,
     "MXFP4": 0.66,
 }
 
@@ -91,6 +92,9 @@ QUANTIZATION_QUALITY_COST: dict[str, float] = {
     "BF16": 0.0,
     # llama.cpp's published figure for the older 4-bit format, close to Q3_K_M.
     "Q4_0": 0.2166,
+    # The same format from weights trained for it (Gemma's QAT releases). Nobody publishes
+    # a comparable figure, so it is charged what the best ordinary 4-bit format is.
+    "Q4_0_QAT": 0.0535,
     # gpt-oss was trained for MXFP4 and released in it; there is no wider original
     # to have lost anything against.
     "MXFP4": 0.0,
@@ -471,6 +475,9 @@ def bytes_per_parameter(quantization: str) -> float:
 def shipped_quantization(model: dict[str, Any]) -> str | None:
     """The build a one-click install downloads, or ``None`` when Neo cannot install it."""
 
+    build = model.get("build")  # the files Neo downloads for its built-in engine
+    if build:
+        return str(build["quantization"])
     if not model.get("ollama"):
         return None
     return str(model.get("ollama_quantization") or OLLAMA_DEFAULT_QUANTIZATION)
@@ -484,7 +491,7 @@ def weights_gb(model: dict[str, Any], quantization: str) -> float:
     make it larger than parameters x format, by a third on a 1B model.
     """
 
-    recorded = model.get("ollama_weights_gb")
+    recorded = (model.get("build") or {}).get("weights_gb") or model.get("ollama_weights_gb")
     if recorded and quantization == shipped_quantization(model):
         return float(recorded)
     parameters = float(model.get("parameters_b") or 0.0)
@@ -889,3 +896,43 @@ def rank(
     # what they would need.
     unfit.sort(key=lambda item: item.fit.headroom_ratio)
     return ([item for _, item in fitting] + unfit)[:limit]
+
+
+#: How much quicker "Fastest" has to be than "Balanced" to be worth offering beside it.
+FASTER_BY = 1.5
+
+
+def choices(ranked: Sequence[Recommendation]) -> dict[str, Recommendation]:
+    """The three a person picks from: ``balanced``, ``fastest`` and ``best``.
+
+    * balanced: first in the ranking;
+    * fastest: clearly quicker than that, with room to spare; of those that keep up
+      best with the goal, the most capable, so not simply the smallest there is;
+    * best: the most capable that fits well and is not slower than people will wait for.
+
+    A choice that would repeat another is left out rather than shown twice.
+    """
+
+    usable = [item for item in ranked if item.fit.tier != "too_big"]
+    if not usable:
+        return {}
+    balanced = usable[0]
+    found = {"balanced": balanced}
+    pace = balanced.fit.tokens_per_sec or 0.0
+    quicker = [
+        item for item in usable
+        if item.fit.tier == "comfortable" and (item.fit.tokens_per_sec or 0.0) >= pace * FASTER_BY
+    ]
+    if quicker and pace:
+        found["fastest"] = max(
+            quicker, key=lambda item: (item.parts.responsiveness, item.parts.capability)
+        )
+    able = [
+        item for item in usable
+        if item.fit.tier in ("comfortable", "good") and item.parts.responsiveness > 0
+    ]
+    if able:
+        best = max(able, key=lambda item: (item.parts.capability, item.score))
+        if best.parts.capability > balanced.parts.capability:
+            found["best"] = best
+    return found

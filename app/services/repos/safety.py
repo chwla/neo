@@ -167,13 +167,14 @@ def _sensitive_overlap(resolved: Path) -> str | None:
             return str(root)
     # The built-in engine and its models: a workspace there would let an agent replace
     # the files Neo runs (each launch re-checks the engine's hashes, but models are big).
+    from app.services.local_models.store import homes
     from app.services.native_runtime.paths import native_home
 
-    engine_home = native_home()
-    if is_within(engine_home, resolved) or (
-        is_within(resolved, engine_home) and engine_home.exists()
-    ):
-        return str(engine_home)
+    for engine_home in (native_home(), *homes()):
+        if is_within(engine_home, resolved) or (
+            is_within(resolved, engine_home) and engine_home.exists()
+        ):
+            return str(engine_home)
     home = Path.home().resolve()
     if same_path(resolved.parent, home) and resolved.name.upper().startswith("NTUSER.DAT"):
         return str(resolved)

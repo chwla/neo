@@ -176,6 +176,76 @@ def get_model(model_id: str) -> dict[str, Any] | None:
     return None
 
 
+# --------------------------------------------------------------- the built-in engine
+
+
+def _seed_section(name: str) -> Any:
+    try:
+        with open(_SEED_PATH, encoding="utf-8") as handle:
+            return json.load(handle).get(name)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+
+
+def _as_native(row: dict[str, Any]) -> dict[str, Any]:
+    """The row as the built-in engine runs it: judged by the files Neo would download."""
+
+    native = row["native"]
+    size = sum(int(file["size"]) for file in native["files"])
+    kept = {key: value for key, value in row.items() if not key.startswith("ollama")}
+    return {**kept, "download_bytes": size,
+            "build": {"quantization": native["quantization"], "weights_gb": size / 1e9}}
+
+
+def native_models() -> list[dict[str, Any]]:
+    """The chat models Neo can download for its built-in engine."""
+
+    return [_as_native(row) for row in get_models() if row.get("native")]
+
+
+def support_models() -> list[dict[str, Any]]:
+    """Models Neo needs for itself (memory search), never offered as a chat choice."""
+
+    rows = _seed_section("support_models") or []
+    return [_as_native(row) for row in rows if isinstance(row, dict) and row.get("native")]
+
+
+def native_model(model_id: str) -> dict[str, Any] | None:
+    return next((row for row in native_models() + support_models() if row["id"] == model_id), None)
+
+
+def licence(model: dict[str, Any]) -> dict[str, Any]:
+    """The model's licence, and whether it has terms of its own to accept.
+
+    A licence the catalogue does not describe counts as one to accept: asking once too
+    often is the safe mistake.
+    """
+
+    name = str(model.get("license") or "Unknown licence")
+    known = (_seed_section("licences") or {}).get(name) or {}
+    return {
+        "id": str(known.get("id") or name), "name": name, "custom": bool(known.get("custom", True)),
+        "url": str(known.get("url") or f"https://huggingface.co/{model.get('id')}"),
+        "summary": str(known.get("summary") or ""),
+    }
+
+
+def capabilities(model: dict[str, Any]) -> dict[str, Any]:
+    """What was verified for this model, on the engine build Neo pins and no other."""
+
+    from app.services.native_runtime import manifest
+
+    verified = (model.get("native") or {}).get("verified") or {}
+    current = verified.get("runtime") == manifest.load().build
+    tools = "untested" if not current else "verified" if verified.get("tools") else "unreliable"
+    return {
+        "source": "catalogue", "tools": tools,
+        "json_schema": bool(current and verified.get("json_schema")),
+        "vision": bool(current and verified.get("vision")),
+        "thinking": verified.get("thinking") if current else None,
+    }
+
+
 def reset_cache() -> None:
     global _cache, _refreshed_at
     with _lock:

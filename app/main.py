@@ -1,6 +1,7 @@
 import hmac
 import logging
 import secrets
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -365,10 +366,13 @@ def _claim_data_and_recover() -> None:
     try:
         native_supervisor.reap_orphans()
         if get_settings().native_runtime_enabled:
-            # Finish a model delete or clear an import a crash interrupted.
+            # Finish a model delete a crash interrupted, adopt a model whose files were in
+            # place, and clear what an import or download left. Nothing is downloaded.
+            from app.services.local_models import downloads
             from app.services.local_models import store as native_models
 
             native_models.recover()
+            downloads.DOWNLOADS.recover()
     except Exception:  # noqa: BLE001 - leftovers must never stop Neo from starting
         _LOG.exception("native_reap_failed")
     # Guest sessions live only in this process's memory, so guest storage found at
@@ -406,6 +410,9 @@ async def _lifespan(_app: FastAPI):
     # Long-lived streams watch this and end themselves, so the server is not left
     # waiting on a browser tab that would otherwise hold its connection forever.
     shutdown.begin()
+    downloads = sys.modules.get("app.services.local_models.downloads")
+    if downloads is not None:  # keeps what was received, to resume later
+        await run_in_threadpool(downloads.DOWNLOADS.close)
     await run_in_threadpool(native_supervisor.stop_all)
     cleanup_guests()
     await run_in_threadpool(checkpoint_databases)

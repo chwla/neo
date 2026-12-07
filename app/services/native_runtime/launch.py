@@ -14,6 +14,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 HOST = "127.0.0.1"
+#: Copies of the state kept for each prompt by a model with sliding or recurrent layers,
+#: which can only go back to one of those. Upstream keeps 32, of up to 320 MB each. With 2,
+#: the whole conversation is read again after every web answer (measured on b12977).
+CHECKPOINTS = 3
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,8 @@ class LaunchConfig:
     kv_type: str = "f16"
     #: On the processor: a second copy of the weights, arranged for it.
     repack: bool = True
+    #: The other files of a split model. The engine opens them itself, next to ``model``.
+    parts: tuple[Path, ...] = ()
 
     def key(self) -> str:
         """Identifies the configuration: an instance is reused only for the same one."""
@@ -43,7 +49,7 @@ class LaunchConfig:
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def readable_files(self) -> list[Path]:
-        return [p for p in (self.model, self.mmproj) if p is not None]
+        return [p for p in (self.model, *self.parts, self.mmproj) if p is not None]
 
 
 def server_args(config: LaunchConfig, *, port: int, key_file: Path) -> list[str]:
@@ -62,6 +68,7 @@ def server_args(config: LaunchConfig, *, port: int, key_file: Path) -> list[str]
         "-b", str(config.batch),
         "-ub", str(config.ubatch),
         "--cache-ram", str(config.cache_ram_mib),
+        "--ctx-checkpoints", str(CHECKPOINTS),
         "-fa", "auto",
         "--reasoning-format", "deepseek",
     ]

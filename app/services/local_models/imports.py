@@ -2,6 +2,9 @@
 
 The original is only read, never moved or changed. In order:
 
+A model split over several files (``name-00001-of-00003.gguf``) is imported whole from
+its first one.
+
 1. The path must be a regular ``.gguf`` file (no links or junctions), and its header
    must parse within ``gguf.read_header``'s limits. A vision projector, if given, must
    be one.
@@ -17,7 +20,7 @@ The original is only read, never moved or changed. In order:
 
 from __future__ import annotations
 
-import shutil
+import re
 import threading
 import time
 from pathlib import Path
@@ -26,11 +29,11 @@ from typing import Any
 from app.core.paths import fsync_file, is_reparse_point
 from app.services.local_models import store
 from app.services.native_runtime import gguf
-from app.services.native_runtime.paths import models_root
 
-SPARE_BYTES = 1 << 30
 _CHUNK = 1 << 20
 TRIAL_CONTEXT = 2048
+_SPLIT = re.compile(r"^(?P<stem>.+)-(?P<number>\d{5})-of-(?P<count>\d{5})\.gguf$", re.IGNORECASE)
+MAX_PARTS = 256
 
 
 class ModelImportError(RuntimeError):
@@ -61,6 +64,29 @@ def _check_source(raw: str, *, projector: bool) -> tuple[Path, gguf.GGUFInfo]:
     return path, info
 
 
+def _other_parts(first: Path) -> list[Path]:
+    """The rest of a split model, which must all be next to its first file."""
+
+    match = _SPLIT.match(first.name)
+    if match is None:
+        return []
+    if int(match["number"]) != 1:
+        raise ModelImportError(
+            "This is one part of a model in several files. Choose the first one, ending in "
+            f"-00001-of-{match['count']}.gguf."
+        )
+    count = int(match["count"])
+    if count > MAX_PARTS:
+        raise ModelImportError("This model is split into too many files.")
+    parts = []
+    for number in range(2, count + 1):
+        path = first.with_name(f"{match['stem']}-{number:05d}-of-{match['count']}.gguf")
+        if path.is_symlink() or is_reparse_point(path) or not path.is_file():
+            raise ModelImportError(f"A part of this model is missing: {path.name}.")
+        parts.append(path)
+    return parts
+
+
 def _copy(source: Path, target: Path, progress, cancel, done_before: int, total: int) -> str:
     import hashlib
 
@@ -82,7 +108,9 @@ def _copy(source: Path, target: Path, progress, cancel, done_before: int, total:
     return digest.hexdigest()
 
 
-def _trial_load(model: Path, projector: Path | None, info: gguf.GGUFInfo) -> dict[str, Any]:
+def _trial_load(
+    model: Path, projector: Path | None, info: gguf.GGUFInfo, parts: tuple[Path, ...] = ()
+) -> dict[str, Any]:
     from app.services.native_runtime import supervisor as supervisor_module
     from app.services.native_runtime.launch import LaunchConfig
 
@@ -91,7 +119,7 @@ def _trial_load(model: Path, projector: Path | None, info: gguf.GGUFInfo) -> dic
     try:
         instance = trial.ensure(
             LaunchConfig(model=model, ctx=ctx, mmproj=projector, embeddings=info.is_embedding,
-                         cache_ram_mib=0)
+                         cache_ram_mib=0, parts=parts)
         )
         return {"ready_seconds": instance.ready_seconds}
     except supervisor_module.EngineError as exc:
@@ -114,12 +142,12 @@ def import_model(
     projector_path, projector_info = (None, None)
     if projector:
         projector_path, projector_info = _check_source(projector, projector=True)
-    total = model_path.stat().st_size + (projector_path.stat().st_size if projector_path else 0)
-    root = models_root()
-    root.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(root).free
-    if free < total + SPARE_BYTES:
-        need = (total + SPARE_BYTES) / 1e9
+    others = _other_parts(model_path)
+    sources = [model_path, *others, *([projector_path] if projector_path else [])]
+    total = sum(path.stat().st_size for path in sources)
+    free = store.free_bytes(store.ready_home())
+    if free < total + store.SPARE_BYTES:
+        need = (total + store.SPARE_BYTES) / 1e9
         raise ModelImportError(
             f"Not enough free disk space: the copy needs about {need:.1f} GB, "
             f"{free / 1e9:.1f} GB is free."
@@ -132,24 +160,33 @@ def import_model(
         if existing is not None and not projector:
             report("done", total, total)
             return {**existing, "already_present": True}
+        done = model_path.stat().st_size
+        parts = []
+        for path in others:
+            copy = staged / path.name
+            parts.append(store.file_record(copy, _copy(path, copy, report, cancel, done, total)))
+            done += path.stat().st_size
         projector_copy = None
         projector_sha = None
         if projector_path is not None:
             projector_copy = staged / projector_path.name
             if projector_copy.name == model_copy.name:
                 raise ModelImportError("The model and its vision file have the same name.")
-            projector_sha = _copy(projector_path, projector_copy, report, cancel,
-                                  model_path.stat().st_size, total)
+            projector_sha = _copy(projector_path, projector_copy, report, cancel, done, total)
         report("checking", total, total)
         try:
             copied = gguf.read_header(model_copy)
         except gguf.GGUFError as exc:
             raise ModelImportError(str(exc)) from None
-        trial = _trial_load(model_copy, projector_copy, copied)
+        trial = _trial_load(model_copy, projector_copy, copied,
+                            tuple(staged / part["name"] for part in parts))
+        split = _SPLIT.match(model_path.name)
+        stem = split["stem"] if split else model_path.stem
         entry = {
-            "id": store.unique_id(model_path.stem),
-            "name": copied.name or model_path.stem,
+            "id": store.unique_id(stem),
+            "name": copied.name or stem,
             "file": store.file_record(model_copy, sha),
+            "parts": parts,
             "mmproj": store.file_record(projector_copy, projector_sha) if projector_copy else None,
             "source": "imported",
             "verified_source": False,
@@ -158,7 +195,7 @@ def import_model(
             "context_length": copied.context_length,
             "kind": "embedding" if copied.is_embedding else "chat",
             "has_chat_template": copied.has_chat_template,
-            "kv_bytes_per_token": copied.kv_bytes_per_token(),
+            **copied.cache_facts(),
             "capabilities": {
                 "source": "detected",
                 "tools": "untested",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import uuid
@@ -20,6 +21,8 @@ from app.services.llm_registry.types import (
     ProviderUpdate,
     RouteUpdate,
 )
+
+_LOG = logging.getLogger(__name__)
 
 # Providers already attempted in this process, so an unreachable Ollama costs one
 # short timeout per provider per process rather than one per request.
@@ -167,7 +170,13 @@ class LLMRegistryService:
         from app.services.local_models import store as native_store
 
         key = str(settings.database_url)
-        current = native_store.seq()
+        try:
+            current = native_store.seq()
+        except (native_store.StoreError, OSError) as exc:
+            # Other providers must not stop working because this list cannot be read, and
+            # no model may be turned off for it.
+            _LOG.warning("native_model_store_unreadable error=%s", exc)
+            return []
         provider = self.get_provider(NATIVE_PROVIDER_ID)
         if not force and provider and _NATIVE_SYNCED.get(key) == current:
             return []
@@ -203,9 +212,10 @@ class LLMRegistryService:
                     display_name=str(entry.get("name") or model_id)[:240],
                     context_window=entry.get("context_length"),
                     max_output_tokens=None if embedding else settings.chat_num_predict,
-                    # Grammar-constrained JSON works with any model on llama.cpp; tool
-                    # calling is left off for imports until it is verified (P5/P6).
+                    # Grammar-constrained JSON works with any model on llama.cpp. Tool calls
+                    # only where they were verified for this model on the pinned engine.
                     supports_json=not embedding,
+                    supports_tools=(entry.get("capabilities") or {}).get("tools") == "verified",
                     supports_vision=bool(entry.get("mmproj")),
                     supports_embeddings=embedding,
                     capabilities=dict(entry.get("capabilities") or {}),

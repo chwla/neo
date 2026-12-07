@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.native_runtime import devices
-from app.services.native_runtime.launch import LaunchConfig
+from app.services.native_runtime.launch import CHECKPOINTS, LaunchConfig
 from app.services.native_runtime.supervisor import (
     EngineError,
     Instance,
@@ -72,6 +72,16 @@ CACHE_HELPER_TOKENS = 2048
 #: ... and for a few other chats up to (tokens, MiB, share of total memory) on Light and Full.
 CACHE_LIGHT = (8192, 1024, 0.10)
 CACHE_FULL = (12288, 4096, 0.15)
+#: A model with sliding or recurrent layers saves its whole state with every prompt, and
+#: ``CHECKPOINTS`` copies of it. With room for this many prompts the conversation is never
+#: read again, web turns (routing, search planning, the conversation) included ...
+CACHED_PROMPTS = 3
+#: ... with this many nor is the routing prompt, which is worth it where a state is small ...
+CACHED_PROMPTS_SMALL_STATE = 4
+SMALL_STATE_BYTES = 64 * _MIB
+#: ... and with this many an ordinary turn reads nothing again, which is what is kept when
+#: memory is short. All measured on b12977, with seven models from 0.8B to 26B.
+CACHED_PROMPTS_SNUG = 2
 #: The last resort: only the short prompts are kept, and a conversation is read again.
 LEAST_CACHE_MIB = 128
 #: Ways to launch, in the order they are tried when memory is short: as usual; with the
@@ -122,6 +132,7 @@ class Request:
     needed: int
     embeddings: bool
     background: bool
+    parts: tuple[Path, ...] = ()
 
     @property
     def model_id(self) -> str:
@@ -134,11 +145,25 @@ class Request:
     @property
     def weights(self) -> int:
         projector = self.entry.get("mmproj") if self.projector is not None else None
-        return int(self.entry["file"]["size"]) + int((projector or {}).get("size") or 0)
+        parts = (self.entry["file"], *(self.entry.get("parts") or []))
+        return sum(int(part["size"]) for part in parts) + int((projector or {}).get("size") or 0)
 
     @property
     def kv_per_token(self) -> int:
-        return int(self.entry.get("kv_bytes_per_token") or UNKNOWN_KV_PER_TOKEN)
+        known = self.entry.get("kv_bytes_per_token")
+        return int(UNKNOWN_KV_PER_TOKEN if known is None else known)
+
+    @property
+    def state(self) -> int:
+        """What its sliding and recurrent layers take, whatever the conversation's length."""
+
+        return int(self.entry.get("state_bytes") or 0)
+
+    @property
+    def saved_state(self) -> int:
+        """The part of ``state`` that is copied into the prompt cache."""
+
+        return int(self.entry.get("saved_state_bytes") or 0)
 
     def same_model(self, instance: Instance) -> bool:
         config = instance.config
@@ -220,13 +245,23 @@ def context_size(needed: int, trained: int, *, tight: bool) -> int:
     return min(size, trained) if trained else size
 
 
-def prompt_cache_mib(ctx: int, kv_per_token: int, total_gb: float, *, light: bool) -> int:
+def prompt_cache_mib(
+    ctx: int, kv_per_token: int, total_gb: float, *, light: bool, saved_state: int = 0
+) -> int:
     tokens, most, share = CACHE_LIGHT if light else CACHE_FULL
     others = min(tokens * kv_per_token // _MIB, most)
     if total_gb:
         others = min(others, int(total_gb * 1024 * share))
-    conversation = (ctx + CACHE_HELPER_TOKENS) * kv_per_token // _MIB
+    small = saved_state <= SMALL_STATE_BYTES
+    prompts = CACHED_PROMPTS_SMALL_STATE if small else CACHED_PROMPTS
+    conversation = (
+        (ctx + CACHE_HELPER_TOKENS) * kv_per_token + _saved(prompts, saved_state)
+    ) // _MIB
     return int(max(LEAST_CACHE_MIB, others, conversation))
+
+
+def _saved(prompts: int, saved_state: int) -> int:
+    return prompts * (1 + CHECKPOINTS) * saved_state
 
 
 def plan(request: Request, total_gb: float, size: str = "normal") -> LaunchConfig:
@@ -241,11 +276,16 @@ def plan(request: Request, total_gb: float, size: str = "normal") -> LaunchConfi
     if request.embeddings:
         cache = 0
     else:
-        cache = prompt_cache_mib(ctx, request.kv_per_token, total_gb, light=light)
+        cache = prompt_cache_mib(
+            ctx, request.kv_per_token, total_gb, light=light, saved_state=request.saved_state
+        )
         if size == "least":
             cache = LEAST_CACHE_MIB
         elif size != "normal":
-            now = max(request.needed, TIGHT_CONTEXT) * request.kv_per_token // _MIB
+            now = (
+                max(request.needed, TIGHT_CONTEXT) * request.kv_per_token
+                + _saved(CACHED_PROMPTS_SNUG, request.saved_state)
+            ) // _MIB
             cache = min(cache, max(LEAST_CACHE_MIB, now))
     half = level >= RUNGS.index("half_precision")
     device = placement(request.model_id)
@@ -256,7 +296,7 @@ def plan(request: Request, total_gb: float, size: str = "normal") -> LaunchConfi
     return LaunchConfig(
         model=request.model, ctx=ctx, batch=batch, ubatch=min(batch, 512), cache_ram_mib=cache,
         mmproj=request.projector, embeddings=request.embeddings,
-        device=device, kv_type="q8_0" if half else "f16", repack=repack,
+        device=device, kv_type="q8_0" if half else "f16", repack=repack, parts=request.parts,
     )
 
 
@@ -264,7 +304,7 @@ def footprint(request: Request, config: LaunchConfig) -> int:
     """The computer's memory an instance is expected to take, in bytes."""
 
     weights = request.weights
-    context = request.kv_per_token * config.ctx
+    context = request.kv_per_token * config.ctx + request.state
     if config.kv_type == "q8_0":
         context = context * 17 // 32
     if config.device == "gpu" and not devices.unified_memory():
@@ -437,7 +477,7 @@ def acquire(
         entry=entry, model=store.model_path(entry),
         projector=None if embeddings else store.projector_path(entry),
         needed=min(int(needed or 0), trained) if trained else int(needed or 0),
-        embeddings=embeddings, background=background,
+        embeddings=embeddings, background=background, parts=store.part_paths(entry),
     )
     sup = supervisor()
     for _round in range(_MAX_ROUNDS):
@@ -621,7 +661,7 @@ def loaded(model_id: str) -> dict[str, Any] | None:
     model = store.model_path(entry)
     for instance in current.running():
         if instance.config.model == model and instance.state == "ready" and not instance.retiring:
-            size = int(entry["file"]["size"])
+            size = store.weights_bytes(entry)
             return {"context_length": instance.config.ctx, "size": size,
                     "size_vram": size if instance.config.device == "gpu" else 0}
     return None

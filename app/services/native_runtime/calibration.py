@@ -120,7 +120,7 @@ def _measure(entry: dict[str, Any], device: str, cancel: Any) -> dict[str, Any]:
     try:
         instance = own.begin(LaunchConfig(
             model=store.model_path(entry), ctx=min(CONTEXT, trained), cache_ram_mib=0,
-            device=device,
+            device=device, parts=store.part_paths(entry),
         ))
         while not instance.settled.wait(0.1):
             if cancel.cancelled:
