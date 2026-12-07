@@ -655,6 +655,8 @@ _KEY_FIELDS = frozenset({
     "id", "question_id", "chunk_id", "claim_id", "action_id", "text", "query", "evidence_ids",
     "sentence_ids", "findings", "entailment", "source_id", "dimension_id", "tier", "form",
     "subject_ids", "name", "sentences", "ok",
+    # A finding without these two counts as irrelevant, whatever it says.
+    "relevance", "support",
 })
 #: Top-level fields a stage may leave out without losing anything it needs.
 _OPTIONAL_ROOT = frozenset({"sources", "conflicts"})
