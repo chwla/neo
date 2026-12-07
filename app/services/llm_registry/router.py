@@ -13,9 +13,11 @@ from app.services.llm import (
     ProviderUsagePersistenceError,
     call_label,
 )
+from app.services.llm_registry.engines import engine_traits, fallback_allowed
 from app.services.llm_registry.providers import build_client
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.usage import record_call, safe_error
+from app.services.provider_runtime.scheduler import Preempted, current_token
 
 
 class RoutedLLMClient(BaseLLMClient):
@@ -26,8 +28,10 @@ class RoutedLLMClient(BaseLLMClient):
         config_id: str | None = None,
         num_predict: int | None = None,
         timeout: int | None = None,
+        disable_thinking: bool = False,
     ) -> None:
         self.route_name = route_name
+        self.disable_thinking = disable_thinking
         self.service = LLMRegistryService()
         self.route = self.service.resolve(route_name, config_id)
         self.num_predict, self.timeout = num_predict, timeout
@@ -48,7 +52,9 @@ class RoutedLLMClient(BaseLLMClient):
             raise LookupError("Configured LLM provider/model was not found.")
         try:
             client = build_client(
-                provider, model, timeout=self.timeout, num_predict=self.num_predict
+                provider, model, timeout=self.timeout, num_predict=self.num_predict,
+                # Only where Neo owns the engine: elsewhere requests stay as they were.
+                disable_thinking=self.disable_thinking and engine_traits(provider).managed,
             )
         except Exception as exc:
             self._record_call(
@@ -61,6 +67,22 @@ class RoutedLLMClient(BaseLLMClient):
             )
             raise
         return provider, model, client
+
+    @staticmethod
+    def _extras(provider, json_schema) -> dict[str, Any]:
+        traits, token = engine_traits(provider), current_token.get()
+        extras: dict[str, Any] = {"json_schema": json_schema} if traits.managed else {}
+        if token is not None and traits.local:
+            extras["should_stop"] = lambda: token.cancelled
+        return extras
+
+    def _fallback(self, primary):
+        """The fallback target, unless using it would send this out without consent."""
+
+        fallback = self._target(True)
+        if fallback and not fallback_allowed(self.route, primary[:2], fallback[:2]):
+            return None
+        return fallback
 
     @staticmethod
     def _record_call(**kwargs) -> None:
@@ -92,7 +114,10 @@ class RoutedLLMClient(BaseLLMClient):
         messages: list[LLMMessage],
         temperature: float = 0.4,
         num_predict: int | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> LLMChatResult:
+        """``json_schema`` holds the answer to a shape, on Neo's own engine only."""
+
         effective_temperature = self.route.get("temperature")
         temperature = effective_temperature if effective_temperature is not None else temperature
         output_limit = num_predict or self.route.get("max_output_tokens") or self.num_predict
@@ -100,9 +125,15 @@ class RoutedLLMClient(BaseLLMClient):
         if not primary:
             raise RuntimeError(f"LLM route '{self.route_name}' has no primary provider/model.")
         try:
-            result = primary[2].chat_with_metadata(messages, temperature, output_limit)
+            result = primary[2].chat_with_metadata(
+                messages, temperature, output_limit, **self._extras(primary[0], json_schema)
+            )
             return self._success(result, primary[0], primary[1], False, messages)
         except Exception as exc:
+            token = current_token.get()
+            if isinstance(exc, Preempted) or (token is not None and token.cancelled):
+                # Background work that made way for someone: not the model's failure.
+                raise Preempted("the model was needed for something else") from None
             self._record_call(
                 route_name=self.route_name,
                 provider_id=primary[0]["id"],
@@ -111,11 +142,13 @@ class RoutedLLMClient(BaseLLMClient):
                 error=safe_error(exc, primary[0]),
                 fallback_used=False,
             )
-            fallback = self._target(True)
+            fallback = self._fallback(primary)
             if not fallback or not self._retryable(exc):
                 raise
             try:
-                result = fallback[2].chat_with_metadata(messages, temperature, output_limit)
+                result = fallback[2].chat_with_metadata(
+                    messages, temperature, output_limit, **self._extras(fallback[0], json_schema)
+                )
                 return self._success(result, fallback[0], fallback[1], True, messages)
             except Exception as fallback_exc:
                 self._record_call(
@@ -209,7 +242,7 @@ class RoutedLLMClient(BaseLLMClient):
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 error=safe_error(exc, primary[0]),
             )
-            fallback = self._target(True)
+            fallback = self._fallback(primary)
             if yielded or not fallback or not self._retryable(exc):
                 raise
         fallback_started = time.perf_counter()

@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query, Response, status
 
 from app.services.llm_registry import store
+from app.services.llm_registry.features import feature_status
 from app.services.llm_registry.health import check_health
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.types import (
@@ -25,6 +26,13 @@ def _raise(exc: Exception) -> None:
     if isinstance(exc, LookupError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/features")
+def list_features() -> dict:
+    """Which model each AI feature uses, where it runs and whether it can work now."""
+
+    return {"features": feature_status()}
 
 
 @router.get("/providers")

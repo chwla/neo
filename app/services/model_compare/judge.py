@@ -118,7 +118,7 @@ def parse_ratings(text: str, count: int) -> tuple[dict[str, float], str]:
 
 
 def _rate_task(
-    client: Any, task: Task, outcomes: list[TaskOutcome], rubric: str
+    client: Any, task: Task, outcomes: list[TaskOutcome], rubric: str, **options: Any
 ) -> dict[str, tuple[float, str]]:
     """Rate one task's answers. Returns {contender_id: (0..1, note)}."""
 
@@ -138,6 +138,7 @@ def _rate_task(
                 LLMMessage(role="user", content=prompt),
             ],
             temperature=0,
+            **options,
         )
     except Exception as exc:
         _LOG.debug("Judging failed for %s: %s", task.id, exc)
@@ -158,7 +159,7 @@ def pass_over(config: LLMConfig, settings: JudgeSettings):
     judging: it knows only that something may want the outcomes before they are totalled.
     """
 
-    from app.services.model_compare.runner import build_client
+    from app.services.model_compare.runner import build_client, in_turn, stoppable
 
     def finalize(comparison: Comparison, stop) -> Iterator[dict[str, Any]]:
         gradeable = [
@@ -200,7 +201,10 @@ def pass_over(config: LLMConfig, settings: JudgeSettings):
                         "task_id": task.id,
                         "state": "evaluating",
                     }
-            verdicts = _rate_task(client, task, outcomes, settings.rubric)
+            with in_turn(config.provider, stop):
+                verdicts = _rate_task(
+                    client, task, outcomes, settings.rubric, **stoppable(config, stop)
+                )
             for index, outcome in enumerate(comparison.outcomes):
                 if outcome.task_id != task.id or outcome.status != "ok":
                     continue

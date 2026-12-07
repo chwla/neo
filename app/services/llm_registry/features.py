@@ -1,0 +1,177 @@
+"""What each AI feature runs on, and whether it can work now.
+
+Features use different routes, which may point at Neo's own engine, at an Ollama server or
+at a hosted provider. This says in one place which model each feature has, whether that
+model runs on this computer, and what is missing or limited, so that nothing stops working
+or leaves the computer unnoticed. It reads settings and asks a local Ollama what it has;
+it never loads a model or calls a hosted provider.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import requests
+
+from app.core.config import get_settings
+from app.services.llm_registry.engines import engine_traits, runs_on_this_machine
+from app.services.llm_registry.service import LLMRegistryService
+
+#: Feature, its name, and the route it uses.
+_FEATURES = (
+    ("chat", "Chat and web answers", "chat"),
+    ("agent", "Agent Mode", "agent"),
+    ("research", "Research", "research"),
+    ("code_suggestions", "Code suggestions", "patch_proposal"),
+    ("pictures", "Picture descriptions", "vision"),
+    ("meaning_search", "Search by meaning (memory, gallery, research)", "embedding"),
+)
+_OLLAMA_TIMEOUT_SECONDS = 2
+_ENGINE_PROBLEMS = {
+    "off": ("The built-in engine is turned off.", "Turn it on, or choose another model."),
+    "not_installed": (
+        "The built-in engine is not installed.", "Install it in the engine settings.",
+    ),
+    "changed": (
+        "The built-in engine's files have changed since they were installed.",
+        "Install it again in the engine settings.",
+    ),
+}
+
+
+def _ollama_models(base_url: str, seen: dict[str, set[str] | None]) -> set[str] | None:
+    """The models an Ollama server has, or None when it cannot be reached."""
+
+    if base_url not in seen:
+        try:
+            response = requests.get(f"{base_url}/api/tags", timeout=_OLLAMA_TIMEOUT_SECONDS)
+            response.raise_for_status()
+            names = {str(item.get("name") or "") for item in response.json().get("models") or []}
+            seen[base_url] = names | {name.removesuffix(":latest") for name in names}
+        except (requests.RequestException, ValueError, AttributeError):
+            seen[base_url] = None
+    return seen[base_url]
+
+
+def _problem(provider: dict, model: dict, seen: dict) -> tuple[str, str] | None:
+    """Why a model cannot be used now and what to do about it, or None."""
+
+    if not provider or not model:
+        return "No model is set.", "Choose a model."
+    if not provider.get("enabled") or not model.get("enabled"):
+        return "Its model is turned off or was removed.", "Choose another model."
+    traits = engine_traits(provider)
+    if traits.managed:
+        from app.services.local_models import store
+        from app.services.native_runtime.service import engine_state
+
+        state = engine_state()
+        if state != "ready":
+            return _ENGINE_PROBLEMS[state]
+        entry = store.get(str(model["model_name"]))
+        if entry is None or not store.check_files(entry)[0]:
+            return "Its model's file is missing or has changed.", "Download the model again."
+    elif traits.local:
+        names = _ollama_models(str(provider.get("base_url") or "").rstrip("/"), seen)
+        if names is None:
+            return "Ollama is not running.", "Start Ollama, or choose another model."
+        if model["model_name"] not in names:
+            return "Ollama does not have this model.", "Download it, or choose another model."
+    return None
+
+
+def _limits(feature: str, provider: dict, model: dict) -> tuple[str, str] | None:
+    """What works less well with this model, or None."""
+
+    managed = engine_traits(provider).managed
+    if feature == "pictures" and managed and not model.get("supports_vision"):
+        return "This model cannot see pictures.", "Choose a model that can."
+    if feature == "agent" and managed and not model.get("supports_tools"):
+        return (
+            "This model's tool calls are not verified, so Agent Mode uses written "
+            "instructions instead. It may need more steps.",
+            "Choose a model with verified tool calls.",
+        )
+    if (model.get("capabilities") or {}).get("thinking") == "always":
+        return "This model always reasons first, so short answers take longer.", ""
+    return None
+
+
+def feature_status() -> list[dict[str, Any]]:
+    service = LLMRegistryService()
+    seen: dict[str, set[str] | None] = {}
+    found = []
+    for feature, name, route_name in _FEATURES:
+        route = service.get_route(route_name) or {}
+        provider = service.get_provider(route.get("provider_id") or "") or {}
+        model = service.get_model(route.get("model_id") or "") or {}
+        found.append(_row(feature, name, provider, model, seen))
+    found.append(_memory_row(service, seen))
+    return found
+
+
+def _row(feature: str, name: str, provider: dict, model: dict, seen: dict) -> dict[str, Any]:
+    problem = _problem(provider, model, seen)
+    limits = None if problem or not model else _limits(feature, provider, model)
+    here = bool(provider and model and runs_on_this_machine(provider, model))
+    if feature == "meaning_search" and provider and not engine_traits(provider).local:
+        problem = (
+            "Only a model on this computer may be used for this.",
+            "Choose an embedding model on this computer.",
+        )
+    if feature == "meaning_search" and problem:
+        # Word search still answers.
+        limits, problem = (f"{problem[0]} Neo searches by words meanwhile.", problem[1]), None
+    if feature == "pictures" and limits:
+        problem, limits = limits, None
+    why, fix = problem or limits or ("", "")
+    return {
+        "feature": feature,
+        "name": name,
+        "model": str(model.get("display_name") or model.get("model_name") or ""),
+        "provider": str(provider.get("name") or ""),
+        "on_this_computer": here,
+        "state": "unavailable" if problem else "limited" if limits else "ready",
+        "why": why,
+        "fix": fix,
+    }
+
+
+def _memory_row(service: LLMRegistryService, seen: dict) -> dict[str, Any]:
+    """Saving memories from a conversation: only ever a model on this computer, unless an
+    extraction server is named in the settings."""
+
+    from app.services.llm_registry.service import NATIVE_PROVIDER_ID
+    from app.services.memory.native_extraction import native_extraction_model
+    from app.services.memory.settings import MemorySettings
+
+    settings = get_settings()
+    native = native_extraction_model(settings)
+    name = "Remembering from conversations"
+    if native is not None:
+        provider = service.get_provider(NATIVE_PROVIDER_ID) or {}
+        model = next(
+            (m for m in service.list_models(NATIVE_PROVIDER_ID) if m["model_name"] == native), {}
+        )
+        return _row("memory", name, provider, model, seen)
+    memory = MemorySettings.from_settings(settings)
+    provider = {
+        "name": "Ollama", "enabled": True, "base_url": settings.ollama_url,
+        "provider_type": "ollama",
+    }
+    model = {"model_name": memory.extraction_model, "enabled": True}
+    if memory.extraction_provider != "ollama" or settings.memory_extraction_endpoint.strip():
+        return {
+            "feature": "memory", "name": name, "model": memory.extraction_model,
+            "provider": "Server named in the settings", "on_this_computer": False,
+            "state": "ready", "why": "", "fix": "",
+        }
+    row = _row("memory", name, provider, model, seen)
+    if row["state"] == "unavailable":
+        row.update(
+            state="limited",
+            why=f"{row['why']} Neo still saves what you ask it to remember, and plain "
+            "statements about yourself.",
+            fix="Choose a built-in model for chat, or start Ollama.",
+        )
+    return row

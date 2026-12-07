@@ -5,7 +5,7 @@ transcript of any visible text, and tags. The transcript does most of the work:
 "the one where the approval button was broken" matches the words on the button,
 not a description of the layout.
 
-Everything here fails soft. An unreachable Ollama, a model that cannot see, or a
+Everything here fails soft. An unreachable engine, a model that cannot see, or a
 reply that is not JSON all leave the item enrolled and usable with its filename
 and whatever the user has typed -- losing an image because a model was busy would
 be a far worse outcome than describing it late.
@@ -18,15 +18,23 @@ import json
 import logging
 import re
 import threading
+import time
 
 from app.core.config import get_settings
 from app.services.gallery import images, store
+from app.services.llm_registry.engines import engine_key, engine_traits, runs_on_this_machine
+from app.services.provider_runtime import scheduler
+from app.services.provider_runtime.scheduler import Preempted
 
 _LOG = logging.getLogger("neo.gallery.describe")
 
 #: Items being described right now, so a double click, a retry and a re-enrol do
 #: not run three vision passes over the same picture.
 _ACTIVE: set[str] = set()
+#: Those someone asked for while an automatic pass was still waiting its turn.
+_WANTED: set[str] = set()
+#: Databases whose waiting pictures were picked up since Neo started.
+_RESUMED: set[str] = set()
 _LOCK = threading.Lock()
 
 _SYSTEM_PROMPT = (
@@ -45,6 +53,25 @@ _SYSTEM_PROMPT = (
 )
 
 _USER_PROMPT = "Describe this image as JSON."
+
+#: The shape above, for engines that can hold a model to one.
+_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "caption": {"type": "string"},
+        "ocr_text": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+    },
+    "required": ["title", "caption", "ocr_text", "tags"],
+}
+
+#: A pass nobody asked for gives way to whoever is using the model. It asks again this
+#: often, and after this long is left for someone to start by hand.
+_RETRY_SECONDS = 15.0
+_GIVE_UP_SECONDS = 3600.0
+#: How many waiting pictures are picked up again after a restart.
+_RESUME_LIMIT = 50
 
 
 class DescriptionUnavailable(RuntimeError):
@@ -101,11 +128,20 @@ class VisionDescriber:
         from app.services.llm_registry.router import RoutedLLMClient
 
         try:
-            return RoutedLLMClient("vision", timeout=self.timeout, num_predict=1200)
+            client = RoutedLLMClient(
+                "vision", timeout=self.timeout, num_predict=1200, disable_thinking=True
+            )
         except LookupError as exc:
             raise DescriptionUnavailable(
                 "No vision route is configured. Set one in Settings > LLMs."
             ) from exc
+        provider, model = _vision_target(client.service, client.route)
+        if engine_traits(provider).managed and not model.get("supports_vision"):
+            raise DescriptionUnavailable(
+                f"{model.get('display_name') or client.model} cannot see pictures. Choose a "
+                "model that can for the vision route in Settings > LLMs."
+            )
+        return client
 
     def describe(self, item_id: str, *, force: bool = False) -> dict:
         """Describe one item and persist the result.
@@ -122,6 +158,8 @@ class VisionDescriber:
             return item
         try:
             payload = self._ask(service, item)
+        except Preempted:
+            raise
         except Exception as exc:
             _LOG.warning("gallery describe failed for %s: %s", item_id, exc)
             store.update_item(
@@ -170,6 +208,7 @@ class VisionDescriber:
                 LLMMessage(role="user", content=_USER_PROMPT, images=[encoded]),
             ],
             temperature=0.2,
+            **({"json_schema": _SCHEMA} if self._client is None else {}),
         )
         reply = (result.content or "").strip()
         if not reply:
@@ -205,9 +244,70 @@ def describe_now(item_id: str, *, force: bool = False, client=None) -> dict:
     return VisionDescriber(client=client).describe(item_id, force=force)
 
 
-def _run_guarded(item_id: str, force: bool) -> None:
+def _vision_target(service, route: dict) -> tuple[dict, dict]:
+    """The provider and model pictures are described with."""
+
+    return (
+        service.get_provider(route.get("provider_id") or "") or {},
+        service.get_model(route.get("model_id") or "") or {},
+    )
+
+
+def _vision_engine() -> str | None:
+    """The engine on this machine that describes pictures, or None for a hosted one."""
+
+    from app.services.llm_registry.service import LLMRegistryService
+
     try:
+        service = LLMRegistryService(initialize=False)
+        provider, model = _vision_target(service, service.resolve("vision"))
+        return engine_key(provider) if runs_on_this_machine(provider, model) else None
+    except Exception:  # noqa: BLE001 - no usable route: the pass itself says what is wrong
+        return None
+
+
+def _describe_in_turn(item_id: str, force: bool, requested: bool) -> None:
+    """One pass, behind everything someone is waiting for unless it was asked for."""
+
+    engine = _vision_engine()
+
+    def wanted() -> bool:
+        with _LOCK:
+            return requested or item_id in _WANTED
+
+    asked = time.monotonic()
+    while engine and not wanted():
+        token = None
+        try:
+            with scheduler.background(
+                engine, kind="gallery_describe", defer=True, should_abort=wanted,
+                wait_seconds=max(0.0, _GIVE_UP_SECONDS - (time.monotonic() - asked)),
+                priority=scheduler.PRIORITY_INDEXING,
+            ) as token:
+                VisionDescriber().describe(item_id, force=force)
+                return
+        except Preempted:
+            if scheduler.closed():
+                return  # still "pending": picked up again when Neo next runs
+            if time.monotonic() - asked >= _GIVE_UP_SECONDS:
+                store.update_item(item_id, {
+                    "description_status": "failed",
+                    "description_error": "The model was busy or did not fit in free memory. "
+                    "Describe the picture again when it is free.",
+                })
+                return
+            if token is not None and not token.cancelled:
+                # The model does not fit in free memory now.
+                again = time.monotonic() + _RETRY_SECONDS
+                while time.monotonic() < again and not wanted():
+                    time.sleep(0.2)
+    with scheduler.foreground(engine):
         VisionDescriber().describe(item_id, force=force)
+
+
+def _run_guarded(item_id: str, force: bool, requested: bool) -> None:
+    try:
+        _describe_in_turn(item_id, force, requested)
     except Exception as exc:
         if store.get_item(item_id, include_deleted=True) is None:
             # Deleted while its description was queued or running: nothing is wrong.
@@ -219,10 +319,13 @@ def _run_guarded(item_id: str, force: bool) -> None:
     finally:
         with _LOCK:
             _ACTIVE.discard(item_id)
+            _WANTED.discard(item_id)
 
 
-def schedule_description(item_id: str, *, force: bool = False) -> bool:
+def schedule_description(item_id: str, *, force: bool = False, requested: bool = False) -> bool:
     """Describe in the background. Returns whether a pass was started.
+
+    One that someone ``requested`` runs at once; the rest wait until the model is free.
 
     The context is copied into the thread because Neo selects the profile
     database through a ContextVar: without it the worker resolves the base
@@ -232,15 +335,37 @@ def schedule_description(item_id: str, *, force: bool = False) -> bool:
 
     with _LOCK:
         if item_id in _ACTIVE:
+            if requested:
+                _WANTED.add(item_id)
             return False
         _ACTIVE.add(item_id)
     context = contextvars.copy_context()
     threading.Thread(
-        target=lambda: context.run(_run_guarded, item_id, force),
+        target=lambda: context.run(_run_guarded, item_id, force, requested),
         name=f"neo-gallery-{item_id[:8]}",
         daemon=True,
     ).start()
     return True
+
+
+def resume_pending() -> int:
+    """Pick up the pictures that were still waiting when Neo last stopped.
+
+    Once per start and profile, and only with a model on this machine: a hosted one is
+    sent a picture when it is added or when someone asks, not because Neo restarted.
+    """
+
+    if not get_settings().gallery_auto_describe:
+        return 0
+    database = str(get_settings().database_url)
+    with _LOCK:
+        if database in _RESUMED:
+            return 0
+        _RESUMED.add(database)
+    if _vision_engine() is None:
+        return 0
+    waiting, _total = store.list_items(status="pending", limit=_RESUME_LIMIT)
+    return sum(schedule_description(item["id"]) for item in waiting)
 
 
 def is_describing(item_id: str) -> bool:

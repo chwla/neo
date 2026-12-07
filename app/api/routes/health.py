@@ -14,6 +14,7 @@ from sqlalchemy import text
 from app.api.routes.accounts import session_for
 from app.core.config import get_settings
 from app.db.session import SessionLocal
+from app.services.native_runtime.service import engine_state
 from app.services.provider_runtime.service import ProviderRuntimeService
 from app.services.search.providers import ProviderRegistry, normalize_searxng_instance
 from app.services.search.searxng_embedded import source_available
@@ -113,6 +114,7 @@ def health(request: Request) -> dict[str, object]:
             settings.web_search_provider, settings.searxng_instance
         ),
         "ollama_available": _ollama_available(settings.ollama_url),
+        "built_in_engine": engine_state(),
         "external_agents_enabled": _external_agents_enabled(),
         "external_agents": _external_agents(),
     }

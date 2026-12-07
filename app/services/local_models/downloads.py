@@ -777,6 +777,7 @@ def _entry(record: dict[str, Any], files: Path) -> dict[str, Any]:
         "revision": record["revision"],
         "licence": record.get("licence"),
         "architecture": info.architecture,
+        "embedding_length": info.embedding_length,
         "context_length": info.context_length,
         "kind": "embedding" if info.is_embedding else "chat",
         "has_chat_template": info.has_chat_template,

@@ -19,6 +19,7 @@ import requests
 
 from app.core.config import get_settings
 from app.services.llm import LLMConfig, LLMRegistry
+from app.services.llm_registry.engines import engine_traits
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.types import ModelCreate, ProviderCreate
 from app.services.model_compare import judge, runner, tasks
@@ -36,6 +37,7 @@ from app.services.model_compare.types import (
     RunConfig,
     Task,
 )
+from app.services.native_runtime import residency
 
 _LOG = logging.getLogger(__name__)
 
@@ -430,6 +432,10 @@ def _warm_ids(contenders: list[Contender]) -> frozenset[str]:
     resident: dict[str, set[str]] = {}
     warm: set[str] = set()
     for contender in contenders:
+        if engine_traits(contender.provider).managed:
+            if contender.model in residency.loaded_names():
+                warm.add(contender.id)
+            continue
         if contender.provider != "ollama":
             # No equivalent question to ask a hosted provider. Treated as cold, which
             # only ever makes the estimate more conservative.
@@ -470,7 +476,31 @@ def _ollama_version(entry: dict[str, Any]) -> str:
     return " · ".join(part for part in parts if part)
 
 
+def _built_in() -> dict[str, Any]:
+    """What Neo's own model store has: a file's size and fingerprint name its exact build."""
+
+    from app.services.local_models import store as native_store
+
+    if not get_settings().native_runtime_enabled:
+        return {"reachable": False, "models": set(), "versions": {}}
+    entries = [e for e in native_store.list_models() if e.get("kind") != "embedding"]
+    return {
+        "reachable": True,
+        "models": {str(entry["id"]) for entry in entries},
+        "versions": {
+            str(entry["id"]): " · ".join(
+                part for part in (
+                    str(entry.get("quantization") or ""), str(entry["file"]["sha256"])[:7]
+                ) if part
+            )
+            for entry in entries
+        },
+    }
+
+
 def _probe(config: LLMConfig) -> dict[str, Any]:
+    if engine_traits(config.provider).managed:
+        return _built_in()
     base = config.base_url.rstrip("/")
     try:
         if config.provider == "ollama":
@@ -537,7 +567,7 @@ def _availability_note(state: dict[str, Any], config: LLMConfig) -> str:
     if state.get("reachable") is False:
         where = (
             "on this computer"
-            if runner.is_local(config.base_url)
+            if runner.on_this_machine(config)
             else "at the address it is set up with"
         )
         return f"Neo cannot reach this one {where} right now."

@@ -13,12 +13,12 @@ from threading import Lock, Thread
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import build_engine
-from app.models import ChatGeneration, ChatMessage
+from app.models import Chat, ChatGeneration, ChatMessage
 from app.repositories.app_store import AppStore
 from app.services.agent_core.guidance import agent_run_guidance
 from app.services.calendar.intent import is_social_pleasantry
@@ -46,6 +46,7 @@ from app.services.gallery.chat_lookup import GalleryMatches, wants_gallery
 from app.services.gallery.chat_lookup import lookup as gallery_lookup
 from app.services.git.service import GitContextService
 from app.services.llm import ChatTurn, LLMChatResult, LLMClient, LLMMessage, call_label
+from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 from app.services.memory.contracts import SourceKind
 from app.services.memory.direct_answer import DirectMemoryAnswerService
 from app.services.memory.extraction_contracts import (
@@ -75,7 +76,7 @@ from app.services.pending_action import (
 )
 from app.services.projects import ProjectContextService
 from app.services.provider_runtime.budget import estimate_tokens
-from app.services.provider_runtime.scheduler import Preempted
+from app.services.provider_runtime.scheduler import Preempted, foreground_live
 from app.services.rules.resolver import RuleResolver
 from app.services.search.citations import (
     attach_supported_markers,
@@ -557,6 +558,9 @@ def chat_preparation_items(
 #: on every turn -- and some providers reject a system message after the first.
 _TURN_CONTEXT_HEADER = "Context supplied by Neo for the next message (not written by the user):"
 
+#: ``_extraction_request``: the project of the chat this turn is in.
+_THIS_CHATS: Any = object()
+
 
 class NeoChatService:
     """Connects memory context, Ollama generation, archiving, and extraction."""
@@ -935,6 +939,33 @@ class NeoChatService:
         except Exception:
             return
 
+    def _describe_attached_pictures(self) -> Iterator[dict[str, Any]]:
+        """Wait for the descriptions a model that cannot see pictures will answer from.
+
+        Descriptions nobody asked for wait until the engine is free; these are asked for.
+        A status every second is also how Stop gets through.
+        """
+
+        from app.services.gallery.describe import schedule_description
+
+        if self.turn_images:
+            return
+        waiting = [
+            item["id"] for item in self.turn_image_items
+            if item.get("description_status") == "pending"
+        ]
+        for item_id in waiting:
+            schedule_description(item_id, requested=True)
+        deadline = time.monotonic() + _PICTURE_WAIT_SECONDS
+        while waiting and time.monotonic() < deadline:
+            yield {"type": "status", "content": "Looking at your picture"}
+            time.sleep(1)
+            self.turn_image_items = self._image_items(self._pending_image_ids)
+            waiting = [
+                item["id"] for item in self.turn_image_items
+                if item.get("description_status") == "pending"
+            ]
+
     def image_text_fallback(self) -> str:
         """What a blind model is told about the images it cannot see."""
 
@@ -948,6 +979,16 @@ class NeoChatService:
                 block += f"\nText in image: {item['ocr_text'][:1200]}"
             blocks.append(block)
         return "\n\n".join(blocks)
+
+    def _with_image_note(self, reply: str) -> str:
+        """``reply``, saying so when it was written without seeing the attached pictures."""
+
+        if not reply.strip() or not self.image_text_fallback():
+            return reply
+        described = any(item.get("caption") for item in self.turn_image_items)
+        note = _ANSWERED_FROM_CAPTION_NOTE if described else _PICTURE_NOT_SEEN_NOTE
+        self._timings["images_not_seen"] = True
+        return f"{reply.rstrip()}\n\n{note}"
 
     def _gallery_matches(self, prompt: str, chat_id: int) -> GalleryMatches | None:
         """The gallery's answer to this turn, or ``None`` when it has no part in it.
@@ -1224,6 +1265,8 @@ class NeoChatService:
             self.db.commit()
             self.last_web_debug = {"pending_action_resolved": True, "web_search_needed": False}
             return reply
+        for _status in self._describe_attached_pictures():
+            pass
         # Asked about saved images: the gallery answers, so nothing that would
         # answer instead -- live data, the web, a stored memory -- is consulted.
         gallery = self._gallery_matches(prompt, chat_id)
@@ -1483,6 +1526,7 @@ class NeoChatService:
                     reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
                 recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
                 self._timings["recovery"] = recovery
+            reply = self._with_image_note(reply)
             prompt_tokens = result.prompt_tokens
             completion_tokens = result.completion_tokens
             total_tokens = result.total_tokens
@@ -1508,7 +1552,7 @@ class NeoChatService:
                     web_context_in_prompt=bool(web_context.needed and web_context.context_text),
                 )
                 raise
-        memory_extraction = {"status": "scheduled", "source_message_id": str(user_message.id)}
+        memory_extraction = self._extraction_planned(user_message.id)
         if recovery is not None:
             self._routing_diagnostic(
                 chat_id,
@@ -1904,6 +1948,7 @@ class NeoChatService:
                 "web_debug": self.last_web_debug,
             }
             return
+        yield from self._describe_attached_pictures()
         # Asked about saved images: the gallery answers, so nothing that would
         # answer instead -- live data, the web, a stored memory -- is consulted.
         gallery = self._gallery_matches(prompt, chat_id)
@@ -2421,7 +2466,8 @@ class NeoChatService:
                 final_status=str(recovery.get("result")),
                 extra=recovery,
             )
-        memory_extraction = {"status": "scheduled", "source_message_id": str(routing_message_id)}
+        memory_extraction = self._extraction_planned(routing_message_id)
+        reply = self._with_image_note(reply)
         if buffer_for_validation or reply != streamed_reply:
             yield {"type": "replace", "content": reply}
         thinking = (
@@ -2553,6 +2599,7 @@ class NeoChatService:
         history: list[ChatMessage],
         transport: str,
         mode: ExtractionMode,
+        project: Any = _THIS_CHATS,
     ) -> ExtractionRequest:
         # Extraction reads a bounded window, so a very long message is trimmed to fit
         # rather than rejected. The hash below covers the trimmed text, keeping the
@@ -2575,12 +2622,15 @@ class NeoChatService:
             bounded.append(item)
             total += len(item.content)
         bounded.reverse()
+        project_id, project_name = self.active_project_id, self.active_project_name
+        if project is not _THIS_CHATS:
+            project_id, project_name = (str(project.id), project.name) if project else (None, None)
         return ExtractionRequest(
             request_id=f"chat:{chat_id}:{message_id}:{mode.value}",
             owner_id=self.memory_runtime.execution.owner_id,
             conversation_id=str(chat_id),
-            active_project_id=self.active_project_id,
-            active_project_name=self.active_project_name,
+            active_project_id=project_id,
+            active_project_name=project_name,
             session_id=f"profile:{self.memory_runtime.execution.profile_id}",
             message_id=str(message_id),
             user_message=extraction_message,
@@ -2664,6 +2714,14 @@ class NeoChatService:
         except Exception:
             return None
 
+    def _extraction_planned(self, message_id: int | None) -> dict[str, object]:
+        """What a reply is stored with. Only a turn with memory on is ever "scheduled":
+        that is what a later turn, in any chat, goes by when Neo stops before it ran."""
+
+        if not self.memory_enabled or self.memory_runtime is None:
+            return {"status": "disabled"}
+        return {"status": "scheduled", "source_message_id": str(message_id)}
+
     def _extract_after_response(
         self,
         prompt: str,
@@ -2674,16 +2732,14 @@ class NeoChatService:
         history: list[ChatMessage],
         transport: str,
     ) -> dict[str, object]:
-        # The reply was stored as "scheduled" before this decision, so a turn
-        # that is not extracted says so; otherwise it read "scheduled" forever.
+        # The reply was stored before this decision, so a turn that is not
+        # extracted says so; otherwise it read "scheduled" forever.
         if not self.memory_enabled or self.memory_runtime is None:
             return self._record_memory_extraction_not_run(
                 assistant_message_id, {"status": "disabled"}
             )
         try:
-            self._recover_orphaned_extractions(
-                chat_id, current=assistant_message_id, transport=transport
-            )
+            self._recover_orphaned_extractions(current=assistant_message_id, transport=transport)
         except Exception:  # noqa: BLE001 - recovery must never cost the turn its own
             _ROUTING_LOG.exception("memory_extraction_recovery_failed chat_id=%s", chat_id)
         if not turn_may_contain_memory(prompt):
@@ -2768,14 +2824,16 @@ class NeoChatService:
                 try:
                     result = self._extract_in_background(request, context, transport=transport)
                 except Preempted:
-                    # Shutting down before the engine was free. The reply still reads
-                    # "scheduled" (or a "recovering" claim that goes stale), which is
-                    # what lets a later turn pick it up again.
+                    # Shutting down before the engine was free, or no free memory for
+                    # the model. The reply still reads "scheduled" (or a "recovering"
+                    # claim, handed back here), which is what lets a later turn pick
+                    # it up again.
                     _ROUTING_LOG.info(
-                        "memory_extraction_deferred_at_shutdown chat_id=%s message_id=%s",
+                        "memory_extraction_deferred chat_id=%s message_id=%s",
                         chat_id,
                         message_id,
                     )
+                    _hand_back_extraction(database, assistant_message_id)
                     return
                 self._record_memory_extraction_result(
                     database,
@@ -2829,10 +2887,8 @@ class NeoChatService:
             daemon=True,
         ).start()
 
-    def _recover_orphaned_extractions(
-        self, chat_id: int, *, current: int, transport: str
-    ) -> int:
-        """Extract the replies a stopped process left marked "scheduled".
+    def _recover_orphaned_extractions(self, *, current: int, transport: str) -> int:
+        """Extract the replies a stopped process left marked "scheduled", in any chat.
 
         Each candidate is claimed by compare-and-swap on the stored metadata, so two
         turns can never both take it; its age, its source message and the number of
@@ -2848,12 +2904,18 @@ class NeoChatService:
         factory = sessionmaker(bind=database, autoflush=False, expire_on_commit=False, future=True)
         started = 0
         with factory() as session:
+            newest = session.scalar(select(func.max(ChatMessage.id))) or 0
             rows = session.execute(
                 select(ChatMessage)
                 .where(
-                    ChatMessage.chat_id == chat_id,
+                    ChatMessage.id > newest - _EXTRACTION_RECOVERY_SPAN,
                     ChatMessage.role == "assistant",
                     ChatMessage.id != current,
+                    ChatMessage.metadata_json.contains('"memory_extraction"'),
+                    or_(
+                        ChatMessage.metadata_json.contains('"scheduled"'),
+                        ChatMessage.metadata_json.contains('"recovering"'),
+                    ),
                 )
                 .order_by(ChatMessage.id.desc())
                 .limit(_EXTRACTION_RECOVERY_SCAN)
@@ -2861,6 +2923,7 @@ class NeoChatService:
             for message in reversed(rows):
                 if started >= _EXTRACTION_RECOVERY_PER_TURN:
                     break
+                chat_id = message.chat_id
                 original = message.metadata_json
                 state = _extraction_state(original)
                 if state is None or state.get("status") not in {"scheduled", "recovering"}:
@@ -2918,8 +2981,10 @@ class NeoChatService:
                     .order_by(ChatMessage.id.desc())
                     .limit(24)
                 ).scalars().all()[::-1]
+                chat = session.get(Chat, chat_id)
                 request = self._extraction_request(
                     source.content,
+                    project=chat.project if chat is not None else None,
                     chat_id=chat_id,
                     message_id=source.id,
                     history=history,
@@ -2955,50 +3020,77 @@ class NeoChatService:
         """Run post-turn extraction as background work on its model's engine.
 
         On a local engine it waits until nobody is waiting for that engine, and a
-        foreground call that starts meanwhile cancels it; it is then run again
-        from the start. Once it has been cancelled ``_EXTRACTION_MAX_PREEMPTIONS``
-        times and kept waiting for ``_EXTRACTION_MAX_DELAY_SECONDS`` it is no
-        longer cancellable, so continuous use delays a memory, never loses it.
-        Elsewhere it runs at once, as it always did. Writes are idempotent per
-        message, so a repeated run cannot save anything twice.
+        foreground call that starts meanwhile cancels it; it then goes on from the
+        last question the model answered. Once it has been cancelled
+        ``_EXTRACTION_MAX_PREEMPTIONS`` times and kept waiting for
+        ``_EXTRACTION_MAX_DELAY_SECONDS`` the question under way is no longer
+        cancellable, so continuous use delays a memory, never loses it. Elsewhere it
+        runs at once, as it always did. Writes are idempotent per message, so a
+        repeated run cannot save anything twice.
+
+        Raises ``Preempted``, leaving the job to a later turn, at shutdown and when the
+        built-in engine has had no free memory for the model all that time.
         """
 
+        from app.services.memory.extraction import ExtractionProgress, extraction_progress
         from app.services.performance import defers_background
         from app.services.provider_runtime import scheduler
 
         engine, model = _extraction_engine()
         defer = defers_background(engine, model) if engine else False
         preemptions = 0
+        answered = 0
         asked = time.monotonic()
-        while True:
-            token = None
-            try:
-                with scheduler.background(
-                    engine,
-                    kind="memory_extraction",
-                    defer=defer,
-                    preemptible=preemptions < _EXTRACTION_MAX_PREEMPTIONS
-                    or time.monotonic() - asked < _EXTRACTION_MAX_DELAY_SECONDS,
-                    priority=scheduler.PRIORITY_EXTRACTION,
-                ) as token:
-                    result = self.memory_runtime.extraction.process(
-                        request, context, transport=transport
+
+        def give_way() -> None:
+            # At least one question a run, so that constant use cannot starve it.
+            if defer and len(progress.replies) > answered and scheduler.foreground_live(engine):
+                raise scheduler.Preempted("someone is waiting for the engine")
+
+        progress = ExtractionProgress(before_call=give_way)
+        reset = extraction_progress.set(progress)
+        try:
+            while True:
+                token = None
+                answered = len(progress.replies)
+                waited = time.monotonic() - asked
+                try:
+                    with scheduler.background(
+                        engine,
+                        kind="memory_extraction",
+                        defer=defer,
+                        preemptible=preemptions < _EXTRACTION_MAX_PREEMPTIONS
+                        or waited < _EXTRACTION_MAX_DELAY_SECONDS,
+                        priority=scheduler.PRIORITY_EXTRACTION,
+                    ) as token:
+                        result = self.memory_runtime.extraction.process(
+                            request, context, transport=transport
+                        )
+                except scheduler.Preempted:
+                    if token is None:
+                        raise  # never started: shutting down
+                    if not token.cancelled:
+                        # It gave way between two questions, or its model does not fit in
+                        # free memory now.
+                        stuck = len(progress.replies) == answered
+                        if stuck and waited >= _EXTRACTION_MAX_DELAY_SECONDS:
+                            raise
+                        time.sleep(_EXTRACTION_RETRY_SECONDS if stuck else 0)
+                        continue
+                except Exception:
+                    if token is None or not token.cancelled:
+                        raise
+                if token.cancelled:
+                    preemptions += 1
+                    _ROUTING_LOG.info(
+                        "memory_extraction_preempted message_id=%s times=%s",
+                        request.message_id,
+                        preemptions,
                     )
-            except scheduler.Preempted:
-                raise
-            except Exception:
-                if token is None or not token.cancelled:
-                    raise
-                result = None
-            if token is not None and token.cancelled:
-                preemptions += 1
-                _ROUTING_LOG.info(
-                    "memory_extraction_preempted message_id=%s times=%s",
-                    request.message_id,
-                    preemptions,
-                )
-                continue
-            return result
+                    continue
+                return result
+        finally:
+            extraction_progress.reset(reset)
 
     @staticmethod
     def _forgetting_turn(message: ChatMessage) -> bool:
@@ -3246,6 +3338,7 @@ class NeoChatService:
                 database_identity=execution.database_identity,
                 flags=self.memory_runtime.settings,
                 settings=self.settings,
+                should_stop=foreground_live,
             )
         except Exception:
             _ROUTING_LOG.exception("memory_index_build_failed")
@@ -4974,6 +5067,19 @@ _WEATHER_PLACE_QUESTION = "Which place should I check the weather for?"
 #: nothing usable, so the user knows a search was tried.
 _SEARCH_FOUND_NOTHING_NOTE = "I also searched the web for this, but found no usable sources."
 
+#: How long an answer waits for the description of a picture its model cannot see.
+_PICTURE_WAIT_SECONDS = 120.0
+
+#: Added when pictures were attached and the model cannot see them.
+_ANSWERED_FROM_CAPTION_NOTE = (
+    "The chosen model can't see pictures, so this answer is based on Neo's written "
+    "description of yours."
+)
+_PICTURE_NOT_SEEN_NOTE = (
+    "The chosen model can't see pictures, and yours has no written description yet. "
+    "Choose a model that can see to ask about it."
+)
+
 #: The answer when a model returns nothing visible twice in a row.
 _EMPTY_ANSWER_REPLY = (
     "I couldn't produce an answer to that just now. Please try again, or rephrase the question."
@@ -5020,6 +5126,8 @@ _CITATION_REPAIR_REQUEST = (
 #: this often and kept waiting this long: then it runs to completion regardless.
 _EXTRACTION_MAX_PREEMPTIONS = 2
 _EXTRACTION_MAX_DELAY_SECONDS = 600.0
+#: How long it waits before asking again whether the model fits in free memory.
+_EXTRACTION_RETRY_SECONDS = 10.0
 
 #: (database, assistant message) pairs whose extraction this process has queued
 #: or is running. A reply still "scheduled" and not listed here was left by a
@@ -5034,9 +5142,11 @@ _EXTRACTION_RECOVERY_MAX_AGE = 24 * 3600
 _EXTRACTION_RECOVERY_ATTEMPTS = 3
 #: A recovery claim older than this was itself abandoned and may be taken again.
 _EXTRACTION_CLAIM_STALE_SECONDS = 30 * 60
-#: Recent replies a turn looks through, and how many it recovers at most.
+#: How far back a turn looks, the unfinished replies it considers, and how many it
+#: recovers at most. They run one at a time, when the engine is free.
+_EXTRACTION_RECOVERY_SPAN = 2000
 _EXTRACTION_RECOVERY_SCAN = 20
-_EXTRACTION_RECOVERY_PER_TURN = 2
+_EXTRACTION_RECOVERY_PER_TURN = 4
 
 
 def _extraction_state(metadata_json: str | None) -> dict | None:
@@ -5077,11 +5187,32 @@ def _swap_extraction_state(session, message_id: int, expected: str | None, state
     return result.rowcount == 1
 
 
-def _extraction_engine() -> tuple[str | None, str | None]:
-    """The Ollama server and model post-turn extraction calls, if it calls Ollama."""
+def _hand_back_extraction(database, message_id: int) -> None:
+    """Give up a recovery claim without counting it as an attempt: nothing was tried."""
 
+    factory = sessionmaker(bind=database, autoflush=False, expire_on_commit=False, future=True)
+    with factory() as session:
+        message = session.get(ChatMessage, message_id)
+        original = message.metadata_json if message is not None else None
+        state = _extraction_state(original)
+        if state is None or state.get("status") != "recovering":
+            return
+        _swap_extraction_state(
+            session, message_id, original,
+            {"status": "scheduled", "source_message_id": state.get("source_message_id"),
+             "attempts": max(0, int(state.get("attempts") or 0) - 1)},
+        )
+
+
+def _extraction_engine() -> tuple[str | None, str | None]:
+    """The local engine and model post-turn extraction calls, if it calls one."""
+
+    from app.services.memory.native_extraction import native_extraction_model
     from app.services.memory.settings import MemorySettings
 
+    native = native_extraction_model(get_settings())
+    if native is not None:
+        return NATIVE_ENGINE_KEY, native
     try:
         settings = MemorySettings.from_settings(get_settings())
     except Exception:  # noqa: BLE001 - an unusable config runs extraction undeferred

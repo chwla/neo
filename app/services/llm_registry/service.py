@@ -13,7 +13,13 @@ import requests
 from app.core.config import get_settings
 from app.services.llm import LLMConfig, LLMRegistry, ollama_supports_vision
 from app.services.llm_registry import key_policy, store
-from app.services.llm_registry.engines import NATIVE_ENGINE_KEY, engine_traits
+from app.services.llm_registry.engines import (
+    HOSTED_FALLBACK_ALLOWED,
+    NATIVE_ENGINE_KEY,
+    engine_traits,
+    hosted_fallback_allowed,
+    runs_on_this_machine,
+)
 from app.services.llm_registry.types import (
     ModelCreate,
     ModelUpdate,
@@ -34,6 +40,9 @@ NATIVE_PROVIDER_ID = "native-default"
 #: The routes the composer's model picker binds. Both chat and agent runs are
 #: started from the same dropdown, so a selection has to move both.
 PICKER_ROUTES = ("chat", "agent")
+
+#: Where a route points when nobody chose: as Neo set it up, or along with the chat model.
+_UNCHOSEN = {"default", "route_backfill", "follows_chat"}
 
 DEFAULT_ROUTES = (
     "chat",
@@ -62,6 +71,8 @@ class LLMRegistryService:
         #: Native models this service instance added to the registry, so a discovery
         #: reports a model that the sync at start-up already picked up.
         self._native_added: list[str] = []
+        #: Routes the last selection or sync moved along with the chat model.
+        self.moved_routes: list[dict[str, str]] = []
         if initialize:
             store.initialize_llm_registry_tables()
             self.ensure_defaults()
@@ -199,6 +210,7 @@ class LLMRegistryService:
         for model_id, entry in entries.items():
             row = rows.get(model_id)
             if row is not None:
+                self._refresh_native_row(row, entry)
                 if not row.get("enabled") and (row.get("metadata") or {}).get("store_missing"):
                     metadata = {**(row.get("metadata") or {}), "store_missing": False}
                     self.update_model(row["id"], ModelUpdate(enabled=True, metadata=metadata))
@@ -231,7 +243,31 @@ class LLMRegistryService:
                 self.update_model(row["id"], ModelUpdate(enabled=False, metadata=metadata))
         _NATIVE_SYNCED[key] = current
         self._native_added.extend(added)
+        chat = self.get_route("chat")
+        if added and chat and chat["provider_id"] == provider["id"]:
+            # A model for memory search or pictures arrived after the chat model was chosen.
+            self._follow_chat(provider, self.get_model(chat["model_id"]))
         return added
+
+    def _refresh_native_row(self, row: dict[str, Any], entry: dict[str, Any]) -> None:
+        """Bring a model's record up to date when its file changed under the same name."""
+
+        metadata = row.get("metadata") or {}
+        if metadata.get("sha256") == entry["file"]["sha256"]:
+            return
+        capabilities = dict(entry.get("capabilities") or {})
+        self.update_model(
+            row["id"],
+            ModelUpdate(
+                context_window=entry.get("context_length"),
+                supports_tools=capabilities.get("tools") == "verified",
+                supports_vision=bool(entry.get("mmproj")),
+                capabilities=capabilities,
+                metadata={**metadata, "sha256": entry["file"]["sha256"],
+                          "architecture": entry.get("architecture"),
+                          "verified_source": bool(entry.get("verified_source"))},
+            ),
+        )
 
     def _autodiscover_once(self) -> None:
         """Register whatever the local Ollama already serves, once per provider.
@@ -769,10 +805,71 @@ class LLMRegistryService:
                 RouteUpdate(
                     provider_id=provider["id"],
                     model_id=model["id"],
-                    metadata={"source": "picker_selection"},
+                    metadata={"source": "picker_selection", **self._kept_consent(route_name)},
                 ),
             )
+        self.moved_routes = []
+        self._follow_chat(provider, model)
         return True
+
+    def _kept_consent(self, route_name: str) -> dict[str, bool]:
+        """A hosted fallback allowed for a model on this machine stays allowed for another."""
+
+        route = self.get_route(route_name) or {}
+        provider = self.get_provider(route.get("provider_id") or "")
+        model = self.get_model(route.get("model_id") or "")
+        if not provider or not model or not runs_on_this_machine(provider, model):
+            return {}
+        return {HOSTED_FALLBACK_ALLOWED: True} if hosted_fallback_allowed(route) else {}
+
+    def _follow_chat(self, provider: dict[str, Any], model: dict[str, Any] | None) -> None:
+        """Move the routes nobody has pointed anywhere along with the chat model.
+
+        A new profile's routes all point at Ollama. Someone who then chooses a model on
+        Neo's own engine may not have Ollama at all, and Research, code suggestions,
+        picture descriptions and memory search would go on calling it. From then on these
+        routes follow the model chosen for chat, as long as it runs on this machine:
+        choosing a hosted one for chat says nothing about what else may be sent out. A
+        route someone set is never touched, nor is a profile that stays with Ollama.
+        """
+
+        if model is None or not runs_on_this_machine(provider, model):
+            return
+        managed = engine_traits(provider).managed
+        for route in self.list_routes():
+            name, source = route["route_name"], (route.get("metadata") or {}).get("source")
+            if name in PICKER_ROUTES or source not in _UNCHOSEN:
+                continue
+            if not managed and source != "follows_chat":
+                continue
+            target: dict[str, Any] | None = model
+            capability = _ROUTE_CAPABILITY.get(name)
+            if capability and not model.get(capability):
+                current = self.get_model(route["model_id"]) or {}
+                if (
+                    current.get("provider_id") == NATIVE_PROVIDER_ID
+                    and current.get("enabled")
+                    and get_settings().native_runtime_enabled
+                ):
+                    continue  # it works, and another embedding model means re-indexing
+                target = next(
+                    (m for m in self.list_models(provider["id"])
+                     if m.get(capability) and m.get("enabled")),
+                    None,
+                )
+            if target is None or target["id"] == route["model_id"]:
+                continue
+            self.update_route(
+                name,
+                RouteUpdate(
+                    provider_id=target["provider_id"],
+                    model_id=target["id"],
+                    metadata={"source": "follows_chat"},
+                ),
+            )
+            self.moved_routes.append(
+                {"route": name, "model": str(target.get("display_name") or target["model_name"])}
+            )
 
     def picker_route_target(
         self, model_name: str, base_url: str | None

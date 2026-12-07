@@ -192,6 +192,7 @@ def import_model(
             "verified_source": False,
             "origin_name": model_path.name,
             "architecture": copied.architecture,
+            "embedding_length": copied.embedding_length,
             "context_length": copied.context_length,
             "kind": "embedding" if copied.is_embedding else "chat",
             "has_chat_template": copied.has_chat_template,

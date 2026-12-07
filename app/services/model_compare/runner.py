@@ -11,7 +11,9 @@ for the same machine.
 Local models are capped at two at a time. Ollama evicts a model when too many are
 resident, and an evicted model reloads from disk on its next task -- so a third parallel
 local model does not make the run faster, it makes every task in it pay a cold load.
-Models reached over the network have no such ceiling and are not counted against it.
+Models on Neo's own engine go one at a time, each with the machine to itself, so none is
+unloaded halfway or timed against another. Models reached over the network have no such
+ceiling and are not counted against it.
 
 Every model is warmed before anything is timed. The first call to a model that is not
 resident spends seconds loading weights, which has nothing to do with how fast it
@@ -36,12 +38,21 @@ import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 
 import requests
 
 from app.core.config import get_settings
-from app.services.llm import LLMConfig, LLMMessage, OllamaClient, OpenAICompatibleClient
+from app.services.llm import (
+    GenerationCancelled,
+    LLMConfig,
+    LLMMessage,
+    OllamaClient,
+    OpenAICompatibleClient,
+)
+from app.services.llm_registry.engines import NATIVE_ENGINE_KEY, engine_traits
+from app.services.llm_registry.providers import ProviderConfigurationError
 from app.services.model_compare.grading import grade
 from app.services.model_compare.types import (
     Comparison,
@@ -53,12 +64,18 @@ from app.services.model_compare.types import (
     TaskOutcome,
     now,
 )
+from app.services.native_runtime.client import NativeClient
+from app.services.provider_runtime import scheduler
+from app.services.provider_runtime.errors import OutOfMemoryError
 
 _LOG = logging.getLogger(__name__)
 
 #: How many local models may generate at once. Two is what fits alongside each other on
 #: an ordinary machine; a third mostly buys reloads. See the module docstring.
 MAX_LOCAL_PARALLEL = 2
+
+#: Held by the model on Neo's own engine whose turn it is.
+_native_turn = threading.Lock()
 
 #: A ceiling for models reached over the network, where the limit is politeness to the
 #: far end rather than memory on this machine.
@@ -123,7 +140,7 @@ def contender_from_config(config: LLMConfig, *, version: str = "") -> Contender:
         provider=config.provider,
         model=config.model,
         base_url=config.base_url,
-        local=is_local(config.base_url),
+        local=on_this_machine(config),
         version=version,
         config_name=config.name,
     )
@@ -136,6 +153,36 @@ _LOCAL_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0", "::1", "host.docker.interna
 def is_local(base_url: str) -> bool:
     lowered = (base_url or "").lower()
     return any(host in lowered for host in _LOCAL_HOSTS)
+
+
+def on_this_machine(config: LLMConfig) -> bool:
+    return engine_traits(config.provider).managed or is_local(config.base_url)
+
+
+def stoppable(config: LLMConfig, stop: threading.Event | None) -> dict[str, Any]:
+    """Lets Cancel end a call to Neo's own engine at once, rather than after its answer."""
+
+    if stop is None or not engine_traits(config.provider).managed:
+        return {}
+    return {"should_stop": stop.is_set}
+
+
+@contextmanager
+def in_turn(provider: str, stop: threading.Event) -> Iterator[None]:
+    """The whole machine for one model on Neo's own engine; others run as they always did."""
+
+    if not engine_traits(provider).managed:
+        yield
+        return
+    while not _native_turn.acquire(timeout=0.2):
+        if stop.is_set():
+            yield  # the caller sees the flag and starts nothing
+            return
+    try:
+        with scheduler.foreground(NATIVE_ENGINE_KEY):
+            yield
+    finally:
+        _native_turn.release()
 
 
 def resident_models(base_url: str) -> set[str]:
@@ -180,6 +227,13 @@ def build_client(config: LLMConfig, *, max_tokens: int, timeout: int, allow_thin
         "timeout": timeout,
         "num_predict": max_tokens,
     }
+    if engine_traits(config.provider).managed:
+        if not get_settings().native_runtime_enabled:
+            raise ProviderConfigurationError("The built-in engine is turned off.")
+        return NativeClient(
+            config.model, timeout=timeout, num_predict=max_tokens,
+            disable_thinking=not allow_thinking,
+        )
     if config.provider == "ollama":
         return OllamaClient(
             **common,
@@ -209,7 +263,14 @@ def warm(
         config, max_tokens=4, timeout=WARMUP_DEADLINE_SECONDS, allow_thinking=allow_thinking
     )
     try:
-        client.chat_with_metadata([LLMMessage(role="user", content=WARMUP_PROMPT)], temperature=0)
+        client.chat_with_metadata(
+            [LLMMessage(role="user", content=WARMUP_PROMPT)], temperature=0,
+            **stoppable(config, stop),
+        )
+    except GenerationCancelled:
+        return False, 0, "Cancelled."
+    except (OutOfMemoryError, ProviderConfigurationError) as exc:
+        return False, 0, str(exc)
     except requests.Timeout:
         return False, 0, "This model took too long to start up."
     except requests.ConnectionError:
@@ -248,6 +309,7 @@ def run_task(
     settings: GenerationSettings | None = None,
     *,
     deterministic: bool = True,
+    stop: threading.Event | None = None,
 ) -> TaskOutcome:
     """Ask one model one question and grade what comes back.
 
@@ -279,7 +341,8 @@ def run_task(
     done: dict[str, Any] = {}
     try:
         for event in client.chat_stream(
-            messages, temperature=settings.temperature, num_predict=max_tokens
+            messages, temperature=settings.temperature, num_predict=max_tokens,
+            **stoppable(config, stop),
         ):
             kind = event.get("type")
             if kind in {"chunk", "thinking"} and first_token is None:
@@ -290,6 +353,8 @@ def run_task(
                 reasoning.append(str(event.get("content") or ""))
             elif kind == "done":
                 done = event
+    except GenerationCancelled:
+        return _failed(contender.id, task.id, "cancelled", started, "Cancelled.", started_at=stamp)
     except requests.Timeout:
         return _failed(
             contender.id,
@@ -398,9 +463,12 @@ def workers(contenders: list[Contender]) -> int:
     than being held to the local ceiling.
     """
 
-    local = sum(1 for item in contenders if item.local)
-    remote = len(contenders) - local
-    return max(1, min(local, MAX_LOCAL_PARALLEL) + min(remote, MAX_REMOTE_PARALLEL))
+    native = sum(1 for item in contenders if engine_traits(item.provider).managed)
+    local = sum(1 for item in contenders if item.local) - native
+    remote = len(contenders) - local - native
+    return max(
+        1, min(native, 1) + min(local, MAX_LOCAL_PARALLEL) + min(remote, MAX_REMOTE_PARALLEL)
+    )
 
 
 #: What a mid-sized local model generates at, per second. Deliberately low: the figure
@@ -612,7 +680,8 @@ def run(
                     }
                 )
                 outcome = run_task(
-                    llm, contender, task, config.generation, deterministic=config.deterministic
+                    llm, contender, task, config.generation, deterministic=config.deterministic,
+                    **({"stop": stop} if engine_traits(llm.provider).managed else {}),
                 )
                 comparison.outcomes.append(outcome)
                 inbox.put({"type": "result", **outcome.as_dict()})
@@ -631,6 +700,10 @@ def run(
                 }
             )
 
+    def when_free(llm: LLMConfig, contender: Contender) -> None:
+        with in_turn(contender.provider, stop):
+            work(llm, contender)
+
     pool = ThreadPoolExecutor(max_workers=workers(contenders), thread_name_prefix="compare")
     try:
         # The work is started before the first event is yielded, for two reasons. It
@@ -643,7 +716,7 @@ def run(
         # without it the thread resolves the base database, and a guest's run is not
         # seen as a guest's when its key policy is checked.
         futures = [
-            pool.submit(contextvars.copy_context().run, work, llm, contender)
+            pool.submit(contextvars.copy_context().run, when_free, llm, contender)
             for llm, contender in pairs
         ]
 

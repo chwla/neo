@@ -49,6 +49,33 @@ def _loopback_session() -> requests.Session:
 _SESSION_LOCAL = _loopback_session()
 
 
+#: What a model that cannot leave out its reasoning may spend on it before an answer that
+#: was asked for without any: in words, and in JSON. Never nothing. With none, GPT-OSS 20B
+#: found 2 of 10 facts to remember and LFM2.5 8B made up 5; with 64 tokens both found all
+#: 10, and more only took longer.
+SHORT_REASONING_TOKENS = 256
+STRUCTURED_REASONING_TOKENS = 64
+
+
+def thinking_off(
+    entry: dict[str, Any], output_tokens: int, *, structured: bool = False
+) -> dict[str, Any]:
+    """Request fields that ask for an answer of ``output_tokens`` without reasoning first.
+
+    Templates that can leave reasoning out read ``enable_thinking``; the rest ignore it.
+    A few models always reason, and would spend a short answer's whole budget on it, so
+    the engine ends their reasoning after a little.
+    """
+
+    budget = STRUCTURED_REASONING_TOKENS if structured else SHORT_REASONING_TOKENS
+    always = (entry.get("capabilities") or {}).get("thinking") == "always"
+    return {
+        "max_tokens": output_tokens + (budget if always else 0),
+        "chat_template_kwargs": {"enable_thinking": False},
+        "thinking_budget_tokens": budget,
+    }
+
+
 def _as_provider_error(exc: EngineError) -> Exception:
     """An engine failure in the shape the runtime's error categories understand."""
 
@@ -81,8 +108,9 @@ class NativeClient(OpenAICompatibleClient):
                          num_predict=num_predict, api_key=None)
         self.num_ctx = num_ctx
         self.disable_thinking = disable_thinking
-        #: What the model's publisher recommends, where Neo does not choose per task.
-        self._sampling: dict[str, Any] = {}
+        #: The model's store entry and whether this call's answer has to fit a schema.
+        self._model_entry: dict[str, Any] = {}
+        self._structured = False
         self._send: Callable[..., requests.Response] = _SESSION_LOCAL.post
 
     # -- binding to an instance -----------------------------------------------------
@@ -99,7 +127,7 @@ class NativeClient(OpenAICompatibleClient):
         ok, why = store.check_files(entry)
         if not ok:
             raise ProviderConfigurationError(f"The model {self.model} cannot be used: {why}.")
-        self._sampling = dict(entry.get("sampling") or {})
+        self._model_entry = entry
         return entry
 
     @contextmanager
@@ -163,12 +191,25 @@ class NativeClient(OpenAICompatibleClient):
         """One request to the model's instance; yields the launch time it has to report.
 
         Stopping ends it at any moment: while the instance starts, while it reads the
-        prompt and while it answers, streamed or not.
+        prompt and while it answers, streamed or not. So does a message someone sends,
+        when this is background work.
         """
+
+        from app.services.provider_runtime.scheduler import current_token
+
+        token = current_token.get()
 
         def check() -> None:
             if should_stop is not None and should_stop():
                 raise GenerationCancelled("the model call was cancelled")
+            if token is not None:
+                token.raise_if_cancelled()
+
+        def stopped() -> bool:
+            return bool(
+                (should_stop is not None and should_stop())
+                or (token is not None and token.cancelled)
+            )
 
         check()
         with (
@@ -176,7 +217,9 @@ class NativeClient(OpenAICompatibleClient):
             # Its own connection, so stopping can never close one that another call has
             # since taken from the shared pool.
             stoppable_http.mount(_loopback_session()) as session,
-            stoppable_http.watching(should_stop) as watch,
+            stoppable_http.watching(
+                stopped if should_stop is not None or token is not None else None
+            ) as watch,
         ):
             check()
             if watch is not None:
@@ -193,11 +236,15 @@ class NativeClient(OpenAICompatibleClient):
 
     def _payload(self, messages, temperature, num_predict, stream, tools=None) -> dict[str, Any]:
         payload = super()._payload(messages, temperature, num_predict, stream, tools)
-        payload = {**self._sampling, **payload, "cache_prompt": True}
+        # What the model's publisher recommends, where Neo does not choose per task.
+        sampling = self._model_entry.get("sampling") or {}
+        payload = {**sampling, **payload, "cache_prompt": True}
         if self.disable_thinking:
-            # Read by templates that can reason (Qwen 3, DeepSeek-R1 distills...); ignored
-            # by the rest. Measured on the pinned build in neo-tests' P0 spike.
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            payload.update(
+                thinking_off(
+                    self._model_entry, payload["max_tokens"], structured=self._structured
+                )
+            )
         return payload
 
     # -- calls ------------------------------------------------------------------------
@@ -207,10 +254,9 @@ class NativeClient(OpenAICompatibleClient):
             self._entry()
         except Exception:  # noqa: BLE001
             return False
-        from app.services.native_runtime.installer import active_runtime
+        from app.services.native_runtime.service import engine_state
 
-        runtime = active_runtime()
-        return runtime is not None and (runtime.verified or not runtime.install_id)
+        return engine_state() == "ready"
 
     def model_is_installed(self) -> bool:
         try:
@@ -234,6 +280,7 @@ class NativeClient(OpenAICompatibleClient):
         json_schema: dict[str, Any] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> LLMChatResult:
+        self._structured = bool(json_schema or tools)
         for attempt in range(2):
             try:
                 with self._call(should_stop) as load_ms:
@@ -255,7 +302,7 @@ class NativeClient(OpenAICompatibleClient):
         num_predict: int | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        started = False
+        started = self._structured = False
         for attempt in range(2):
             try:
                 with self._call(should_stop) as load_ms:
@@ -306,9 +353,9 @@ class NativeClient(OpenAICompatibleClient):
 
         from app.services.provider_runtime.scheduler import Preempted
 
-        body = self._payload(messages, 0.0, 1, stream=False)
         sock = None
         with self._running() as instance:
+            body = {**self._payload(messages, 0.0, 1, stream=False), "max_tokens": 1}
             load_ms = self._load_ms(instance)
             connection = http.client.HTTPConnection("127.0.0.1", instance.port,
                                                     timeout=timeout or self.timeout)

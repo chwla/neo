@@ -16,6 +16,8 @@ from app.models.memory import (
     MemoryDerivedState,
     MemoryOutbox,
     MemoryOutboxDelivery,
+    MemoryRecord,
+    MemoryVectorPoint,
 )
 from app.repositories.memory import MemoryRepository
 from app.services.embeddings import EmbeddingValidationError
@@ -32,6 +34,8 @@ from app.services.memory.index_contracts import (
 )
 from app.services.memory.indexes import DerivedDocumentBuilder
 
+#: Failures that say a memory cannot be embedded, not that the embedding model is away.
+_NOT_EMBEDDABLE = {"embedding_invalid_input", "embedding_invalid_response"}
 _TERMINAL = {
     DerivedTargetState.CURRENT.value,
     DerivedTargetState.DELETED.value,
@@ -360,6 +364,136 @@ class MemoryOutboxProcessor:
                     .values(state="pending", next_retry_at=None, last_error=None)
                 )
             return bool(result.rowcount)
+
+    def refresh_vectors(
+        self, *, limit: int, should_stop: Callable[[], bool] = lambda: False
+    ) -> int:
+        """Embed up to ``limit`` memories that have no vector from this embedding model.
+
+        These are memories saved while no embedding model was available, and all of them
+        after a change of model. Canonical records are only read. Returns how many were
+        dealt with, so fewer than ``limit`` means none are left (or it had to stop).
+        """
+
+        provider = self.embedding_provider
+        if provider is None or self.vector_index is None:
+            return 0
+        now = self.clock()
+        current = (
+            select(MemoryVectorPoint.memory_id)
+            .where(
+                MemoryVectorPoint.owner_id == self.owner_id,
+                MemoryVectorPoint.provider == provider.provider_name,
+                MemoryVectorPoint.model == provider.model_name,
+                MemoryVectorPoint.provider_version == provider.provider_version,
+                MemoryVectorPoint.dimension == provider.dimension,
+            )
+        )
+        settled = select(MemoryDerivedState.memory_id).where(
+            MemoryDerivedState.owner_id == self.owner_id,
+            MemoryDerivedState.target == DerivedTarget.VECTOR.value,
+            MemoryDerivedState.state == DerivedTargetState.NOT_APPLICABLE.value,
+            MemoryDerivedState.memory_id == MemoryRecord.id,
+            MemoryDerivedState.canonical_revision == MemoryRecord.revision,
+            or_(
+                MemoryDerivedState.provider.is_(None),  # never indexed, whatever the model
+                and_(  # this model could not embed it
+                    MemoryDerivedState.provider == provider.provider_name,
+                    MemoryDerivedState.model == provider.model_name,
+                    MemoryDerivedState.provider_version == provider.provider_version,
+                ),
+            ),
+        )
+        with self._sessions() as session:
+            MemoryRepository(
+                session, owner_id=self.owner_id, database_identity=self.database_identity
+            )
+            memory_ids = list(
+                session.scalars(
+                    select(MemoryRecord.id)
+                    .where(
+                        MemoryRecord.owner_id == self.owner_id,
+                        MemoryRecord.status == MemoryLifecycleState.ACTIVE.value,
+                        or_(MemoryRecord.expires_at.is_(None), MemoryRecord.expires_at > now),
+                        MemoryRecord.id.not_in(current),
+                        ~settled.exists(),
+                    )
+                    .order_by(MemoryRecord.id)
+                    .limit(limit)
+                )
+            )
+        done = 0
+        for memory_id in memory_ids:
+            if should_stop() or not self._refresh_vector(memory_id):
+                break
+            done += 1
+        return done
+
+    def _refresh_vector(self, memory_id: str) -> bool:
+        """Embed one memory; False when the embedding model stopped answering."""
+
+        document, revision = self._vector_document(memory_id)
+        if document is None:
+            if revision is not None:
+                self._set_derived_state(
+                    memory_id, DerivedTarget.VECTOR, DerivedTargetState.NOT_APPLICABLE,
+                    content_hash=None, revision=revision,
+                )
+            return True
+        embedding_document = self.document_builder.build_embedding(document)
+        try:
+            vector = self.embedding_provider.embed(embedding_document.text)
+        except EmbeddingValidationError as exc:
+            if exc.code not in _NOT_EMBEDDABLE:
+                return False
+            self._set_derived_state(
+                memory_id, DerivedTarget.VECTOR, DerivedTargetState.NOT_APPLICABLE,
+                content_hash=None, revision=revision, provider=self.embedding_provider,
+            )
+            return True
+        latest, _revision = self._vector_document(memory_id)
+        if latest is None or latest.content_hash != document.content_hash:
+            return True  # changed or removed meanwhile; its own event indexes what it is now
+        self.vector_index.upsert(
+            document, vector, self.embedding_provider, embedding_document=embedding_document
+        )
+        self._set_derived_state(
+            memory_id, DerivedTarget.VECTOR, DerivedTargetState.CURRENT,
+            content_hash=document.content_hash, revision=revision,
+            provider=self.embedding_provider,
+        )
+        self._settle_dead_letters(memory_id)
+        return True
+
+    def _vector_document(self, memory_id: str):
+        with self._sessions() as session:
+            repository = MemoryRepository(
+                session, owner_id=self.owner_id, database_identity=self.database_identity
+            )
+            record = repository.get_record(memory_id, statuses=(MemoryLifecycleState.ACTIVE,))
+            if record is None:
+                return None, None
+            return self.document_builder.build(record, now=self.clock()), record.revision
+
+    def _settle_dead_letters(self, memory_id: str) -> None:
+        """Vector work that was given up on while the embedding model was away is now done."""
+
+        now = self.clock()
+        with self._sessions.begin() as session:
+            for delivery in session.scalars(
+                select(MemoryOutboxDelivery)
+                .join(MemoryOutbox, MemoryOutbox.id == MemoryOutboxDelivery.event_id)
+                .where(
+                    MemoryOutboxDelivery.owner_id == self.owner_id,
+                    MemoryOutboxDelivery.target == DerivedTarget.VECTOR.value,
+                    MemoryOutboxDelivery.state == DerivedTargetState.DEAD_LETTER.value,
+                    MemoryOutbox.memory_id == memory_id,
+                )
+            ).all():
+                delivery.state = DerivedTargetState.CURRENT.value
+                delivery.completed_at = now
+                session.flush()
+                self._refresh_event_state(session, delivery.event_id, now)
 
     def schedule_repair(self, request) -> None:
         """Queue an idempotent derived repair without mutating canonical state."""

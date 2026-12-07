@@ -181,6 +181,7 @@ class GallerySearch:
                 from app.services.gallery.vectors import GalleryVectorIndex
 
                 index = GalleryVectorIndex()
+                index.refresh_in_background()
             return index.search(query, limit=limit)
         except Exception:
             # No embedder, no vectors, no problem: lexical still answers.

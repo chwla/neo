@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import logging
 import math
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 import requests
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
+from app.services.llm_registry.engines import engine_traits
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.usage import record_call, safe_error
+
+_LOG = logging.getLogger("neo.embeddings")
 
 
 class EmbeddingProvider(Protocol):
@@ -122,6 +126,37 @@ class ValidatedMemoryEmbeddingProvider:
         self.cooldown_until = self.clock() + self.cooldown_seconds
 
 
+def route_embedder(
+    *, timeout: float | None = None, recorded: bool = True
+) -> EmbeddingProvider | None:
+    """The provider for Neo's embedding route, read from the registry once.
+
+    Only engines on this machine embed: what is embedded is memories, image captions and
+    pages being researched. A route pointed at a hosted provider has no embedder.
+    ``recorded`` calls appear in the route's usage.
+    """
+
+    service = LLMRegistryService(initialize=False)
+    route = service.resolve("embedding")
+    provider = service.get_provider(route["provider_id"])
+    model = service.get_model(route["model_id"])
+    if not provider or not model or not provider["enabled"] or not model["enabled"]:
+        return None
+    traits = engine_traits(provider)
+    if not traits.local:
+        return None
+    timeout = timeout or get_settings().embedding_timeout_seconds
+    if traits.managed:
+        from app.services.native_runtime.embeddings import NativeEmbeddingProvider
+
+        inner: EmbeddingProvider = NativeEmbeddingProvider(model["model_name"], timeout=timeout)
+    else:
+        inner = OllamaEmbeddingProvider(
+            model_name=model["model_name"], base_url=provider["base_url"], timeout=timeout
+        )
+    return _RecordedEmbedder(inner, provider, model) if recorded else inner
+
+
 def configured_embedder() -> EmbeddingProvider | None:
     """The embedding provider on Neo's configured embedding route, or None if unusable.
 
@@ -129,10 +164,91 @@ def configured_embedder() -> EmbeddingProvider | None:
     provider class, so repointing the embedding route is all it takes to change it.
     """
     try:
-        provider = OllamaEmbeddingProvider()
-        return provider if provider.health() else None
+        provider = route_embedder()
+        return provider if provider is not None and provider.health() else None
     except Exception:
         return None
+
+
+def memory_embedder(
+    settings: Settings, *, timeout: float
+) -> ValidatedMemoryEmbeddingProvider | None:
+    """What memories are embedded with, or None when memory embeddings are turned off.
+
+    Neo's own engine when the embedding route is on it, identified by the model file's
+    fingerprint. Otherwise the Ollama model named in the memory settings, as before, so
+    vectors already stored with it stay valid.
+    """
+
+    if settings.memory_embedding_provider != "ollama":
+        return None
+    raw: EmbeddingProvider | None = None
+    try:
+        # Not recorded: this runs while the turn's own transaction is open.
+        raw = route_embedder(timeout=timeout, recorded=False)
+    except Exception:  # noqa: BLE001 - no registry or no route: the memory settings decide
+        raw = None
+    if raw is None or not engine_traits(raw.provider_name).managed:
+        raw = OllamaEmbeddingProvider(
+            model_name=settings.memory_embedding_model,
+            base_url=settings.ollama_url,
+            timeout=timeout,
+        )
+    return validated(raw, settings)
+
+
+def validated(provider: EmbeddingProvider, settings: Settings) -> ValidatedMemoryEmbeddingProvider:
+    """``provider`` with the identity its vectors are stored under."""
+
+    return ValidatedMemoryEmbeddingProvider(
+        provider,
+        dimension=getattr(provider, "dimension", None) or settings.memory_embedding_dimension,
+        provider_version=getattr(provider, "provider_version", None)
+        or settings.memory_embedding_version,
+        cooldown_seconds=settings.memory_provider_cooldown_seconds,
+    )
+
+
+class _RecordedEmbedder:
+    """An embedder whose calls appear in the embedding route's usage record."""
+
+    def __init__(
+        self, inner: EmbeddingProvider, provider: dict[str, Any], model: dict[str, Any]
+    ) -> None:
+        self._inner, self._provider, self._model = inner, provider, model
+        self.provider_name, self.model_name = inner.provider_name, inner.model_name
+        self.provider_version = getattr(inner, "provider_version", None)
+        self.dimension = getattr(inner, "dimension", None)
+
+    def health(self) -> bool:
+        return bool(self._inner.health())
+
+    def embed(self, text: str) -> list[float]:
+        started = time.perf_counter()
+        error: str | None = None
+        try:
+            return self._inner.embed(text)
+        except Exception as exc:
+            error = safe_error(exc, self._provider)
+            raise
+        finally:
+            try:
+                record_call(
+                    route_name="embedding",
+                    provider_id=self._provider["id"],
+                    model_id=self._model["id"],
+                    status="failed" if error else "success",
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    error=error,
+                )
+            except Exception:  # noqa: BLE001 - the vector is good without its usage row
+                _LOG.debug("embedding_usage_not_recorded", exc_info=True)
+
+
+def _tagged(name: str) -> str:
+    """An Ollama model name with the tag it implies."""
+
+    return name if ":" in name else f"{name}:latest"
 
 
 class OllamaEmbeddingProvider:
@@ -142,70 +258,32 @@ class OllamaEmbeddingProvider:
         self,
         model_name: str | None = None,
         base_url: str | None = None,
-        timeout: int | None = None,
+        timeout: float | None = None,
     ) -> None:
         settings = get_settings()
-        self._use_registry = model_name is None and base_url is None and timeout is None
         self.model_name = model_name or settings.embedding_model
         self.base_url = (base_url or settings.ollama_url).rstrip("/")
         self.timeout = timeout or settings.embedding_timeout_seconds
 
     def embed(self, text: str) -> list[float]:
-        provider = model = None
-        if self._use_registry:
-            service = LLMRegistryService()
-            route = service.resolve("embedding")
-            provider, model = (
-                service.get_provider(route["provider_id"]),
-                service.get_model(route["model_id"]),
-            )
-            if not provider or not model or provider["provider_type"] != "ollama":
-                raise RuntimeError("Embedding route requires an enabled Ollama provider/model.")
-            if not provider["enabled"] or not model["enabled"]:
-                raise RuntimeError("Embedding route provider/model is disabled.")
-            self.provider_name = provider["provider_type"]
-            self.model_name = model["model_name"]
-            self.base_url = provider["base_url"].rstrip("/")
-            self.timeout = provider["timeout_seconds"]
-        started = time.perf_counter()
-        try:
-            response = requests.post(
-                f"{self.base_url}/api/embeddings",
-                json={
-                    "model": self.model_name,
-                    "prompt": text,
-                    # The chat client's keep-alive, not Ollama's 5-minute default:
-                    # every turn embeds its prompt for recall, so an evicted
-                    # embedding model made the first message after a pause pay
-                    # its load.
-                    "keep_alive": get_settings().ollama_keep_alive,
-                },
-                timeout=self.timeout,
-            )
-            response.raise_for_status()
-            embedding = response.json().get("embedding")
-            if not isinstance(embedding, list) or not embedding:
-                raise RuntimeError("Ollama embedding response did not include a vector.")
-            if provider and model:
-                record_call(
-                    route_name="embedding",
-                    provider_id=provider["id"],
-                    model_id=model["id"],
-                    status="success",
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                )
-            return [float(value) for value in embedding]
-        except Exception as exc:
-            if provider and model:
-                record_call(
-                    route_name="embedding",
-                    provider_id=provider["id"],
-                    model_id=model["id"],
-                    status="failed",
-                    latency_ms=int((time.perf_counter() - started) * 1000),
-                    error=safe_error(exc, provider),
-                )
-            raise
+        response = requests.post(
+            f"{self.base_url}/api/embeddings",
+            json={
+                "model": self.model_name,
+                "prompt": text,
+                # The chat client's keep-alive, not Ollama's 5-minute default:
+                # every turn embeds its prompt for recall, so an evicted
+                # embedding model made the first message after a pause pay
+                # its load.
+                "keep_alive": get_settings().ollama_keep_alive,
+            },
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        embedding = response.json().get("embedding")
+        if not isinstance(embedding, list) or not embedding:
+            raise RuntimeError("Ollama embedding response did not include a vector.")
+        return [float(value) for value in embedding]
 
     def health(self) -> bool:
         """Check the configured Ollama endpoint and exact model without exposing its response."""
@@ -221,10 +299,10 @@ class OllamaEmbeddingProvider:
             if not isinstance(models, list):
                 return False
             names = {
-                str(item.get("name") or item.get("model") or "").strip()
+                _tagged(str(item.get("name") or item.get("model") or "").strip())
                 for item in models
                 if isinstance(item, dict)
             }
-            return self.model_name in names
+            return _tagged(self.model_name) in names
         except (TypeError, ValueError, requests.RequestException):
             return False

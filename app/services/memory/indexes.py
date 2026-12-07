@@ -304,10 +304,15 @@ class SqliteMemoryFtsIndex:
 
 
 class SqliteMemoryVectorIndex:
-    """Local owner-keyed vector points; authorization still comes from canonical SQL."""
+    """Local owner-keyed vector points; authorization still comes from canonical SQL.
 
-    def __init__(self, engine: Engine) -> None:
+    With an ``identity`` (the embedding provider in use), only vectors it made are
+    searched: distances between two models' vectors mean nothing.
+    """
+
+    def __init__(self, engine: Engine, *, identity=None) -> None:
         self.engine = engine
+        self.identity = identity
         self._sessions = sessionmaker(bind=engine, expire_on_commit=False)
 
     def upsert(
@@ -374,6 +379,17 @@ class SqliteMemoryVectorIndex:
             session.delete(row)
             return True
 
+    def _comparable(self) -> tuple:
+        provider = self.identity
+        if provider is None:
+            return ()
+        return (
+            MemoryVectorPoint.provider == provider.provider_name,
+            MemoryVectorPoint.model == provider.model_name,
+            MemoryVectorPoint.provider_version == provider.provider_version,
+            MemoryVectorPoint.dimension == provider.dimension,
+        )
+
     def search(self, query_vector: Sequence[float], owner_id: str, limit: int):
         bounded_limit = min(max(1, int(limit)), 500)
         vector = [float(item) for item in query_vector]
@@ -382,7 +398,7 @@ class SqliteMemoryVectorIndex:
         with self._sessions() as session:
             rows = session.scalars(
                 select(MemoryVectorPoint)
-                .where(MemoryVectorPoint.owner_id == owner_id)
+                .where(MemoryVectorPoint.owner_id == owner_id, *self._comparable())
                 .order_by(MemoryVectorPoint.memory_id)
                 .execution_options(yield_per=100)
             )

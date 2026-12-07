@@ -151,12 +151,13 @@ def machine_hint(capability: ModelCapability) -> model_pace.ModelPace | None:
     give a rough speed -- enough to size the first run's time limit so it is not cut short.
     """
     # Only an engine on this machine may first have to load the model.
-    if not engine_traits(capability.provider).local:
+    traits = engine_traits(capability.provider)
+    if not traits.local:
         return None
     try:
         from app.services.local_models import probe, sizing
 
-        machine = probe.detect()
+        machine = probe.detect_native() if traits.managed else probe.detect()
         if machine.has_gpu and machine.accelerator != "cpu":
             return None
         match = re.search(r"(\d+(?:\.\d+)?)\s*b\b", capability.model.lower())

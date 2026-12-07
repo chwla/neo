@@ -265,13 +265,15 @@ class GalleryService:
         files_store.queue_collection([item["file_id"]], [thumbnail] if thumbnail else [])
         self.files.collect()
 
-    def request_description(self, item_id: str, *, force: bool = False) -> dict:
+    def request_description(
+        self, item_id: str, *, force: bool = False, requested: bool = False
+    ) -> dict:
         """Hand the item to the describer. Never blocks the caller."""
 
         self.get(item_id)
         from app.services.gallery.describe import schedule_description
 
-        schedule_description(item_id, force=force)
+        schedule_description(item_id, force=force, requested=requested)
         return self.get(item_id)
 
     # ----------------------------------------------------------------- private

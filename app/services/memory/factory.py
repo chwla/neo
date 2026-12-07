@@ -30,6 +30,10 @@ from app.services.memory.extraction import (
 )
 from app.services.memory.extraction_coordinator import MemoryExtractionCoordinator
 from app.services.memory.keyring_crypto import KeyringMemoryCrypto
+from app.services.memory.native_extraction import (
+    NativeExtractionProvider,
+    native_extraction_model,
+)
 from app.services.memory.runtime import build_semantic_duplicate_finder
 from app.services.memory.settings import MemorySettings
 from app.services.profile_accounts import (
@@ -367,6 +371,13 @@ def memory_crypto_for_profile(profile: dict) -> KeyringMemoryCrypto:
 
 
 def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider:
+    native = native_extraction_model(get_settings())
+    if native is not None:
+        return NativeExtractionProvider(
+            native,
+            connect_timeout_seconds=settings.extraction_connect_timeout_seconds,
+            response_timeout_seconds=settings.extraction_response_timeout_seconds,
+        )
     request_mode, capabilities = _resolve_ollama_request_mode(settings)
     return build_extraction_model_provider(
         settings.extraction_provider,

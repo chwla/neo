@@ -404,6 +404,7 @@ def command_status(client: NeoApiClient) -> dict[str, Any]:
         try:
             result["llm_providers"] = client.get("/api/llm/providers")
             result["llm_routes"] = client.get("/api/llm/routes")
+            result["features"] = client.get("/api/llm/features").get("features", [])
         except NotSignedIn:
             result["signed_in"] = False
             result["note"] = "The stored session has expired. Run `neo login`."

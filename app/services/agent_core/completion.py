@@ -39,6 +39,18 @@ _SYSTEM = (
     "and list what still needs doing in unmet_criteria."
 )
 
+#: The same answer as a shape, for engines that can hold a model to one.
+_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "complete": {"type": "boolean"},
+        "blocked": {"type": "boolean"},
+        "unmet_criteria": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "summary": {"type": "string"},
+    },
+    "required": ["complete", "blocked", "unmet_criteria", "summary"],
+}
+
 #: How many times a run may be told "you are not finished" before the loop gives
 #: up on nudging it. One is help; more is a loop the user pays for.
 MAX_ADJUDICATIONS = 1
@@ -115,6 +127,7 @@ class CompletionAdjudicator:
                 ],
                 temperature=0.0,
                 num_predict=400,
+                json_schema=_SCHEMA,
             )
             decoded = _decode(result.content)
         except Exception:

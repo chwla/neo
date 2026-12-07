@@ -65,6 +65,11 @@ def resolve_capability(route_name: str = "research") -> ModelCapability:
         if isinstance(value, int) and value > 0
     ]
     window = model.get("context_window")
+    if engine_traits(str(route.get("provider") or "")).managed:
+        from app.services.native_runtime.residency import usable_context
+
+        # What fits in memory here, not what the model was trained for.
+        window = usable_context(str(model.get("model_name") or "")) or window
     return ModelCapability(
         context_window=window
         if isinstance(window, int) and window > 0

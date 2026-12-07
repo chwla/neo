@@ -115,6 +115,35 @@ def runs_on_this_machine(provider: Mapping[str, Any], model: Mapping[str, Any]) 
     return is_local_engine(provider.get("base_url"))
 
 
+#: Kept on a route whose hosted fallback was allowed, when the model picker then moves it
+#: to another model on this machine.
+HOSTED_FALLBACK_ALLOWED = "allow_remote_fallback"
+
+
+def hosted_fallback_allowed(route: Mapping[str, Any]) -> bool:
+    """Whether someone chose this route's fallback with its first choice in view."""
+
+    metadata = route.get("metadata") or {}
+    return metadata.get("source") == "registry" or bool(metadata.get(HOSTED_FALLBACK_ALLOWED))
+
+
+def fallback_allowed(
+    route: Mapping[str, Any],
+    primary: tuple[Mapping[str, Any], Mapping[str, Any]],
+    fallback: tuple[Mapping[str, Any], Mapping[str, Any]],
+) -> bool:
+    """Whether a route's fallback may answer when its first choice could not.
+
+    Going from a model on this machine to a hosted one sends the conversation out, so it
+    takes a choice made for exactly that pair of places, not one left over from when the
+    first choice was hosted too.
+    """
+
+    if not runs_on_this_machine(*primary) or runs_on_this_machine(*fallback):
+        return True
+    return hosted_fallback_allowed(route)
+
+
 def is_native_key(base_url: str | None) -> bool:
     """Whether an engine address names Neo's own engine rather than a server."""
 

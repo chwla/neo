@@ -13,20 +13,28 @@ dependency and a rebuild story to save microseconds.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import heapq
+import logging
 import math
 import struct
+import threading
+from collections.abc import Callable
 
 import numpy as np
 
 from app.core.config import get_settings
-from app.services.embeddings import (
-    EmbeddingValidationError,
-    OllamaEmbeddingProvider,
-    ValidatedMemoryEmbeddingProvider,
-)
+from app.services.embeddings import EmbeddingValidationError, route_embedder, validated
 from app.services.gallery import store
+from app.services.provider_runtime.scheduler import foreground_live
+
+_LOG = logging.getLogger("neo.gallery.vectors")
+
+#: Profiles and embedding models whose old vectors were brought up to date since Neo started.
+_REFRESHED: set[tuple[str, str, str, str]] = set()
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_LIMIT = 500
 
 #: Embedding input is capped by the provider at 12k characters. A long OCR
 #: transcript is truncated rather than refused: the head of a screenshot's text
@@ -73,21 +81,33 @@ def content_hash(text: str) -> str:
 
 class GalleryVectorIndex:
     def __init__(self, provider=None) -> None:
-        settings = get_settings()
-        self.dimension = settings.memory_embedding_dimension
-        self._provider = provider or ValidatedMemoryEmbeddingProvider(
-            OllamaEmbeddingProvider(),
-            dimension=self.dimension,
-            provider_version=settings.memory_embedding_version,
-            cooldown_seconds=settings.memory_provider_cooldown_seconds,
+        if provider is None:
+            embedder = route_embedder()
+            if embedder is None:
+                raise LookupError("No embedding model on this computer is configured.")
+            provider = validated(embedder, get_settings())
+        self._provider = provider
+        self.dimension = provider.dimension
+        self._failed = False
+
+    def _made_by_provider(self, row: dict) -> bool:
+        """Whether the embedding model in use made a stored vector.
+
+        Distances between two models' vectors mean nothing, even at the same length.
+        """
+
+        return (row["provider"], row["model"], row["provider_version"]) == (
+            self._provider.provider_name,
+            self._provider.model_name,
+            self._provider.provider_version,
         )
 
     def index_item(self, item_id: str) -> bool:
         """Embed an item's words. Returns whether a vector was written.
 
-        Skips silently when the text has not changed since the last pass, so
-        editing a tag does not re-embed an unchanged caption, and re-enrolling a
-        photo costs nothing.
+        Skips silently when the text has not changed since the last pass by the
+        same embedding model, so editing a tag does not re-embed an unchanged
+        caption, and re-enrolling a photo costs nothing.
         """
 
         item = store.get_item(item_id)
@@ -98,13 +118,18 @@ class GalleryVectorIndex:
             return False
         digest = content_hash(text)
         existing = store.get_vector(item_id)
-        if existing and existing["content_hash"] == digest:
+        if (
+            existing
+            and existing["content_hash"] == digest
+            and self._made_by_provider(existing)
+        ):
             return False
         try:
             vector = self._provider.embed(text)
-        except EmbeddingValidationError:
+        except EmbeddingValidationError as exc:
             # The provider is down or the text is unusable. Lexical search still
-            # works, and the next describe or edit will retry.
+            # works, and the next describe, edit or ``refresh`` will retry.
+            self._failed = exc.code != "embedding_invalid_input"
             return False
         store.upsert_vector(
             {
@@ -143,9 +168,9 @@ class GalleryVectorIndex:
         scored: list[tuple[float, str]] = []
         for row in store.iter_vectors():
             dimension = int(row["dimension"])
-            if dimension != len(embedded):
+            if dimension != len(embedded) or not self._made_by_provider(row):
                 # A model change leaves old vectors behind. Skip rather than
-                # compare across spaces; the next index pass rewrites them.
+                # compare across spaces; ``refresh`` rewrites them.
                 continue
             try:
                 candidate = np.frombuffer(row["vector_blob"], dtype="<f4").astype(np.float64)
@@ -163,11 +188,45 @@ class GalleryVectorIndex:
                     heapq.heappop(scored)
         return {item_id: score for score, item_id in scored}
 
-    def reindex_all(self) -> int:
-        """Embed everything that has words and no current vector."""
+    def refresh(self, *, limit: int, should_stop: Callable[[], bool] = lambda: False) -> int:
+        """Embed up to ``limit`` items whose vector is missing or another model's.
+
+        Runs after a change of embedding model, and for what was added while no model
+        could be reached. Old vectors stay until they are replaced.
+        """
 
         written = 0
+        self._failed = not self._provider.health()
         for item in store.scan_items():
-            if self.index_item(item["id"]):
-                written += 1
+            if self._failed or written >= limit or should_stop():
+                break
+            written += self.index_item(item["id"])
         return written
+
+    def refresh_in_background(self) -> None:
+        """Run ``refresh`` once per start and embedding model, while nobody needs the machine."""
+
+        key = (
+            str(get_settings().database_url), self._provider.provider_name,
+            self._provider.model_name, self._provider.provider_version,
+        )
+        with _REFRESH_LOCK:
+            if key in _REFRESHED:
+                return
+            _REFRESHED.add(key)
+
+        def run() -> None:
+            finished = False
+            try:
+                written = self.refresh(limit=_REFRESH_LIMIT, should_stop=foreground_live)
+                finished = written < _REFRESH_LIMIT and not self._failed and not foreground_live()
+            except Exception as exc:  # noqa: BLE001 - search by words goes on working
+                _LOG.warning("gallery vectors were not refreshed: %s", exc)
+            if not finished:
+                with _REFRESH_LOCK:
+                    _REFRESHED.discard(key)  # the next search goes on with it
+
+        context = contextvars.copy_context()
+        threading.Thread(
+            target=lambda: context.run(run), name="neo-gallery-vectors", daemon=True
+        ).start()

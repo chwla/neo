@@ -86,7 +86,12 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
                     _LOG.warning("agent_lease_cancel_failed session=%s", session_id, exc_info=True)
                 return
 
-    heart = threading.Thread(target=beat, name=f"neo-agent-hb-{session_id[:8]}", daemon=True)
+    # A new thread starts without the profile's context, and would look for this run in
+    # another database: every beat found no lease, so it expired under a run still going.
+    context = contextvars.copy_context()
+    heart = threading.Thread(
+        target=lambda: context.run(beat), name=f"neo-agent-hb-{session_id[:8]}", daemon=True
+    )
     heart.start()
     try:
         # The one place that knows there is more than one kind of engine.
@@ -228,7 +233,11 @@ def default_loop_factory() -> AgentLoop:
         return get_llm_client(num_predict=MAX_STEP_OUTPUT, timeout=900, route_name="agent")
 
     def completion_client() -> object:
-        return get_llm_client(num_predict=400, timeout=60, route_name="agent")
+        # Without reasoning, like every other short structured call: a model that thinks
+        # first used up the limit, and a finished run ended as one Neo could not check.
+        return get_llm_client(
+            num_predict=400, timeout=60, route_name="agent", disable_thinking=True
+        )
 
     window, memory_limited = _context_window()
     return AgentLoop(
@@ -244,7 +253,9 @@ def _context_window() -> tuple[int | None, bool]:
 
     A local model on the CPU shares this machine's RAM with everything else, so
     its usable window is what memory can hold (``memory_budget``), not the
-    model's native window. Every other engine keeps the native window.
+    model's native window. So does any model on Neo's own engine, where a window
+    that does not fit is an error rather than a slower run. Every other engine
+    keeps the native window.
     """
 
     try:
@@ -260,15 +271,20 @@ def _context_window() -> tuple[int | None, bool]:
     model = str(record.get("model_name") or "")
     try:
         from app.services.llm_registry import engines
+        from app.services.native_runtime import residency
         from app.services.provider_runtime import memory_budget
 
-        if not engines.engine_traits(provider).load_per_request or not base_url or not model:
+        traits = engines.engine_traits(provider)
+        if traits.managed:
+            safe = residency.usable_context(model)
+        elif not traits.load_per_request or not base_url or not model:
             return native, False
-        if engines.placement(provider, record) != "cpu":
+        elif engines.placement(provider, record) != "cpu":
             return native, False
-        safe = memory_budget.safe_context(
-            base_url, model, loaded=engines.loaded_state(provider, record)
-        )
+        else:
+            safe = memory_budget.safe_context(
+                base_url, model, loaded=engines.loaded_state(provider, record)
+            )
     except Exception:  # noqa: BLE001 - sizing falls back to the native window
         _LOG.debug("agent_context_budget_unavailable", exc_info=True)
         return native, False

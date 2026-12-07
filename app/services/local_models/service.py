@@ -134,12 +134,20 @@ class LocalModelsService:
     ) -> dict[str, Any]:
         """Models for the built-in engine, judged for this computer, and three to pick from."""
 
-        from app.services.local_models import downloads
+        from app.services.local_models import downloads, pressure
+        from app.services.native_runtime import residency
 
         chosen = _checked_goals(goals)
-        found = probe.detect_native(fresh=fresh)
+        memory = pressure.read()
+        found = pressure.spare(probe.detect_native(fresh=fresh), memory)
         models = catalog.native_models()
         ranked = rank(models, found, goals=chosen, limit=len(models), include_unfit=True)
+        # One model does everything in Neo, Agent Mode included, so the three suggestions
+        # are ones whose tool calls were verified, where there are any.
+        dependable = [
+            item for item in ranked if catalog.capabilities(item.model)["tools"] == "verified"
+        ]
+        free_gb = memory.available_gb + residency.held_gb()
 
         def present(item: Recommendation) -> dict[str, Any]:
             stored = downloads.installed(item.model["native"])
@@ -149,6 +157,8 @@ class LocalModelsService:
                 "licence": catalog.licence(item.model),
                 "capabilities": catalog.capabilities(item.model),
                 "fit": item.fit.as_dict(), "score": round(item.score, 1),
+                # Whether there is room for it now, without closing anything.
+                "fits_now": item.fit.tier != "too_big" and item.fit.required_gb <= free_gb,
                 "plain": wording.plain(item.model, item.fit),
                 "store_id": stored["id"] if stored else None,
             }
@@ -156,7 +166,11 @@ class LocalModelsService:
         return {
             "machine": {**found.as_dict(), "summary": wording.describe_machine(found)},
             "goals": chosen,
-            "choices": {name: item.model["id"] for name, item in choices(ranked).items()},
+            "memory": memory.as_dict(),
+            "choices": {
+                name: item.model["id"]
+                for name, item in (choices(dependable) or choices(ranked)).items()
+            },
             "models": [present(item) for item in ranked],
             "support": [
                 {"id": model["id"], "name": model.get("display_name"),

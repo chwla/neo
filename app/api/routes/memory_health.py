@@ -9,7 +9,7 @@ from app.api.routes.accounts import session_for
 from app.core.config import Settings, get_settings
 from app.db.memory_migrations import memory_migration_state
 from app.db.session import build_engine
-from app.services.embeddings import OllamaEmbeddingProvider, ValidatedMemoryEmbeddingProvider
+from app.services.embeddings import memory_embedder
 from app.services.memory.index_contracts import RetryPolicy
 from app.services.memory.indexes import SqliteMemoryFtsIndex, SqliteMemoryVectorIndex
 from app.services.memory.maintenance import MemoryIndexMaintenance
@@ -70,19 +70,12 @@ def _maintenance_for_profile(profile: dict, settings: Settings):
         if state.owner_id != owner_id or state.database_identity != identity:
             raise RuntimeError("memory_owner_binding_mismatch")
         fts = SqliteMemoryFtsIndex(engine)
-        vector = SqliteMemoryVectorIndex(engine)
-        if settings.memory_embedding_provider != "ollama":
-            raise RuntimeError("unsupported_memory_embedding_provider")
-        provider = ValidatedMemoryEmbeddingProvider(
-            OllamaEmbeddingProvider(
-                model_name=settings.memory_embedding_model,
-                base_url=settings.ollama_url,
-                timeout=settings.memory_index_embedding_timeout_seconds,
-            ),
-            dimension=settings.memory_embedding_dimension,
-            provider_version=settings.memory_embedding_version,
-            cooldown_seconds=settings.memory_provider_cooldown_seconds,
+        provider = memory_embedder(
+            settings, timeout=settings.memory_index_embedding_timeout_seconds
         )
+        if provider is None:
+            raise RuntimeError("unsupported_memory_embedding_provider")
+        vector = SqliteMemoryVectorIndex(engine)
         processor = MemoryOutboxProcessor(
             engine,
             owner_id=owner_id,

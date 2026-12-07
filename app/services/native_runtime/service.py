@@ -46,6 +46,21 @@ def verified(folder: Path) -> tuple[bool, str]:
     return result
 
 
+def engine_state() -> str:
+    """Whether the built-in engine can be used: ``off``, ``not_installed``, ``changed`` or
+    ``ready``. Cheap enough to ask on every turn."""
+
+    settings = get_base_settings()
+    if not settings.native_runtime_enabled:
+        return "off"
+    if settings.native_runtime_path:
+        return "ready"
+    install_id = installer.read_current().get("install_id")
+    if not install_id:
+        return "not_installed"
+    return "ready" if verified(installer.install_dir(str(install_id)))[0] else "changed"
+
+
 def runtime_status() -> dict:
     settings = get_base_settings()
     pin = manifest.load()

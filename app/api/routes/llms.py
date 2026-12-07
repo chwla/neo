@@ -13,6 +13,8 @@ router = APIRouter(prefix="/llms", tags=["llms"])
 class LLMListResponse(BaseModel):
     active_id: str
     llms: list[dict[str, object]]
+    #: Other features a selection moved to a new model along with chat.
+    moved_routes: list[dict[str, str]] = Field(default_factory=list)
 
 
 class ActiveLLMRequest(BaseModel):
@@ -97,7 +99,11 @@ def select_active_llm(request: ActiveLLMRequest) -> LLMListResponse:
             except (ValueError, LookupError, RuntimeError):
                 pass  # the previous entry is gone too; the refusal below still stands
         raise HTTPException(status_code=409, detail=_NOT_BINDABLE)
-    return LLMListResponse(active_id=active_id, llms=[item.public_dict() for item in configs])
+    return LLMListResponse(
+        active_id=active_id,
+        llms=[item.public_dict() for item in configs],
+        moved_routes=service.moved_routes,
+    )
 
 
 @router.post("/{config_id}/test", response_model=LLMTestResponse)

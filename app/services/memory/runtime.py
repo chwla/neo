@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from uuid import UUID
 
 from sqlalchemy.engine import Engine
 
 from app.core.config import Settings
 from app.db.session import build_engine
-from app.services.embeddings import (
-    OllamaEmbeddingProvider,
-    ValidatedMemoryEmbeddingProvider,
-)
+from app.services.embeddings import memory_embedder
 from app.services.memory.index_contracts import RetryPolicy
 from app.services.memory.indexes import SqliteMemoryFtsIndex, SqliteMemoryVectorIndex
 from app.services.memory.metrics import MemoryDerivedMetrics
@@ -39,6 +38,7 @@ def build_memory_recall_dependencies(
     database_identity: str,
     flags: MemorySettings,
     settings: Settings,
+    embedding_timeout: float | None = None,
 ) -> MemoryRecallDependencies:
     """Construct enabled owner-scoped recall dependencies."""
     if not flags.owner_is_enabled(owner_id):
@@ -46,20 +46,12 @@ def build_memory_recall_dependencies(
     fts = SqliteMemoryFtsIndex(engine) if flags.fts_index_enabled else None
     if not flags.semantic_recall_enabled:
         return MemoryRecallDependencies(fts_index=fts)
-    if settings.memory_embedding_provider != "ollama":
+    provider = memory_embedder(
+        settings, timeout=embedding_timeout or settings.memory_query_embedding_timeout_seconds
+    )
+    if provider is None:
         return MemoryRecallDependencies(fts_index=fts)
-    raw_provider = OllamaEmbeddingProvider(
-        model_name=settings.memory_embedding_model,
-        base_url=settings.ollama_url,
-        timeout=settings.memory_query_embedding_timeout_seconds,
-    )
-    provider = ValidatedMemoryEmbeddingProvider(
-        raw_provider,
-        dimension=settings.memory_embedding_dimension,
-        provider_version=settings.memory_embedding_version,
-        cooldown_seconds=settings.memory_provider_cooldown_seconds,
-    )
-    vector = SqliteMemoryVectorIndex(engine)
+    vector = SqliteMemoryVectorIndex(engine, identity=provider)
     metrics = MemoryDerivedMetrics(
         engine,
         owner_id=owner_id,
@@ -162,6 +154,11 @@ def build_semantic_duplicate_finder(
     return find
 
 
+#: The longest one turn's indexing pass goes on re-embedding older memories.
+_REFRESH_SECONDS = 120.0
+_REFRESH_BATCH = 25
+
+
 def drain_memory_outbox(
     engine: Engine,
     *,
@@ -171,6 +168,7 @@ def drain_memory_outbox(
     settings: Settings,
     worker_id: str = "neo-inline-index-worker",
     maximum_batches: int = 8,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> int:
     """Build the derived FTS and vector indexes for work already written.
 
@@ -181,6 +179,11 @@ def drain_memory_outbox(
     nothing to search.  Recall then depended entirely on literal word overlap,
     which is why a memory stored as "V60 dripper" was unreachable from "what
     tools do i use to make coffee".
+
+    While no embedding model can be reached only the word index is built. The vectors
+    are made up for later, like those of memories embedded by another model: a bounded
+    number per call, from the stored text, until none are left or ``should_stop`` says
+    someone needs the machine. A memory keeps its old vector until it has a new one.
 
     This is bounded and best effort: it returns the number of completed targets
     and never raises into the caller, because failing to index must not fail the
@@ -193,16 +196,19 @@ def drain_memory_outbox(
         database_identity=database_identity,
         flags=flags,
         settings=settings,
+        embedding_timeout=settings.memory_index_embedding_timeout_seconds,
     )
     if dependencies.fts_index is None and dependencies.vector_index is None:
         return 0
+    provider = dependencies.semantic_provider
+    embeds = provider is not None and provider.health()
     processor = MemoryOutboxProcessor(
         engine,
         owner_id=owner_id,
         database_identity=database_identity,
         fts_index=dependencies.fts_index,
-        vector_index=dependencies.vector_index,
-        embedding_provider=dependencies.semantic_provider,
+        vector_index=dependencies.vector_index if embeds else None,
+        embedding_provider=provider,
         retry_policy=RetryPolicy(
             maximum_attempts=settings.memory_retry_max_attempts,
             dead_letter_threshold=settings.memory_dead_letter_threshold,
@@ -220,4 +226,10 @@ def drain_memory_outbox(
             break
         for result in processor.process_batch(batch):
             completed += len(result.completed_targets)
+    deadline = monotonic() + _REFRESH_SECONDS
+    while embeds and not should_stop() and monotonic() < deadline:
+        refreshed = processor.refresh_vectors(limit=_REFRESH_BATCH, should_stop=should_stop)
+        completed += refreshed
+        if refreshed < _REFRESH_BATCH:
+            break
     return completed

@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from app.core.config import get_settings
 from app.services.gallery import store
+from app.services.gallery.describe import resume_pending
 from app.services.gallery.images import ImageError
 from app.services.gallery.search import GallerySearch
 from app.services.gallery.service import GalleryError, GalleryService
@@ -154,6 +155,7 @@ def list_items(
         limit=limit,
         offset=offset,
     )
+    resume_pending()
     return GalleryListResponse(
         items=[GalleryItem.model_validate(item) for item in items], total=total
     )
@@ -191,7 +193,7 @@ def delete_item(item_id: str, purge: bool = False) -> None:
 @router.post("/items/{item_id}/describe")
 def describe_item(item_id: str, force: bool = True) -> dict:
     try:
-        item = _service().request_description(item_id, force=force)
+        item = _service().request_description(item_id, force=force, requested=True)
     except LookupError as exc:
         _raise(exc)
     return {"item": GalleryItem.model_validate(item)}

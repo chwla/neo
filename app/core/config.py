@@ -277,7 +277,8 @@ class Settings(BaseSettings):
     memory_embedding_dimension: int = Field(default=768, ge=1, le=65536)
     embedding_provider: str = Field(default="ollama")
     embedding_model: str = Field(default="nomic-embed-text:latest")
-    embedding_timeout_seconds: int = Field(default=10)
+    #: For the embedding route (gallery and research); memory has its own two above.
+    embedding_timeout_seconds: int = Field(default=30)
     max_semantic_candidates: int = Field(default=50)
     semantic_similarity_threshold: float = Field(default=0.55)
     hybrid_fts_weight: float = Field(default=1.4)

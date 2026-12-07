@@ -298,6 +298,12 @@ def shutdown() -> None:
         job.token.cancel()
 
 
+def closed() -> bool:
+    """Whether Neo is shutting down."""
+
+    return _closed
+
+
 def reset() -> None:
     """Tests only: forget all state."""
 

@@ -277,6 +277,39 @@ def _run_plan(plan: _Plan) -> None:
                 "ms": int((time.perf_counter() - started) * 1000),
             }
         )
+    if managed:
+        _warm_embeddings()
+
+
+def _warm_embeddings() -> None:
+    """Load the embedding model on Neo's engine, in free memory and while nobody waits.
+
+    Every message searches memory first, and gives up on searching by meaning after a few
+    seconds: on a slow computer that is less than starting this model takes.
+    """
+
+    from app.services.embeddings import route_embedder
+    from app.services.llm_registry.engines import NATIVE_ENGINE_KEY, engine_traits
+    from app.services.native_runtime import residency
+
+    settings = get_settings()
+    if not settings.memory_enabled or not settings.memory_semantic_recall_enabled:
+        return
+    try:
+        embedder = route_embedder(recorded=False)
+        if (
+            embedder is None
+            or not engine_traits(embedder.provider_name).managed
+            or embedder.model_name in residency.loaded_names()
+        ):
+            return
+        with scheduler.background(
+            NATIVE_ENGINE_KEY, kind="warmup:embeddings", defer=True, wait_seconds=60
+        ):
+            embedder.embed("ready")
+        _note({"status": "warmed", "purpose": "embeddings", "model": embedder.model_name})
+    except Exception as exc:  # noqa: BLE001 - the first search loads it instead
+        _note({"status": "failed", "purpose": "embeddings", "error": type(exc).__name__})
 
 
 def _would_disturb(base_url: str, name: str, loaded: dict | None, num_ctx: int) -> str | None:

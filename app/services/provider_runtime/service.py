@@ -23,6 +23,7 @@ from app.services.llm import (
 from app.services.llm_registry.engines import (
     engine_key,
     engine_traits,
+    fallback_allowed,
     loaded_model_names,
     runs_on_this_machine,
 )
@@ -129,6 +130,12 @@ def _result_usage(result: Any) -> dict[str, Any]:
         for key in _USAGE_KEYS
         if getattr(result, key, None) is not None
     }
+
+
+_FALLBACK_WITHHELD = (
+    " Its fallback is a hosted model, and Neo does not send anything there from a model on "
+    "this computer unless you choose it: set the fallback again in the model settings."
+)
 
 
 #: Smallest output limit worth sending; below this a request is refused instead.
@@ -572,6 +579,7 @@ class ProviderRuntimeService:
             )
 
         attempts, fallback_chain, started = 0, [], time.perf_counter()
+        fallback_withheld = False
         targets = [(route["provider_record"], route["model_record"], False)]
         raw = route["route_record"]
         if raw.get("fallback_provider_id") and raw.get("fallback_model_id"):
@@ -582,8 +590,12 @@ class ProviderRuntimeService:
                 registry.get_provider(raw["fallback_provider_id"]),
                 registry.get_model(raw["fallback_model_id"]),
             )
-            if provider and model:
+            if provider and model and fallback_allowed(
+                raw, (route["provider_record"], route["model_record"]), (provider, model)
+            ):
                 targets.append((provider, model, True))
+            elif provider and model:
+                fallback_withheld = True
         for provider, model, fallback in targets:
             if stopped():
                 # Cancelled: never start a model on a request no one wants.
@@ -809,8 +821,12 @@ class ProviderRuntimeService:
             "failed",
             route,
             category,
-            (explained if category == "out_of_memory" else "")
-            or user_message(category, route.get("provider")),
+            (
+                (explained if category == "out_of_memory" else "")
+                or user_message(category, route.get("provider"))
+                or ""
+            )
+            + (_FALLBACK_WITHHELD if fallback_withheld else ""),
             attempts,
             fallback_chain,
             redaction,

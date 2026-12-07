@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import threading
@@ -87,7 +88,12 @@ def research_plan_preview(payload: PlanPreviewRequest):
     with _previews_lock:
         _previews.add(stop)
     try:
-        worker = threading.Thread(target=plan, daemon=True, name="research-plan-preview")
+        # With this profile's context: a new thread has none, and would plan with the model
+        # and database of no profile at all.
+        context = contextvars.copy_context()
+        worker = threading.Thread(
+            target=lambda: context.run(plan), daemon=True, name="research-plan-preview"
+        )
         worker.start()
         worker.join(PLAN_PREVIEW_SECONDS)
         timed_out = worker.is_alive()

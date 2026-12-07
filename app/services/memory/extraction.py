@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import http.client
 import json
 import re
 import ssl
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from time import monotonic
 from typing import Any, Protocol
@@ -205,6 +206,7 @@ def proposal_response_schema() -> dict[str, Any]:
 class ExtractionProviderKind(StrEnum):
     DIRECT_JSON = "direct_json"
     OLLAMA = "ollama"
+    NATIVE = "native"
     FIXTURE = "fixture"
 
 
@@ -344,6 +346,24 @@ class StdlibJsonHttpTransport:
             if token is not None:
                 token.detach(connection.sock)
             connection.close()
+
+
+@dataclass
+class ExtractionProgress:
+    """What the model has answered so far in one background extraction.
+
+    An extraction is several short calls, and someone's message interrupts it. With the
+    answers kept, the next run continues where the last one stopped.
+    """
+
+    #: Raises when the extraction should give way now, between two calls.
+    before_call: Callable[[], None]
+    replies: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+
+
+extraction_progress: contextvars.ContextVar[ExtractionProgress | None] = contextvars.ContextVar(
+    "neo_memory_extraction_progress", default=None
+)
 
 
 class ExtractionModelError(RuntimeError):
@@ -1003,7 +1023,7 @@ _CLASSIFY_SCHEMA: dict[str, Any] = {
 }
 
 
-class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
+class TwoStageExtraction:
     """Ask the model what is worth remembering, then how to file it.
 
     The single-call contract required one grammar-constrained pass to choose a
@@ -1027,6 +1047,8 @@ class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
     model is never asked to count characters.
     """
 
+    envelope_shape: str
+
     def _chat_json(
         self,
         *,
@@ -1035,47 +1057,28 @@ class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
         schema: dict[str, Any],
         forbidden_texts: Sequence[str],
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "stream": False,
-            "format": schema if self.request_mode is OllamaRequestMode.SCHEMA else "json",
-            "options": {"temperature": 0},
-        }
-        if self.capabilities.think_field_supported:
-            payload["think"] = False
-        if self.capabilities.num_predict_option_supported:
-            payload["options"]["num_predict"] = 2048
-        if self.capabilities.keep_alive_supported:
-            payload["keep_alive"] = _extraction_keep_alive()
-        payload["options"]["num_ctx"] = _extraction_num_ctx(self.endpoint, self.model, payload)
-        num_batch = _extraction_num_batch(self.endpoint, self.model)
-        if num_batch:
-            payload["options"]["num_batch"] = num_batch
-        status, body = self._post(payload, forbidden_texts=forbidden_texts)
-        decoded = self._decode_response(status, body, forbidden_texts=forbidden_texts)
-        raw = decoded.raw_output
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        try:
-            parsed = json.loads(text) if isinstance(text, str) else text
-        except (TypeError, ValueError):
-            raise ExtractionModelError(
-                "malformed_model_json",
-                metadata=decoded.metadata,
-            ) from None
-        if not isinstance(parsed, dict):
-            raise ExtractionModelError("malformed_model_json", metadata=decoded.metadata)
-        return parsed
+        """Ask the model one question and return the JSON object it answered with."""
+
+        raise NotImplementedError
+
+    def _ask(self, *, system: str, user: str, **kwargs: Any) -> dict[str, Any]:
+        """``_chat_json``, unless an interrupted run of this extraction has the answer."""
+
+        progress = extraction_progress.get()
+        if progress is None:
+            return self._chat_json(system=system, user=user, **kwargs)
+        key = (self.model, system, user)  # type: ignore[attr-defined]
+        if key not in progress.replies:
+            progress.before_call()
+            progress.replies[key] = self._chat_json(system=system, user=user, **kwargs)
+        return progress.replies[key]
 
     def extract(self, request: ModelExtractionInput) -> ExtractionModelResponse:
         forbidden = (
             request.user_message,
             *(item.content for item in request.supporting_window),
         )
-        facts_payload = self._chat_json(
+        facts_payload = self._ask(
             system=TWO_STAGE_FACT_INSTRUCTION,
             user=request.user_message,
             schema=_FACTS_SCHEMA,
@@ -1103,7 +1106,7 @@ class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
                 self.provider_kind,
                 json.dumps(output, ensure_ascii=False).encode("utf-8"),
                 http_status=200,
-                response_envelope_shape="ollama_two_stage_v1",
+                response_envelope_shape=self.envelope_shape,
             ),
         )
 
@@ -1165,13 +1168,18 @@ class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
         """
 
         try:
-            payload = self._chat_json(
+            payload = self._ask(
                 system=TWO_STAGE_CLASSIFY_INSTRUCTION,
                 user=f"Fact: {fact}",
                 schema=_CLASSIFY_SCHEMA,
                 forbidden_texts=(),
             )
         except ExtractionModelError:
+            from app.services.provider_runtime.scheduler import current_token
+
+            token = current_token.get()
+            if token is not None and token.cancelled:
+                raise  # stopped for someone's message, not answered: the run starts again
             return MemoryType.KNOWLEDGE.value, None
         raw_type = payload.get("memory_type")
         try:
@@ -1187,6 +1195,53 @@ class TwoStageOllamaChatExtractionProvider(OllamaChatExtractionProvider):
             # identity fact would then fight over, each overwriting the last.
             return MemoryType.KNOWLEDGE.value, None
         return memory_type, identity_key
+
+
+class TwoStageOllamaChatExtractionProvider(TwoStageExtraction, OllamaChatExtractionProvider):
+    envelope_shape = "ollama_two_stage_v1"
+
+    def _chat_json(
+        self,
+        *,
+        system: str,
+        user: str,
+        schema: dict[str, Any],
+        forbidden_texts: Sequence[str],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "stream": False,
+            "format": schema if self.request_mode is OllamaRequestMode.SCHEMA else "json",
+            "options": {"temperature": 0},
+        }
+        if self.capabilities.think_field_supported:
+            payload["think"] = False
+        if self.capabilities.num_predict_option_supported:
+            payload["options"]["num_predict"] = 2048
+        if self.capabilities.keep_alive_supported:
+            payload["keep_alive"] = _extraction_keep_alive()
+        payload["options"]["num_ctx"] = _extraction_num_ctx(self.endpoint, self.model, payload)
+        num_batch = _extraction_num_batch(self.endpoint, self.model)
+        if num_batch:
+            payload["options"]["num_batch"] = num_batch
+        status, body = self._post(payload, forbidden_texts=forbidden_texts)
+        decoded = self._decode_response(status, body, forbidden_texts=forbidden_texts)
+        raw = decoded.raw_output
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        try:
+            parsed = json.loads(text) if isinstance(text, str) else text
+        except (TypeError, ValueError):
+            raise ExtractionModelError(
+                "malformed_model_json",
+                metadata=decoded.metadata,
+            ) from None
+        if not isinstance(parsed, dict):
+            raise ExtractionModelError("malformed_model_json", metadata=decoded.metadata)
+        return parsed
 
 
 def _ollama_api_endpoint(chat_endpoint: str, leaf: str) -> str:

@@ -18,6 +18,9 @@ gives up the room that keeps a conversation from being read again (``SIZES``), a
 finally it may dip into the headroom. Past that the person gets an honest error. The
 model they chose is never swapped for another.
 
+**Embedding models** are loaded beside the others when there is room, and never make
+another model leave.
+
 **Background work** (preparing a prompt, say) uses what is loaded. It may load its model
 when nothing has to make room for it, and never reloads, enlarges or evicts anything. A
 load it started is abandoned if someone waiting needs something else.
@@ -270,23 +273,27 @@ def plan(request: Request, total_gb: float, size: str = "normal") -> LaunchConfi
     level = rung(request.model_id)
     if level >= RUNGS.index("tight"):
         size = "least"
+    if request.embeddings:
+        # Read in one piece, so the batch is as large as the context.
+        ctx = min(request.needed, request.trained) if request.trained else request.needed
+        return LaunchConfig(
+            model=request.model, ctx=ctx, batch=ctx, ubatch=ctx, cache_ram_mib=0, embeddings=True,
+            device=placement(request.model_id), parts=request.parts,
+        )
     light = _light(request.model_id)
     ctx = context_size(request.needed, request.trained, tight=size in {"tight", "least"})
     batch = _batch(request.model_id, light)
-    if request.embeddings:
-        cache = 0
-    else:
-        cache = prompt_cache_mib(
-            ctx, request.kv_per_token, total_gb, light=light, saved_state=request.saved_state
-        )
-        if size == "least":
-            cache = LEAST_CACHE_MIB
-        elif size != "normal":
-            now = (
-                max(request.needed, TIGHT_CONTEXT) * request.kv_per_token
-                + _saved(CACHED_PROMPTS_SNUG, request.saved_state)
-            ) // _MIB
-            cache = min(cache, max(LEAST_CACHE_MIB, now))
+    cache = prompt_cache_mib(
+        ctx, request.kv_per_token, total_gb, light=light, saved_state=request.saved_state
+    )
+    if size == "least":
+        cache = LEAST_CACHE_MIB
+    elif size != "normal":
+        now = (
+            max(request.needed, TIGHT_CONTEXT) * request.kv_per_token
+            + _saved(CACHED_PROMPTS_SNUG, request.saved_state)
+        ) // _MIB
+        cache = min(cache, max(LEAST_CACHE_MIB, now))
     half = level >= RUNGS.index("half_precision")
     device = placement(request.model_id)
     # Measured on an M5 with a 3B Q4_K_M model: the engine's copy of the weights for the
@@ -295,7 +302,7 @@ def plan(request: Request, total_gb: float, size: str = "normal") -> LaunchConfi
     repack = not (device == "cpu" and size == "least" and devices.apple_silicon())
     return LaunchConfig(
         model=request.model, ctx=ctx, batch=batch, ubatch=min(batch, 512), cache_ram_mib=cache,
-        mmproj=request.projector, embeddings=request.embeddings,
+        mmproj=request.projector,
         device=device, kv_type="q8_0" if half else "f16", repack=repack, parts=request.parts,
     )
 
@@ -373,6 +380,14 @@ def _make_room(
             raise Interrupted("no free memory for background work")
         return normal, size, []
 
+    if request.embeddings:
+        # Memory and search work without it, by matching words; a conversation whose model
+        # was unloaded for it would be read again.
+        size = footprint(request, normal)
+        if not room.possible(size, given):
+            raise Interrupted("no free memory for the embedding model")
+        return normal, size, []
+
     # Those already on their way out, then those only background work used, then the
     # longest unused.
     idle = [i for i in sup.running() if i.retiring and i not in replaced]
@@ -428,7 +443,7 @@ def _choose(request: Request, sup: Supervisor) -> Instance:
             return instance
     if request.background and mine:
         raise Interrupted("background work never reloads a model")
-    if not request.background:
+    if not request.background and not request.embeddings:
         for instance in sup.running():
             if instance.background and not instance.settled.is_set() and not instance.retiring:
                 # Half loaded for background work, and not what is needed now.
@@ -665,6 +680,40 @@ def loaded(model_id: str) -> dict[str, Any] | None:
             return {"context_length": instance.config.ctx, "size": size,
                     "size_vram": size if instance.config.device == "gpu" else 0}
     return None
+
+
+def held_gb() -> float:
+    """What stopping the models running now would give back."""
+
+    current = _current()
+    return sum(_held(i) for i in current.running()) / _GIB if current is not None else 0.0
+
+
+def usable_context(model_id: str) -> int | None:
+    """The longest context there is memory for now, counting what running models would free.
+
+    For features that fill whatever window they are given (agent runs, research): beyond
+    this a request would end in a memory error. None when the model or memory is unknown.
+    """
+
+    from app.services.local_models import store
+    from app.services.provider_runtime.memory_budget import system_memory
+
+    entry, reading = store.get(model_id), system_memory()
+    if entry is None or not reading.total_gb:
+        return None
+    request = Request(entry=entry, model=store.model_path(entry),
+                      projector=store.projector_path(entry), needed=0, embeddings=False,
+                      background=False)
+    room = int((reading.available_gb - reading.headroom_gb + held_gb()) * _GIB)
+    fixed = footprint(request, plan(request, reading.total_gb, "tight")) - (
+        request.kv_per_token * TIGHT_CONTEXT
+    )
+    # Twice: the conversation, and the copy the prompt cache sets aside (``plan``).
+    tokens = (room - fixed) // (2 * request.kv_per_token) if request.kv_per_token else room
+    tokens = max(TIGHT_CONTEXT, int((loaded(model_id) or {}).get("context_length") or 0), tokens)
+    tokens = tokens // CONTEXT_STEP * CONTEXT_STEP
+    return min(tokens, request.trained) if request.trained else tokens
 
 
 def loaded_names() -> list[str]:
