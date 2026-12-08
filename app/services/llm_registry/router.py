@@ -39,7 +39,10 @@ class RoutedLLMClient(BaseLLMClient):
         self.model = model["model_name"] if model else "unconfigured"
         self.last_metadata: dict[str, Any] = {}
 
-    def _target(self, fallback: bool = False):
+    def _target(
+        self, fallback: bool = False, messages: list[LLMMessage] | None = None,
+        output_limit: int | None = None,
+    ):
         prefix = "fallback_" if fallback else ""
         provider_id, model_id = (
             self.route.get(f"{prefix}provider_id"),
@@ -53,6 +56,7 @@ class RoutedLLMClient(BaseLLMClient):
         try:
             client = build_client(
                 provider, model, timeout=self.timeout, num_predict=self.num_predict,
+                num_ctx=self._needed(provider, model, messages, output_limit),
                 # Only where Neo owns the engine: elsewhere requests stay as they were.
                 disable_thinking=self.disable_thinking and engine_traits(provider).managed,
             )
@@ -69,6 +73,23 @@ class RoutedLLMClient(BaseLLMClient):
         return provider, model, client
 
     @staticmethod
+    def _needed(provider, model, messages, output_limit) -> int | None:
+        """The context this request needs on Neo's own engine, which would otherwise make
+        room for a long one: more than a model has when memory is short, so background
+        work would never get its turn. Other engines are sent what they always were."""
+
+        if not messages or not engine_traits(provider).managed:
+            return None
+        from app.services.provider_runtime.budget import estimate_tokens
+        from app.services.provider_runtime.service import needed_context
+
+        estimate = estimate_tokens(messages, output_limit)
+        return needed_context(
+            provider, model, estimate["prompt_tokens_estimate"],
+            estimate["completion_tokens_estimate"], messages,
+        )
+
+    @staticmethod
     def _extras(provider, json_schema) -> dict[str, Any]:
         traits, token = engine_traits(provider), current_token.get()
         extras: dict[str, Any] = {"json_schema": json_schema} if traits.managed else {}
@@ -76,10 +97,10 @@ class RoutedLLMClient(BaseLLMClient):
             extras["should_stop"] = lambda: token.cancelled
         return extras
 
-    def _fallback(self, primary):
+    def _fallback(self, primary, messages, output_limit):
         """The fallback target, unless using it would send this out without consent."""
 
-        fallback = self._target(True)
+        fallback = self._target(True, messages, output_limit)
         if fallback and not fallback_allowed(self.route, primary[:2], fallback[:2]):
             return None
         return fallback
@@ -121,7 +142,7 @@ class RoutedLLMClient(BaseLLMClient):
         effective_temperature = self.route.get("temperature")
         temperature = effective_temperature if effective_temperature is not None else temperature
         output_limit = num_predict or self.route.get("max_output_tokens") or self.num_predict
-        primary = self._target()
+        primary = self._target(messages=messages, output_limit=output_limit)
         if not primary:
             raise RuntimeError(f"LLM route '{self.route_name}' has no primary provider/model.")
         try:
@@ -142,7 +163,7 @@ class RoutedLLMClient(BaseLLMClient):
                 error=safe_error(exc, primary[0]),
                 fallback_used=False,
             )
-            fallback = self._fallback(primary)
+            fallback = self._fallback(primary, messages, output_limit)
             if not fallback or not self._retryable(exc):
                 raise
             try:
@@ -197,7 +218,7 @@ class RoutedLLMClient(BaseLLMClient):
         temperature = effective_temperature if effective_temperature is not None else temperature
         output_limit = num_predict or self.route.get("max_output_tokens") or self.num_predict
         yielded = False
-        primary = self._target()
+        primary = self._target(messages=messages, output_limit=output_limit)
         if not primary:
             raise RuntimeError(f"LLM route '{self.route_name}' has no primary provider/model.")
         started = time.perf_counter()
@@ -242,7 +263,7 @@ class RoutedLLMClient(BaseLLMClient):
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 error=safe_error(exc, primary[0]),
             )
-            fallback = self._fallback(primary)
+            fallback = self._fallback(primary, messages, output_limit)
             if yielded or not fallback or not self._retryable(exc):
                 raise
         fallback_started = time.perf_counter()

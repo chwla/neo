@@ -203,7 +203,8 @@ def _run_plan(plan: _Plan) -> None:
             return
         estimate = estimate_tokens(list(item.messages), item.output_tokens or 1)
         needed = needed_context(
-            provider, model, estimate["prompt_tokens_estimate"], item.output_tokens or 0
+            provider, model, estimate["prompt_tokens_estimate"], item.output_tokens or 0,
+            list(item.messages),
         )
         if not _learn_placement(plan, item, provider, model, needed):
             return

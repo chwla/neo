@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import base64
+import io
+import json
+
 # Only used when a model row has no recorded context window. Discovery reads the real
 # value from the provider, so this is the floor for a model Neo has never inspected.
 DEFAULT_CONTEXT_WINDOW = 8192
@@ -31,6 +35,44 @@ def estimate_tokens(messages: list[dict] | list, completion_tokens: int | None =
         "completion_tokens_estimate": completion,
         "total_tokens_estimate": prompt + completion,
     }
+
+
+#: What a picture costs a model that can see: the pixels one token stands for, at the
+#: densest of the models Neo knows, and the least any picture costs.
+PIXELS_PER_TOKEN = 28 * 28
+LEAST_PICTURE_TOKENS = 300
+
+
+def picture_tokens(messages: list) -> int:
+    """Room the pictures in a request take. ``estimate_tokens`` counts only its text."""
+
+    from PIL import Image
+
+    total = 0
+    for message in messages:
+        for picture in getattr(message, "images", None) or ():
+            try:
+                data = base64.b64decode(str(picture).rsplit(",", 1)[-1])
+                width, height = Image.open(io.BytesIO(data)).size  # reads only the header
+            except (OSError, ValueError, Image.DecompressionBombError):
+                width = height = 1024
+            total += max(LEAST_PICTURE_TOKENS, width * height // PIXELS_PER_TOKEN)
+    return total
+
+
+#: Tool descriptions and calls are JSON, which packs fewer characters into a token.
+TOOL_CHARS_PER_TOKEN = 3.5
+
+
+def tool_tokens(messages: list, tools: list[dict] | None = None) -> int:
+    """Room the tools offered, and those already called, take. ``estimate_tokens`` counts
+    neither: both travel beside the text of the messages."""
+
+    size = len(json.dumps(tools, default=str)) if tools else 0
+    for message in messages:
+        calls = getattr(message, "tool_calls", None)
+        size += len(json.dumps(calls, default=str)) if calls else 0
+    return int(size / TOOL_CHARS_PER_TOKEN)
 
 
 def fit_context(required_tokens: int, limit: int) -> int:

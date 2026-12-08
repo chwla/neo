@@ -34,6 +34,8 @@ from app.services.provider_runtime.budget import (
     context_check,
     estimate_tokens,
     fit_context,
+    picture_tokens,
+    tool_tokens,
 )
 from app.services.provider_runtime.errors import (
     IncompleteResponse,
@@ -133,8 +135,8 @@ def _result_usage(result: Any) -> dict[str, Any]:
 
 
 _FALLBACK_WITHHELD = (
-    " Its fallback is a hosted model, and Neo does not send anything there from a model on "
-    "this computer unless you choose it: set the fallback again in the model settings."
+    " Its fallback is a hosted model, and Neo sends nothing there until you allow it in "
+    "Settings, under Models and providers."
 )
 
 
@@ -211,18 +213,27 @@ def _reuse_loaded_context(provider: dict, model: dict, needed: int) -> int:
     return loaded_context
 
 
-def needed_context(provider: dict, model: dict, prompt_tokens: int, output_tokens: int) -> int:
+def needed_context(
+    provider: dict,
+    model: dict,
+    prompt_tokens: int,
+    output_tokens: int,
+    messages: list | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
     """The context a request needs on an engine.
 
     Rounded up to a coarse step for engines that reload when the size changes. Neo's own
     engine sizes instances itself (``residency``) and is told the real need: a doubled
     context is memory held for nothing. The margin covers the estimate, which counts
-    characters.
+    characters; pictures and tools come on top.
     """
 
     window = int(model.get("context_window") or DEFAULT_CONTEXT_WINDOW)
     if engine_traits(provider).managed:
-        return min(window, int(prompt_tokens * 1.1) + 64 + output_tokens)
+        text = int(prompt_tokens * 1.1) + 64 + output_tokens
+        beside = picture_tokens(messages or []) + tool_tokens(messages or [], tools)
+        return min(window, text + beside)
     return fit_context(prompt_tokens + output_tokens, window)
 
 
@@ -616,7 +627,8 @@ class ProviderRuntimeService:
                 # The fallback model has its own window, so size the request against the
                 # model actually about to serve it rather than reusing the primary's.
                 needed_ctx = needed_context(
-                    provider, model, budget["prompt_tokens"], budget["output_tokens"]
+                    provider, model, budget["prompt_tokens"], budget["output_tokens"],
+                    messages, tools,
                 )
                 num_ctx, context_reason = _request_context(provider, model, needed_ctx)
                 safe_metadata = {
