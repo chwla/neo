@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -10,6 +11,8 @@ from pathlib import Path
 from app.core.config import get_base_settings
 from app.services.native_runtime import host, installer, manifest, sandbox, shader_cache
 from app.services.native_runtime.paths import native_home
+
+_LOG = logging.getLogger(__name__)
 
 _VERIFY_CACHE: dict[str, tuple[tuple, tuple[bool, str]]] = {}
 _VERIFY_LOCK = threading.Lock()
@@ -140,6 +143,7 @@ class InstallJob:
             self._cancel = threading.Event()
             self._state = {"state": "running", "stage": "starting", "done": 0, "total": 0,
                            "message": "", "started_at": time.time()}
+            _remember_wanted(True)
             self._thread = threading.Thread(target=self._run, args=(package, self._cancel),
                                             daemon=True, name="native-engine-install")
             self._thread.start()
@@ -166,8 +170,22 @@ class InstallJob:
             outcome = {"state": "cancelled" if cancel.is_set() else "failed", "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - reported to the person, never raised into a thread
             outcome = {"state": "failed", "error": f"The engine could not be installed: {exc}"}
+        if outcome["state"] != "failed":
+            _remember_wanted(False)
         with self._lock:
             self._state.update(outcome, finished_at=time.time())
+
+
+def _remember_wanted(wanted: bool) -> None:
+    """So an install that closing Neo interrupted is tried again at the next start."""
+
+    from app.services.local_models import preferences, store
+
+    try:
+        if preferences.load()["engine_wanted"] != wanted:
+            preferences.save(engine_wanted=wanted)
+    except (OSError, store.StoreError):
+        _LOG.warning("native_engine_wanted_not_saved", exc_info=True)
 
 
 INSTALL_JOB = InstallJob()

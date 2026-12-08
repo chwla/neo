@@ -507,7 +507,8 @@ def active_parameters_b(model: dict[str, Any]) -> float:
 
     A sparse model routes each token through a few of its experts, so it reads far less
     than its total size. Using the total would both understate its speed and, through
-    the cache, overstate what it costs to run.
+    the cache, overstate what it costs to run. The same goes for a model that keeps
+    embeddings for every layer, which are looked up rather than read through.
     """
 
     if model.get("sparse") and model.get("active_parameters_b"):
@@ -903,36 +904,35 @@ FASTER_BY = 1.5
 
 
 def choices(ranked: Sequence[Recommendation]) -> dict[str, Recommendation]:
-    """The three a person picks from: ``balanced``, ``fastest`` and ``best``.
+    """Up to three to pick from: ``balanced``, ``fastest`` and ``best``.
 
-    * balanced: first in the ranking;
+    * balanced: first in the ranking, of those that leave room for other apps if any do;
     * fastest: clearly quicker than that, with room to spare; of those that keep up
       best with the goal, the most capable, so not simply the smallest there is;
-    * best: the most capable that fits well and is not slower than people will wait for.
+    * best: the most capable, as long as replies arrive at reading speed.
 
-    A choice that would repeat another is left out rather than shown twice.
+    Nothing that only just fits, or makes people wait, is suggested. A choice that would
+    repeat another is left out, so there may be two, one or none.
     """
 
-    usable = [item for item in ranked if item.fit.tier != "too_big"]
+    usable = [
+        item for item in ranked
+        if item.fit.tier in ("comfortable", "good") and item.parts.responsiveness > 0
+    ]
     if not usable:
         return {}
-    balanced = usable[0]
+    roomy = [item for item in usable if item.fit.tier == "comfortable"]
+    balanced = (roomy or usable)[0]
     found = {"balanced": balanced}
     pace = balanced.fit.tokens_per_sec or 0.0
-    quicker = [
-        item for item in usable
-        if item.fit.tier == "comfortable" and (item.fit.tokens_per_sec or 0.0) >= pace * FASTER_BY
-    ]
-    if quicker and pace:
+    quicker = [item for item in roomy if (item.fit.tokens_per_sec or 0.0) >= pace * FASTER_BY]
+    if quicker:
         found["fastest"] = max(
             quicker, key=lambda item: (item.parts.responsiveness, item.parts.capability)
         )
-    able = [
-        item for item in usable
-        if item.fit.tier in ("comfortable", "good") and item.parts.responsiveness > 0
-    ]
+    able = [item for item in usable if (item.fit.tokens_per_sec or 0.0) >= READING_PACE]
     if able:
         best = max(able, key=lambda item: (item.parts.capability, item.score))
-        if best.parts.capability > balanced.parts.capability:
+        if best.parts.capability > balanced.parts.capability and best is not found.get("fastest"):
             found["best"] = best
     return found

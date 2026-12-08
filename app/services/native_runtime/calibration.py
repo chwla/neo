@@ -9,6 +9,7 @@ A result belongs to the computer, the engine build and the model file it was mea
 with. A change to any of them leaves it unused, and the status says it is out of date.
 
 It runs as background work: a message sent meanwhile stops it, and it can be run again.
+Neo's own preparations do not stop it: it lets one that is under way finish first.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from app.services.native_runtime import devices
@@ -32,6 +34,8 @@ CONTEXT = 2048
 #: A different device must be this much faster to be worth choosing.
 MIN_GAIN = 1.10
 REQUEST_TIMEOUT = 180.0
+#: How long it waits for what the engine is already doing.
+WAIT_SECONDS = 180.0
 _WORDS = "river copper window orchard violin marble lantern harbour saddle pepper".split()
 
 
@@ -165,7 +169,9 @@ def _clear_the_engine() -> None:
         sup.stop(instance, reason="speed check")
 
 
-def run(model_id: str, progress=None) -> dict[str, Any]:
+def run(
+    model_id: str, progress=None, abandoned: Callable[[], bool] | None = None
+) -> dict[str, Any]:
     from app.services import performance
     from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
     from app.services.local_models import store
@@ -177,7 +183,8 @@ def run(model_id: str, progress=None) -> dict[str, Any]:
     setups = ["cpu"] + (["gpu"] if devices.found() or devices.apple_silicon() else [])
     measured: list[dict[str, Any]] = []
     with scheduler.background(
-        NATIVE_ENGINE_KEY, kind="speed_check", defer=True, wait_seconds=0.0,
+        NATIVE_ENGINE_KEY, kind="speed_check", defer=True, wait_seconds=WAIT_SECONDS,
+        should_abort=abandoned, priority=scheduler.PRIORITY_PREPARE_TURN,
     ) as token:
         if progress is not None:
             progress(token, "", 0, len(setups))
@@ -259,7 +266,10 @@ class CalibrationJob:
         from app.services.provider_runtime.scheduler import Preempted
 
         try:
-            outcome = {"state": "done", "result": run(model_id, self._progress)}
+            result = run(
+                model_id, self._progress, lambda: bool(self.snapshot().get("cancelling"))
+            )
+            outcome = {"state": "done", "result": result}
         except Preempted:
             asked = bool(self.snapshot().get("cancelling"))
             outcome = {"state": "cancelled"} if asked else {

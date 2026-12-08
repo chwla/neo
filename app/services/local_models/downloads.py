@@ -1,8 +1,9 @@
 """Download catalogue models into Neo's store: one at a time, resumable, verified.
 
 A download is a folder, ``<models>/.downloads/<id>/``, holding ``download.json`` (what is
-wanted, and how far it got) and ``files/``. So it survives a restart: a download nobody
-is working on any more shows as interrupted, and is resumed when the user says so.
+wanted, and how far it got) and ``files/``. So it survives a restart. One that was
+interrupted carries on by itself (after a restart, or once the network or disk space is
+back) unless that is turned off. One the user paused or cancelled never does.
 
 * Only a repository, commit, size and sha256 pinned in Neo's catalogue is ever fetched,
   over HTTPS from Hugging Face's hosts. No account, token or ``.netrc`` entry is sent.
@@ -34,7 +35,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 from app.core.paths import is_reparse_point, remove_tree
-from app.services.local_models import catalog, store
+from app.services.local_models import catalog, preferences, store
 from app.services.native_runtime import gguf
 from app.services.native_runtime.paths import LockTimeout, machine_lock
 
@@ -56,6 +57,10 @@ _WAITING = ("queued", "downloading", "verifying")
 _DISK_FULL = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 
 INTERRUPTED = "The download was interrupted. Resume it to carry on where it stopped."
+#: Waits before an interrupted download tries again by itself; the last one repeats.
+RESUME_WAITS = (30.0, 120.0, 300.0, 900.0)
+#: Why a download is paused when the user did not pause it.
+_BY_ITSELF = ("interrupted", "network", "disk_full", "disk")
 
 
 class DownloadError(RuntimeError):
@@ -143,6 +148,11 @@ class Downloads:
         #: Finished since Neo started, so a screen that is watching sees how it ended.
         self._finished: deque[dict[str, Any]] = deque(maxlen=20)
         self._closing = False
+        #: Waits for a chance to carry on with what was interrupted.
+        self._resumer: threading.Thread | None = None
+        self._wake = threading.Event()
+        #: Tries since a download last got any further; each waits longer than the one before.
+        self._tries = 0
 
     # -- records ----------------------------------------------------------------------
 
@@ -197,6 +207,7 @@ class Downloads:
             mine = self._thread is not None
             live = dict(self._live)  # its values are replaced, never changed
             finished = list(self._finished)
+            resuming = self._resumer is not None
         elsewhere = False
         if not mine and any(record["state"] in _WAITING for record in records):
             elsewhere = self._held_elsewhere()
@@ -209,6 +220,9 @@ class Downloads:
                 else:
                     item.update(state="paused", reason="interrupted", message=INTERRUPTED)
             item.update(self._unsaved.get(record["id"]) or {})
+            item["resumes_itself"] = (
+                resuming and item["state"] == "paused" and item["reason"] in _BY_ITSELF
+            )
             shown.append(item)
         current = {item["id"] for item in shown}
         return [item for item in finished if item["id"] not in current] + shown
@@ -341,6 +355,7 @@ class Downloads:
 
         with self._lock:
             self._closing = True
+            self._wake.set()
             thread = self._thread
             if self._active is not None:
                 self._active[1].set()
@@ -414,6 +429,7 @@ class Downloads:
     def _one(self, record: dict[str, Any], stop: threading.Event) -> None:
         download_id = record["id"]
         outcome: dict[str, Any] = {}
+        before = sum(int(file["synced"]) for file in record["files"])
         try:
             self._run(record, stop)
         except _Stopped:
@@ -431,6 +447,8 @@ class Downloads:
             outcome = {"state": "failed", "reason": None,
                        "message": f"The model could not be downloaded: {exc}"}
         with self._lock:
+            if sum(int(file["synced"]) for file in record["files"]) > before:
+                self._tries = 0
             self._active = None
             self._live.pop(download_id, None)
             try:
@@ -446,6 +464,8 @@ class Downloads:
                 except (OSError, DownloadError):
                     self._unsaved[download_id] = outcome
                     _LOG.warning("native_download_state_not_saved", exc_info=True)
+                if outcome.get("reason") in _BY_ITSELF:
+                    self._resume_later()
 
     def _advance(self, record: dict[str, Any], stop: threading.Event, state: str) -> None:
         """Move to the next stage, unless the user has stepped in."""
@@ -604,6 +624,83 @@ class Downloads:
             self._keep(record)
         except OSError as exc:
             raise _disk_trouble(exc) from exc
+
+    # -- carrying on by itself -------------------------------------------------------------
+
+    def _resume_later(self) -> None:
+        """Have interrupted downloads tried again after a while, if that is turned on."""
+
+        with self._lock:
+            if self._closing or self._resumer is not None or not preferences.auto_resume():
+                return
+            self._wake = threading.Event()
+            self._resumer = threading.Thread(
+                target=self._retry, args=(self._wake,), name="neo-download-resume", daemon=True
+            )
+            self._resumer.start()
+
+    def _retry(self, wake: threading.Event) -> None:
+        try:
+            while True:
+                wake.wait(RESUME_WAITS[min(self._tries, len(RESUME_WAITS) - 1)])
+                self._tries += 1
+                with self._lock:
+                    if self._closing or not preferences.auto_resume():
+                        self._resumer = None
+                        return
+                    busy = self._thread is not None
+                if not busy:
+                    self.resume_interrupted()
+                with self._lock:
+                    # Nothing left that stopped by itself; a running one starts this again.
+                    if not self._stopped_by_itself():
+                        self._resumer = None
+                        return
+        except Exception:  # noqa: BLE001 - a thread has nobody to raise to
+            _LOG.exception("native_download_resume_failed")
+            with self._lock:
+                self._resumer = None
+
+    def _stopped_by_itself(self) -> list[dict[str, Any]]:
+        found = []
+        for record in self._records():
+            state = {**record, **(self._unsaved.get(record["id"]) or {})}
+            if state["state"] == "paused" and state.get("reason") in _BY_ITSELF:
+                found.append(state)
+        return found
+
+    def resume_interrupted(self) -> int:
+        """Carry on with the downloads that stopped by themselves; how many could."""
+
+        started = 0
+        with self._lock:
+            waiting = self._stopped_by_itself()
+        for record in waiting:
+            if record.get("reason") == "disk_full":
+                left = sum(int(f["size"]) - int(f.get("synced") or 0) for f in record["files"])
+                try:
+                    _check_room(Path(record["folder"]), left)
+                except (DownloadError, _Pause):
+                    continue
+            with self._lock:
+                # Not if the user has paused, resumed or cancelled it meanwhile.
+                if all(item["id"] != record["id"] for item in self._stopped_by_itself()):
+                    continue
+                try:
+                    self.resume(record["id"])
+                    started += 1
+                except (DownloadError, store.StoreError, LockTimeout, OSError) as exc:
+                    _LOG.info("native_download_not_resumed reason=%s", exc)
+        return started
+
+    def set_auto_resume(self, on: bool) -> None:
+        preferences.save(auto_resume=on)
+        if on:
+            if self._stopped_by_itself():
+                self._resume_later()
+            return
+        with self._lock:
+            self._wake.set()
 
     # -- starting up -----------------------------------------------------------------------
 

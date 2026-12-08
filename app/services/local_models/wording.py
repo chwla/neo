@@ -177,14 +177,14 @@ def _capacity_verdict(usable_gb: float) -> str:
     """What that budget means, in terms of what it can actually do."""
 
     if usable_gb >= 40:
-        return "That is a lot -- you can run the largest models people run at home."
+        return "That is a lot: you can run the largest models people run at home."
     if usable_gb >= 20:
         return "That is a strong setup: you can run large, capable models."
     if usable_gb >= 10:
         return "That is comfortable for most mid-sized models."
     if usable_gb >= 5:
         return "That is enough for small and mid-sized models."
-    return "That is enough for compact models -- quick, if less knowledgeable."
+    return "That is enough for compact models: quick, if less knowledgeable."
 
 
 # Letters whose *names* open on a vowel sound. An initialism is read out letter by

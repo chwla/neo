@@ -16,12 +16,16 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import get_base_settings
+from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 from app.services.native_runtime import installer
 from app.services.native_runtime.paths import LockTimeout
 from app.services.native_runtime.service import INSTALL_JOB, runtime_status
+from app.services.provider_runtime import scheduler
 
 router = APIRouter(prefix="/native-runtime", tags=["native-runtime"])
 
+#: How long removing a model waits for background work on it to stop.
+BACKGROUND_STOPS_SECONDS = 5.0
 _TURNED_OFF = "The built-in engine is turned off (NEO_NATIVE_RUNTIME_ENABLED)."
 
 
@@ -47,6 +51,20 @@ class LocationRequest(BaseModel):
     path: str | None = Field(default=None, max_length=4096)
 
 
+class SetupRequest(DownloadRequest):
+    #: Make it this profile's chat model once it is ready.
+    use: bool = True
+
+
+class FinishRequest(BaseModel):
+    #: Also when another model was chosen by hand since setup began.
+    switch: bool = False
+
+
+class PreferencesRequest(BaseModel):
+    auto_resume: bool
+
+
 class SpeedCheckRequest(BaseModel):
     model: str = Field(min_length=1, max_length=200)
 
@@ -59,6 +77,88 @@ def _require_enabled() -> None:
 @router.get("")
 def status() -> dict:
     return runtime_status()
+
+
+@router.get("/setup")
+def setup_status() -> dict:
+    """How far setting up local AI is in this profile."""
+
+    from app.services.local_models import setup, store
+
+    try:
+        return setup.status()
+    except (store.StoreError, LockTimeout) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/setup")
+def start_setup(request: SetupRequest) -> dict:
+    """Download a model with everything it needs: the engine, and the memory search model."""
+
+    from app.services.local_models import setup, store
+    from app.services.local_models.downloads import DownloadError, LicenceRequired
+
+    _require_enabled()
+    begin = setup.start if request.use else setup.get_model
+    try:
+        return begin(request.model_id, request.accept_licence)
+    except LicenceRequired as exc:
+        raise _licence_required(exc) from exc
+    except (setup.SetupError, DownloadError, store.StoreError, LockTimeout, OSError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/setup/later")
+def setup_later() -> dict:
+    """Do not open the setup screen by itself in this profile any more."""
+
+    from app.services.local_models import setup
+
+    _require_enabled()
+    return setup.later()
+
+
+@router.post("/setup/forget")
+def forget_setup() -> dict:
+    """This profile no longer waits for the model it asked for. Downloads are not touched."""
+
+    from app.services.local_models import setup
+
+    _require_enabled()
+    return setup.forget()
+
+
+@router.post("/setup/finish")
+def finish_setup(request: FinishRequest) -> dict:
+    """Have the model answer once, then make it this profile's chat model."""
+
+    from app.services.local_models import setup, store
+
+    _require_enabled()
+    try:
+        return setup.finish(request.switch)
+    except (setup.SetupError, store.StoreError, LockTimeout) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put("/preferences")
+def set_preferences(request: PreferencesRequest) -> dict:
+    """Whether interrupted downloads carry on by themselves, for everyone on this computer."""
+
+    from app.services.local_models import preferences
+    from app.services.local_models.downloads import DOWNLOADS
+
+    _require_enabled()
+    try:
+        DOWNLOADS.set_auto_resume(request.auto_resume)
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="That could not be saved.") from exc
+    return {"auto_resume": preferences.auto_resume()}
+
+
+def _licence_required(exc) -> HTTPException:
+    detail = {"code": "licence_required", "message": str(exc), "licence": exc.licence}
+    return HTTPException(status_code=409, detail=detail)
 
 
 @router.post("/install")
@@ -129,8 +229,9 @@ def cancel_speed_check() -> dict:
 
 @router.get("/models")
 def models() -> dict:
-    """The stored models, and the disk space they and unfinished downloads take."""
+    """The stored models, what this profile uses each for, and the disk space they take."""
 
+    from app.services.llm_registry.features import used_for
     from app.services.local_models import store
     from app.services.local_models.downloads import DOWNLOADS
 
@@ -139,8 +240,10 @@ def models() -> dict:
         place = store.current_home()
     except (store.StoreError, LockTimeout) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    used = used_for()
     shown = [{**entry, "total_bytes": store.total_bytes(entry), "available": store.available(entry),
-              "folder": str(store.entry_folder(entry))} for entry in entries]
+              "folder": str(store.entry_folder(entry)), "used_for": used.get(entry["id"], [])}
+             for entry in entries]
     return {
         "models": shown,
         "home": str(store.models_root()),
@@ -194,7 +297,7 @@ def downloads() -> dict:
 
 @router.get("/downloads/events")
 async def download_events() -> StreamingResponse:
-    """The downloads as they change (SSE). Ends once none is waiting or running."""
+    """The downloads and the engine's install as they change (SSE). Ends once nothing runs."""
 
     from app.core import shutdown
     from app.services.local_models.downloads import DOWNLOADS
@@ -203,14 +306,17 @@ async def download_events() -> StreamingResponse:
         last, sent = None, 0.0
         while not shutdown.requested():
             items = await asyncio.to_thread(DOWNLOADS.snapshot)
-            data = json.dumps({"downloads": items})
+            engine = INSTALL_JOB.snapshot()
+            data = json.dumps({"downloads": items, "install": engine})
             if data != last:
                 last, sent = data, time.monotonic()
                 yield f"data: {data}\n\n"
             elif time.monotonic() - sent > 15:
                 sent = time.monotonic()
                 yield ": keep-alive\n\n"
-            if not any(item["state"] in ("queued", "downloading", "verifying") for item in items):
+            if engine["state"] != "running" and not any(
+                item["state"] in ("queued", "downloading", "verifying") for item in items
+            ):
                 break
             await asyncio.sleep(0.5)
         yield "event: end\ndata: {}\n\n"
@@ -230,8 +336,7 @@ def start_download(request: DownloadRequest) -> dict:
     try:
         return DOWNLOADS.start(request.model_id, accept_licence=request.accept_licence)
     except LicenceRequired as exc:
-        detail = {"code": "licence_required", "message": str(exc), "licence": exc.licence}
-        raise HTTPException(status_code=409, detail=detail) from exc
+        raise _licence_required(exc) from exc
     except (DownloadError, store.StoreError, LockTimeout, OSError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -255,12 +360,17 @@ def change_download(download_id: str, action: str) -> dict:
 
 @router.post("/models/import")
 def import_model(request: ImportRequest) -> dict:
-    """Start copying a GGUF file into Neo's store; poll GET /models/import."""
+    """Start copying a GGUF file into Neo's store; poll GET /models/import.
 
+    The engine tries the model before it is added, so it is installed first if need be.
+    """
+
+    from app.services.local_models import setup
     from app.services.local_models.imports import IMPORT_JOB
 
     _require_enabled()
     try:
+        setup.ensure_engine()
         return IMPORT_JOB.start(request.path, request.projector_path)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -300,10 +410,15 @@ def delete_model(model_id: str) -> dict:
         current = supervisor_module._SUPERVISOR
         path = store.model_path(marked)
         using = [i for i in current.running() if i.config.model == path] if current else []
-        if any(instance.active or instance.waiting for instance in using):
-            raise store.StoreError("That model is answering right now; try again.")
-        for instance in using:
-            current.stop(instance, reason="model deleted")
+        # Work nobody waits for, such as reading ahead, gives way; an answer does not.
+        with scheduler.foreground(NATIVE_ENGINE_KEY):
+            end = time.monotonic() + BACKGROUND_STOPS_SECONDS
+            while any(instance.active or instance.waiting for instance in using):
+                if time.monotonic() > end:
+                    raise store.StoreError("That model is answering right now; try again.")
+                time.sleep(0.05)
+            for instance in using:
+                current.stop(instance, reason="model deleted")
 
     try:
         store.delete(model_id, release)

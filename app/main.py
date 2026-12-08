@@ -367,12 +367,14 @@ def _claim_data_and_recover() -> None:
         native_supervisor.reap_orphans()
         if get_settings().native_runtime_enabled:
             # Finish a model delete a crash interrupted, adopt a model whose files were in
-            # place, and clear what an import or download left. Nothing is downloaded.
-            from app.services.local_models import downloads
+            # place, and clear what an import or download left. Then downloads that were
+            # interrupted carry on, unless that is turned off.
+            from app.services.local_models import downloads, setup
             from app.services.local_models import store as native_models
 
             native_models.recover()
             downloads.DOWNLOADS.recover()
+            setup.carry_on_at_start()
     except Exception:  # noqa: BLE001 - leftovers must never stop Neo from starting
         _LOG.exception("native_reap_failed")
     # Guest sessions live only in this process's memory, so guest storage found at

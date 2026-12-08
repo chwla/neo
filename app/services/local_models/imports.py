@@ -254,8 +254,23 @@ class ImportJob:
         with self._lock:
             self._state.update(stage=stage, done=done, total=total)
 
+    @staticmethod
+    def _wait_for_engine(cancel: threading.Event) -> None:
+        from app.services.native_runtime.service import INSTALL_JOB, engine_state
+
+        if engine_state() == "ready":
+            return
+        while INSTALL_JOB.running():
+            if cancel.wait(0.3):
+                raise ModelImportError("The import was cancelled.")
+        failed = INSTALL_JOB.snapshot().get("error")
+        if failed:
+            raise ModelImportError(f"The built-in engine could not be installed. {failed}")
+
     def _run(self, source: str, projector: str | None, cancel: threading.Event) -> None:
         try:
+            self._progress("engine", 0, 0)
+            self._wait_for_engine(cancel)
             entry = import_model(source, projector, progress=self._progress, cancel=cancel)
             outcome = {"state": "done", "model_id": entry["id"],
                        "already_present": bool(entry.get("already_present"))}

@@ -132,25 +132,50 @@ class LocalModelsService:
     def native_catalogue(
         self, *, goals: Sequence[str] = ("chat",), fresh: bool = False
     ) -> dict[str, Any]:
-        """Models for the built-in engine, judged for this computer, and three to pick from."""
+        """Models for the built-in engine, judged for this computer, and up to three to pick from.
 
-        from app.services.local_models import downloads, pressure
+        Only a model that passed Neo's everyday test is suggested. There may be none.
+        """
+
+        from app.services.local_models import downloads, pressure, setup, suitability
         from app.services.native_runtime import residency
+        from app.services.provider_runtime.memory_budget import SystemMemory
 
         chosen = _checked_goals(goals)
         memory = pressure.read()
-        found = pressure.spare(probe.detect_native(fresh=fresh), memory)
+        machine = probe.detect_native(fresh=fresh)
+        found = pressure.spare(machine, memory)
         models = catalog.native_models()
-        ranked = rank(models, found, goals=chosen, limit=len(models), include_unfit=True)
-        # One model does everything in Neo, Agent Mode included, so the three suggestions
-        # are ones whose tool calls were verified, where there are any.
-        dependable = [
-            item for item in ranked if catalog.capabilities(item.model)["tools"] == "verified"
-        ]
+
+        # What ordinary use of each model takes, and what it may take with the other programs
+        # left alone: what is free now, and what Neo's own engine would give back.
+        needs = {m["id"]: residency.expected(m, memory.total_gb) / 1024**3 for m in models}
         free_gb = memory.available_gb + residency.held_gb()
+        spare_gb = free_gb - SystemMemory(memory.total_gb, 0.0).headroom_gb
+
+        def room(item: Recommendation) -> bool:
+            return not memory.total_gb or needs[item.model["id"]] <= spare_gb
+
+        def judged(computer: Machine) -> tuple[list[Recommendation], dict[str, Recommendation]]:
+            ranked = rank(models, computer, goals=chosen, limit=len(models), include_unfit=True)
+            able = [i for i in ranked if suitability.suggestible(i.model)]
+            # Fitting is not enough: a suggested model also leaves the rest of the computer
+            # alone and keeps up with reading, unless no model here does. Of those, one with
+            # a weak spot is suggested only if there is no other.
+            well = [i for i in able if room(i) and suitability.keeps_up(i)]
+            sound = [i for i in well if suitability.sound(i.model)]
+            return ranked, choices(sound) or choices(well) or choices(able)
+
+        ranked, suggested = judged(found)
+        nothing = None if suggested else suitability.nothing_to_suggest(
+            ranked, found, found is not machine and bool(judged(machine)[1])
+        )
+        sizes = setup.sizes(models)
 
         def present(item: Recommendation) -> dict[str, Any]:
             stored = downloads.installed(item.model["native"])
+            fits, need = item.fit.tier != "too_big", needs[item.model["id"]]
+            now = fits and need <= free_gb
             return {
                 "id": item.model["id"], "name": item.model.get("display_name"),
                 "download_bytes": item.model["download_bytes"],
@@ -158,8 +183,17 @@ class LocalModelsService:
                 "capabilities": catalog.capabilities(item.model),
                 "fit": item.fit.as_dict(), "score": round(item.score, 1),
                 # Whether there is room for it now, without closing anything.
-                "fits_now": item.fit.tier != "too_big" and item.fit.required_gb <= free_gb,
+                "fits_now": now,
+                "memory_gb": round(need, 1),
+                # Whether it would also leave other programs their room and keep up.
+                "runs_well": fits and room(item) and suitability.keeps_up(item),
                 "plain": wording.plain(item.model, item.fit),
+                "uses": suitability.uses(item.model),
+                "tested": bool(suitability.tested(item.model)),
+                "passed": suitability.passed(item.model),
+                "suggestible": suitability.suggestible(item.model),
+                "warnings": suitability.warnings(item, room=room(item) or not now),
+                "setup": sizes[item.model["id"]],
                 "store_id": stored["id"] if stored else None,
             }
 
@@ -167,10 +201,8 @@ class LocalModelsService:
             "machine": {**found.as_dict(), "summary": wording.describe_machine(found)},
             "goals": chosen,
             "memory": memory.as_dict(),
-            "choices": {
-                name: item.model["id"]
-                for name, item in (choices(dependable) or choices(ranked)).items()
-            },
+            "choices": {name: item.model["id"] for name, item in suggested.items()},
+            "nothing_to_suggest": nothing,
             "models": [present(item) for item in ranked],
             "support": [
                 {"id": model["id"], "name": model.get("display_name"),
