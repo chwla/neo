@@ -71,6 +71,9 @@ const SkillsPanel = lazyPanel(() => import("./SkillsPanel.jsx"));
 const CompareModels = lazyPanel(() => import("./CompareModels.jsx"));
 const LocalModels = lazyPanel(() => import("./LocalModels.jsx"));
 const LocalLibrary = lazyPanel(() => import("./LocalLibrary.jsx"));
+const ModelSwitch = lazyPanel(() => import("./ModelSwitch.jsx"), null);
+const FeatureNotice = lazyPanel(() => import("./FeatureNotice.jsx"), null);
+const EngineSettings = lazyPanel(() => import("./EngineSettings.jsx"));
 const LocalSetup = lazyPanel(() => import("./LocalSetup.jsx"));
 const LocalAiCard = lazyPanel(() => import("./LocalAiCard.jsx"));
 const Notes = lazyPanel(() => import("./Notes.jsx"));
@@ -125,6 +128,7 @@ const PANEL_PRELOADS = {
   contextMemory: ContextMemory,
   memoryRetrieval: MemoryRetrieval,
   commandSandbox: CommandSandbox,
+  engine: EngineSettings,
   lsp: LspPanel,
   reliableWebSearch: WebSearch,
   providerRuntime: ProviderRuntime,
@@ -1353,6 +1357,9 @@ export function ChatMessage({
                 onOpenCalendar={onOpenCalendar}
               />
             ) : null}
+            {message.metadata?.timings?.cloud ? (
+              <div className="message-cloud">Answered by a cloud model: {message.metadata.timings.cloud}</div>
+            ) : null}
             {message.failed && (
               <div className="chat-message-status">Not sent. Edit and try again.</div>
             )}
@@ -1916,6 +1923,7 @@ export const ChatComposer = memo(function ChatComposer({
   //: Why Neo cannot answer yet and what to press: { text, action }, or null.
   modelNotice = null,
   onOpenLocalSetup,
+  onOpenAiSettings,
   agentMessage,
   attachments = [],
   images = [],
@@ -2203,11 +2211,11 @@ export const ChatComposer = memo(function ChatComposer({
         {modelNotice && !externalEngine ? (
           <div className="composer-usage-warning">
             <span>
-              <span>{modelNotice.text}</span>
-              <button type="button" className="composer-notice-action" onClick={onOpenLocalSetup}>{modelNotice.action}</button>
+              <span role="status">{modelNotice.text}</span>
+              {modelNotice.action ? <button type="button" className="composer-notice-action" onClick={onOpenLocalSetup}>{modelNotice.action}</button> : null}
             </span>
           </div>
-        ) : null}
+        ) : mode === "agent" && !externalEngine ? <FeatureNotice feature="agent" model={llmId} onOpen={onOpenAiSettings} /> : null}
         {externalEngine && liveWarnings.length ? (
           <div className="composer-usage-warning">
             {liveWarnings.map((limit) => (
@@ -2639,9 +2647,15 @@ export const ChatComposer = memo(function ChatComposer({
                 disabled={disabled}
                 aria-label="Choose LLM"
               >
-                {llms.filter((llm) => llm.enabled).map((llm) => (
-                  <option key={llm.id} value={llm.id}>{llm.name} / {llm.model}</option>
-                ))}
+                {[["On this computer", true], ["Sent to another service", false]].map(([label, here]) => {
+                  const group = llms.filter((llm) => llm.enabled && (llm.on_this_computer !== false) === here
+                    && (llm.available !== false || llm.id === llmId));
+                  return group.length ? (
+                    <optgroup key={label} label={label}>
+                      {group.map((llm) => <option key={llm.id} value={llm.id}>{modelName(llm)}</option>)}
+                    </optgroup>
+                  ) : null;
+                })}
               </select>
               <svg className="chat-llm-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                 strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -2726,6 +2740,10 @@ export const ChatComposer = memo(function ChatComposer({
     </div>
   );
 });
+
+function modelName(llm) {
+  return llm.title || `${llm.name} / ${llm.model}`;
+}
 
 const EMPTY_PROVIDER_FORM = {
   id: "",
@@ -2987,6 +3005,8 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
     return options;
   }
 
+  const builtIn = providerForm.provider_type === "native";
+
   async function testRoute(routeName) {
     setTestingId(routeName); setError("");
     try {
@@ -3016,8 +3036,14 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
                 <div className="llm-config-title">
                   <strong>{provider.name}</strong><span>{provider.enabled ? "Enabled" : "Disabled"}</span>
                 </div>
-                <div className="llm-config-meta">{provider.provider_type} · {provider.base_url || "No endpoint"}</div>
-                <div className="llm-config-meta">Key: {provider.api_key_ref || "not required"} {provider.api_key_configured ? "(available)" : ""}</div>
+                {provider.provider_type === "native" ? (
+                  <div className="llm-config-meta">Neo built-in · runs on the computer Neo is installed on</div>
+                ) : (
+                  <>
+                    <div className="llm-config-meta">{provider.provider_type} · {provider.base_url || "No endpoint"}</div>
+                    <div className="llm-config-meta">Key: {provider.api_key_ref || "not required"} {provider.api_key_configured ? "(available)" : ""}</div>
+                  </>
+                )}
                 {registry.models.filter((model) => model.provider_id === provider.id).map((model) => (
                   <button type="button" className="llm-model-row" key={model.id} onClick={() => editModel(model)}>
                     {model.display_name || model.model_name} · {model.enabled ? "enabled" : "disabled"}
@@ -3049,7 +3075,8 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
         <form className="llm-config-form" onSubmit={saveProvider}>
           <div className="llm-section-heading">{editingProviderId ? "Edit provider" : "Add provider"}</div>
           <Field label="Connection type">
-            <select value={providerForm.provider_type} onChange={(event) => updateProviderField("provider_type", event.target.value)}>
+            <select value={providerForm.provider_type} disabled={builtIn} onChange={(event) => updateProviderField("provider_type", event.target.value)}>
+              {builtIn && <option value="native">Neo built-in</option>}
               <option value="ollama">Local / Ollama</option>
               <option value="openai_compatible">OpenAI-compatible / API or local</option>
               <option value="disabled">Disabled</option>
@@ -3061,12 +3088,16 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
           <Field label="Display name">
             <input value={providerForm.name} onChange={(event) => updateProviderField("name", event.target.value)} required />
           </Field>
-          <Field label="Endpoint">
-            <input value={providerForm.base_url} onChange={(event) => updateProviderField("base_url", event.target.value)} placeholder="https://provider.example/v1" />
-          </Field>
-          <Field label="API key environment variable">
-            <input value={providerForm.api_key_ref} onChange={(event) => updateProviderField("api_key_ref", event.target.value)} placeholder="OPENAI_API_KEY" />
-          </Field>
+          {builtIn ? <p className="dialog-caption">Neo&apos;s own engine has no address or key to set.</p> : (
+            <>
+              <Field label="Endpoint">
+                <input value={providerForm.base_url} onChange={(event) => updateProviderField("base_url", event.target.value)} placeholder="https://provider.example/v1" />
+              </Field>
+              <Field label="API key environment variable">
+                <input value={providerForm.api_key_ref} onChange={(event) => updateProviderField("api_key_ref", event.target.value)} placeholder="OPENAI_API_KEY" />
+              </Field>
+            </>
+          )}
           <Field label="Default model name">
             <input value={providerForm.default_model} onChange={(event) => updateProviderField("default_model", event.target.value)} />
           </Field>
@@ -3366,6 +3397,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const [showContextMemory, setShowContextMemory] = useState(false);
   const [showMemoryRetrieval, setShowMemoryRetrieval] = useState(false);
   const [showCommandSandbox, setShowCommandSandbox] = useState(false);
+  const [showEngine, setShowEngine] = useState(false);
   const [showLsp, setShowLsp] = useState(false);
   const [showReliableWebSearch, setShowReliableWebSearch] = useState(false);
   const [showMemory, setShowMemory] = useState(false);
@@ -3527,6 +3559,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const openSettingsPage = useCallback((id) => {
     const dialog = {
       models: setShowLlmSettings,
+      engine: setShowEngine,
       agents: setShowAgentSettings,
       rules: setShowRulesSettings,
       github: setShowGitHub,
@@ -3546,7 +3579,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     else if (id === "projects") openProjects();
     else if (id === "files") openFiles();
     else if (id === "repos") openRepos();
-  }, [openProjects, openFiles, openRepos]);
+    else if (id === "localModels") openLocalModels();
+  }, [openProjects, openFiles, openRepos, openLocalModels]);
   // What the next turn will be. A per-message choice, not a view: the thread
   // stays where it is either way.
   const [chatMode, setChatMode] = useState("chatbot");
@@ -3798,12 +3832,17 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   useEffect(() => {
     if (localAi?.card) LocalAiCard.preload().then(() => setLocalCardLoaded(true), () => {});
   }, [localAi?.card]);
+  //: The model being switched to, while Neo looks at what that changes or asks about it.
+  const [switching, setSwitching] = useState(null);
+  const [switchNote, setSwitchNote] = useState("");
+  const switchNoteTimer = useRef(0);
   const modelNotice = useMemo(() => {
+    if (switchNote) return { text: switchNote };
     if (!localAi?.enabled || localAi.chatReady) return null;
     return localAi.busy
       ? { text: "Neo can answer once its AI is set up.", action: "See progress" }
       : { text: localAi.why || "Neo needs a model before it can answer.", action: "Set up" };
-  }, [localAi]);
+  }, [localAi, switchNote]);
 
   // Ask the backend to read ahead what the next message will send: the open
   // chat's prompt and history, then the router's. Event driven only -- Neo
@@ -5026,16 +5065,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setShowResearch(false); setShowNotes(false); setShowProjects(false); setShowTasks(false); setShowRepos(false); setShowFiles(true);
   }
 
-  async function handleLlmChange(llmId) {
-    const previous = selectedLlmId;
-    try {
-      const config = await api.selectLlm(llmId);
-      setLlms(config.llms || []);
-      setSelectedLlmId(config.active_id);
-    } catch (error) {
-      setSelectedLlmId(previous);
-      setStatusError(errorMessage(error));
-    }
+  // The newest choice wins: an older one that ends late never closes a newer question.
+  const endSwitch = (id) => setSwitching((current) => (current?.id === id ? null : current));
+  function handleLlmSwitched(id, config, text) {
+    endSwitch(id);
+    handleLlmConfigChanged(config);
+    setSwitchNote(text);
+    window.clearTimeout(switchNoteTimer.current);
+    switchNoteTimer.current = window.setTimeout(() => setSwitchNote(""), 8000);
   }
 
   const toggleSidebar = useCallback(() => {
@@ -5285,7 +5322,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onAttachFiles: handleAttachFiles,
     onRemoveAttachment: handleRemoveAttachment,
     onSubmit: handleSendMessage,
-    onLlmChange: handleLlmChange,
+    onLlmChange: (id) => setSwitching(llms.find((llm) => llm.id === id)),
     onRepoChange: (repoId) => updateChatAgentSettings({ repo_id: repoId }),
     onAgentDefinitionChange: (id) => updateChatAgentSettings({ agent_definition_id: id }),
     onAgentModeChange: (nextMode) => updateChatAgentSettings({ agent_mode: nextMode }),
@@ -5306,6 +5343,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenSkillsPanel: () => setShowSkills(true),
     onOpenUsagePanel: () => setShowUsage(true),
     onOpenLocalSetup: openLocalSetup,
+    onOpenAiSettings: () => openSettings("ai"),
     onOpenDisclosurePicker: openDisclosurePicker,
     onOpenDisclosureGrants: openDisclosureGrants,
     onClearDisclosure: () => setSharedChatMessage(null),
@@ -5474,6 +5512,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       ) : showGallery ? (
         <Gallery
           initialItemId={initialGalleryItemId}
+          onOpenAiSettings={() => openSettings("ai")}
           onOpenChat={(chatId) => {
             setShowGallery(false);
             setInitialGalleryItemId(null);
@@ -5495,6 +5534,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         <Repos onOpenFile={(fileId) => { setInitialFileId(fileId); setShowRepos(false); setShowFiles(true); }} />
       ) : showResearch ? (
         <Research
+          onOpenAiSettings={() => openSettings("ai")}
           memoryEnabled={memoryEnabled}
           memoryIncognito={memoryIncognito}
           onOpenNote={(noteId) => {
@@ -5568,7 +5608,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
              runs with the folder tools withheld rather than being refused. */
           disabled={sending && !steeringSessionId}
           llms={llms}
-          llmId={selectedLlmId}
+          llmId={switching?.id || selectedLlmId}
           mode={chatMode}
           onModeChange={setChatMode}
           repos={agentRepos}
@@ -5591,6 +5631,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           compacting={compacting}
           {...composerActions}
         />
+        {switching && (
+          <ModelSwitch key={switching.id} entry={switching} name={switching.title || switching.model}
+            onDone={handleLlmSwitched}
+            onClose={(id, problem) => { endSwitch(id); if (problem) setStatusError(problem); }} />
+        )}
         {showDisclosurePicker && (
           <Modal title="Add from Neo" onClose={() => setShowDisclosurePicker(false)}>
             <p>Choose one earlier message or note to share with the selected coding engine on the next turn.</p>
@@ -5740,6 +5785,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       {showGitHub && <Modal title="GitHub" {...fromSettings(setShowGitHub)} wide><GitHub onClose={() => setShowGitHub(false)} /></Modal>}
       {showContextMemory && <Modal title="Context Memory" {...fromSettings(setShowContextMemory)} wide><ContextMemory /></Modal>}
       {showMemoryRetrieval && <Modal title="Workspace Retrieval" {...fromSettings(setShowMemoryRetrieval)} wide><MemoryRetrieval /></Modal>}
+      {showEngine && <Modal title="Built-in engine" {...fromSettings(setShowEngine)} className="la-dialog"><EngineSettings /></Modal>}
       {showCommandSandbox && <Modal title="Command Sandbox" {...fromSettings(setShowCommandSandbox)} wide><CommandSandbox /></Modal>}
       {showLsp && <Modal title="Language Server Protocol" {...fromSettings(setShowLsp)} wide><LspPanel /></Modal>}
       {showReliableWebSearch && <Modal title="Reliable Web Search" {...fromSettings(setShowReliableWebSearch)} wide><WebSearch /></Modal>}

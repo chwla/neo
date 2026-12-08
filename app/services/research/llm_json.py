@@ -188,6 +188,8 @@ class LLMBudget:
         #: Consecutive provider failures, and why the model is considered gone (or "").
         self.failure_streak = 0
         self.down_reason = ""
+        #: Hosted models that answered because the first choice could not.
+        self.cloud: set[str] = set()
 
     @property
     def model_down(self) -> bool:
@@ -516,6 +518,8 @@ def call_json[T: BaseModel](
             budget.note_failure(error)
             raise error from exc
         budget.note_success()
+        if meta.get("cloud"):
+            budget.cloud.add(meta["cloud"])
         elapsed = budget.clock() - started
         try:
             value, truncated = _extract(raw, keys)
@@ -750,6 +754,7 @@ def _ask(
                 "prompt_tokens": getattr(result, "prompt_tokens", None),
                 "completion_tokens": getattr(result, "completion_tokens", None),
                 "load_seconds": load_ms / 1000 if isinstance(load_ms, (int, float)) else None,
+                "cloud": getattr(result, "cloud", None),
             },
         )
     return client.chat(messages, temperature=0.1), {}

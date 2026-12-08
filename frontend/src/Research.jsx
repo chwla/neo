@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import FeatureNotice from "./FeatureNotice.jsx";
 import ResearchReport, { parseReport, revealAbout, tidyTitle } from "./ResearchReport.jsx";
 import Icon from "./WorkspaceIcon.jsx";
 
@@ -205,7 +206,7 @@ export function plannedChild(plan, targetId) {
  * that were used or set aside (with the reason), and the plan with how well each research
  * question ended up covered.
  */
-export default function Research({ onOpenNote, memoryEnabled, memoryIncognito }) {
+export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, memoryIncognito }) {
   const [question, setQuestion] = useState("");
   const [depth, setDepth] = useState("standard");
   //: Set once the person picks a depth, so the default below never overrides it.
@@ -374,6 +375,7 @@ export default function Research({ onOpenNote, memoryEnabled, memoryIncognito })
   const evidence = useMemo(() => run?.evidence || [], [run]);
   const claims = useMemo(() => run?.claims || [], [run]);
   const trace = run?.trace || null;
+  const cloud = trace?.diagnostics?.inference?.cloud || "";
   const metrics = run?.metadata?.metrics || null;
   const legacy = Boolean(run?.legacy && Object.keys(run.legacy).length);
 
@@ -584,6 +586,7 @@ export default function Research({ onOpenNote, memoryEnabled, memoryIncognito })
 
           {composing || !run ? (
             <div className="rs-composer">
+              <FeatureNotice feature="research" onOpen={onOpenAiSettings} />
               <div className="rs-composer-head">
                 <h1>What do you want answered?</h1>
                 <p>Neo works out what needs to be established, searches and reads sources, keeps only evidence that answers the question, and reports what it could and could not verify. Preview the plan to see the research questions first.</p>
@@ -705,7 +708,7 @@ export default function Research({ onOpenNote, memoryEnabled, memoryIncognito })
                   {!live && runClock(latest, false) && <span>{runClock(latest, false)}</span>}
                 </div>
                 <h1 className="rs-question-title">{(!live && reportTitle) || run.user_query}</h1>
-                {!live && (confidence || facts.length > 0 || completion) && (
+                {!live && (confidence || facts.length > 0 || completion || cloud) && (
                   <div className="rs-hero-meta">
                     {confidence && (
                       <button
@@ -724,6 +727,7 @@ export default function Research({ onOpenNote, memoryEnabled, memoryIncognito })
                     {completion && completion[0] !== "Complete" && (
                       <span className={`rs-chip ${completion[1]}`.trim()}>{completion[0]}</span>
                     )}
+                    {cloud && <span className="rs-hero-facts">Answered by a cloud model: {cloud}</span>}
                     {facts.length > 0 && <span className="rs-hero-facts">{facts.join(" · ")}</span>}
                   </div>
                 )}

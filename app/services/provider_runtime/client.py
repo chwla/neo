@@ -63,6 +63,8 @@ class ProviderRuntimeClient(BaseLLMClient):
         #: Every provider request this client made, in order. A chat turn reads
         #: these from all of its clients to count its model calls exactly.
         self.request_ids: list[str] = []
+        #: Which of them a hosted fallback answered, and which model that was.
+        self.cloud: dict[str, str] = {}
 
     def derive(
         self,
@@ -178,6 +180,9 @@ class ProviderRuntimeClient(BaseLLMClient):
                 provider=str(result.route.get("provider") or ""),
             )
         self.request_ids.append(result.request_id)
+        cloud = result.route.get("cloud")
+        if cloud:
+            self.cloud[result.request_id] = cloud
         request = self.runtime.request(result.request_id) or {}
         thinking = (request.get("metadata") or {}).get("thinking")
         self.last_metadata = {
@@ -203,6 +208,7 @@ class ProviderRuntimeClient(BaseLLMClient):
             provider_name=result.route.get("provider"),
             model_name=result.route.get("model"),
             fallback_used=self.last_metadata["fallback_used"],
+            cloud=cloud,
             provider_request_id=result.request_id,
             finish_reason=result.finish_reason,
             load_ms=result.usage.get("load_ms"),
@@ -261,6 +267,9 @@ class ProviderRuntimeClient(BaseLLMClient):
                 "finish_reason": (session.get("metadata") or {}).get("finish_reason"),
             }
             thinking = (session.get("metadata") or {}).get("thinking")
+            cloud = (session.get("metadata") or {}).get("cloud")
+            if cloud:
+                self.cloud[session["id"]] = cloud
             yield {
                 "type": "done",
                 "prompt_tokens": usage.get("prompt_tokens"),

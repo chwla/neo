@@ -26,6 +26,9 @@ _FEATURES = (
     ("pictures", "Picture descriptions", "vision"),
     ("meaning_search", "Search by meaning (memory, gallery, research)", "embedding"),
 )
+#: What Neo's tests of a catalogue model call these features. Research is left out: its
+#: result depends on what the web returned as much as on the model.
+_TESTED_AS = {"chat": "chat", "agent": "agent", "code_suggestions": "coding"}
 _OLLAMA_TIMEOUT_SECONDS = 2
 _ENGINE_PROBLEMS = {
     "off": ("The built-in engine is turned off.", "Turn it on, or choose another model."),
@@ -51,6 +54,10 @@ def _ollama_models(base_url: str, seen: dict[str, set[str] | None]) -> set[str] 
         except (requests.RequestException, ValueError, AttributeError):
             seen[base_url] = None
     return seen[base_url]
+
+
+def ollama_answers(base_url: str) -> bool:
+    return _ollama_models(str(base_url).rstrip("/"), {}) is not None
 
 
 def _problem(
@@ -98,6 +105,23 @@ def _limits(feature: str, provider: dict, model: dict) -> tuple[str, str] | None
             "instructions instead. It may need more steps.",
             "Choose a model with verified tool calls.",
         )
+    count = _weak_at(model, _TESTED_AS.get(feature)) if managed else None
+    if count:
+        return (f"It got {count[0]} of {count[1]} right in Neo's own test of this.",
+                "Choose another model.")
+    return None
+
+
+def _weak_at(model: dict, use: str | None) -> tuple[int, int] | None:
+    """How a model from Neo's catalogue did at something it was found to be weak at."""
+
+    from app.services.local_models import catalog, suitability
+
+    sha256 = (model.get("metadata") or {}).get("sha256")
+    for known in catalog.native_models() if use and sha256 else ():
+        if any(file["sha256"] == sha256 for file in known["native"]["files"]):
+            return next(((row["right"], row["of"]) for row in suitability.uses(known)
+                         if row["use"] == use and row["level"] == "weak"), None)
     return None
 
 

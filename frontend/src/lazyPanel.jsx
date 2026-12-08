@@ -23,8 +23,9 @@ class PanelErrorBoundary extends Component {
 // tries again rather than inheriting a failure from the background. Each
 // mounted panel picks its component once: one already downloaded renders at
 // once, with no loading flash; one that is not keeps the fallback above. An
-// open panel never swaps component type under its own state.
-export function lazyPanel(load) {
+// open panel never swaps component type under its own state. A part that appears only
+// when there is something to say passes `null` as its fallback.
+export function lazyPanel(load, fallback = <p role="status" aria-live="polite">Loading…</p>) {
   let resolved = null;
   let inflight = null;
   const preload = () => {
@@ -48,7 +49,7 @@ export function lazyPanel(load) {
     const [Panel] = useState(() => resolved ?? LazyPanel);
     return (
       <PanelErrorBoundary>
-        <Suspense fallback={<p role="status" aria-live="polite">Loading…</p>}>
+        <Suspense fallback={fallback}>
           <Panel {...props} />
         </Suspense>
       </PanelErrorBoundary>

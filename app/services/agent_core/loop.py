@@ -184,13 +184,15 @@ class AgentLoop:
         # Source tags are recovered from the committed session row at write time.
         label = self._egress(session.id).label
         try:
-            chunks = [
-                event
-                for event in store.list_events(session.id, limit=2000)
-                if event.get("type") == events.CHUNK and (event.get("content") or "").strip()
-            ]
+            said = store.list_events(session.id, limit=2000)
         except Exception:  # pragma: no cover - the run is over; this is cosmetic
-            chunks = []
+            said = []
+        chunks = [
+            event
+            for event in said
+            if event.get("type") == events.CHUNK and (event.get("content") or "").strip()
+        ]
+        cloud = ", ".join(sorted({event["cloud"] for event in said if event.get("cloud")}))
         last = chunks[-1] if chunks else {}
         totals = {
             "prompt_tokens": sum(int(item.get("prompt_tokens") or 0) for item in chunks),
@@ -214,6 +216,7 @@ class AgentLoop:
                         "provenance": "internal_model",
                         "label_tags": sorted(label.tags),
                         "source_label": to_json(label),
+                        **({"timings": {"cloud": cloud}} if cloud else {}),
                     }),
                     **{key: value for key, value in totals.items() if value},
                 },
@@ -299,6 +302,11 @@ class AgentLoop:
             store.update_session(session_id, {"iterations": session.iterations + 1})
             self._raise_model_label(session_id, turn.source_label)
 
+            if turn.metadata.get("cloud"):
+                self._emit(session_id, events.STATUS, {
+                    "content": f"Answered by a cloud model: {turn.metadata['cloud']}",
+                    "cloud": turn.metadata["cloud"],
+                })
             if turn.content:
                 # The transcript renders the same footer chat does, so the turn's
                 # provider, model, tokens and duration ride with its narration.

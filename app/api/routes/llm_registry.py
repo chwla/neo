@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from app.services.llm_registry import store
 from app.services.llm_registry.features import feature_status
 from app.services.llm_registry.health import check_health
+from app.services.llm_registry.privacy import overview
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.types import (
     HealthRequest,
@@ -34,6 +35,13 @@ def list_features() -> dict:
     """Which model each AI feature uses, where it runs and whether it can work now."""
 
     return {"features": feature_status()}
+
+
+@router.get("/privacy")
+def privacy() -> dict:
+    """What each AI feature uses, and what can leave this computer. Contacts nobody."""
+
+    return overview()
 
 
 @router.get("/providers")
@@ -131,7 +139,9 @@ def update_route(route_name: str, request: RouteUpdate) -> dict:
 
 @router.put("/routes/{route_name}/hosted-fallback")
 def allow_hosted_fallback(route_name: str, request: HostedFallbackRequest) -> dict:
-    """Allow a feature's hosted fallback to be used, or stop allowing it."""
+    """Allow a feature's hosted fallback to be used, or stop allowing it.
+
+    ``choose`` also makes the named model the fallback: the one the person was shown."""
 
     service = _service()
     try:

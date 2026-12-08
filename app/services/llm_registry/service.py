@@ -562,6 +562,14 @@ class LLMRegistryService:
         updates = request.model_dump(exclude_unset=True)
         if "base_url" in updates and updates["base_url"]:
             updates["base_url"] = updates["base_url"].rstrip("/")
+        kinds = {current["provider_type"], updates.get("provider_type") or current["provider_type"]}
+        if "native" in kinds and (
+            len(kinds) > 1
+            or any(updates.get(key, current.get(key)) != current.get(key)
+                   for key in ("base_url", "api_key_ref"))
+        ):
+            raise ValueError("Neo's built-in engine runs on this computer and has no address "
+                             "or key to change.")
         updates["updated_at"] = store.now_iso()
         return store.update_row("workspace_llm_providers", "provider", provider_id, updates)
 
@@ -1107,14 +1115,21 @@ class LLMRegistryService:
         }
 
     def allow_hosted_fallback(
-        self, route_name: str, allow: bool, provider_id: str | None, model_id: str | None
+        self, route_name: str, allow: bool, provider_id: str | None, model_id: str | None,
+        choose: bool = False,
     ) -> dict[str, Any]:
         """Record or withdraw permission to use this route's hosted fallback.
 
         ``provider_id`` and ``model_id`` are the ones the person was asked about, so a
-        permission is never given to a fallback that was changed meanwhile.
+        permission is never given to a fallback that was changed meanwhile. ``choose``
+        makes them the fallback first, in the same step as they are agreed to.
         """
 
+        if allow and choose and provider_id and model_id:
+            self.update_route(
+                route_name,
+                RouteUpdate(fallback_provider_id=provider_id, fallback_model_id=model_id),
+            )
         route = self.get_route(route_name)
         if not route:
             raise LookupError("LLM route not found.")

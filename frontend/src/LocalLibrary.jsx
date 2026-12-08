@@ -10,7 +10,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { api } from "./api.js";
 import { GoalChips, TIER_LABEL, readRememberedGoals, rememberGoals, specLine, toggleGoal } from "./LocalModels.jsx";
 import { localAi, placed, progressOf, size, timeLeft } from "./localAi.js";
-import { Bar, ImportDialog, LicenceDialog, RemoveDialog, SwitchDialog, Uses, Warnings } from "./localAiParts.jsx";
+import { Bar, ImportDialog, LicenceDialog, RemoveDialog, SwitchDialog, Uses, Warnings, asksFirst, movedText } from "./localAiParts.jsx";
 import { CHOICES } from "./LocalSetup.jsx";
 import "./localAi.css";
 
@@ -183,12 +183,11 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
     });
   }
 
-  async function choose(entry) {
-    const config = await api.selectLlm(entry.id);
+  async function choose(entry, told = false) {
+    const config = await api.selectLlm(entry.id, told);
     setDialog(null);
     onModelChanged(config);
-    const moved = (config.moved_routes || []).length;
-    setNotice(`Neo now uses ${entry.name}.${moved ? " Features that follow your chat model use it too." : ""}`);
+    setNotice(movedText(entry.name, config));
     await Promise.all([localAi.refresh(), load()]);
   }
 
@@ -196,8 +195,8 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
   function use(name, find) {
     run(async () => {
       const entry = { ...(await find()), name };
-      const { effects } = await api.llmEffects(entry.id);
-      if (effects.some((effect) => ["worse", "leaves"].includes(effect.kind))) setDialog({ kind: "switch", entry, effects });
+      const { effects, ask } = await api.llmEffects(entry.id);
+      if (asksFirst({ effects, ask })) setDialog({ kind: "switch", entry, effects, ask });
       else await choose(entry);
     });
   }
@@ -340,7 +339,8 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
         <LicenceDialog model={dialog.model} busy={busy} onClose={() => setDialog(null)} onAccept={() => get(dialog.model, dialog.model.licence.id)} />
       ) : null}
       {dialog?.kind === "switch" ? (
-        <SwitchDialog name={dialog.entry.name} effects={dialog.effects} busy={busy} onClose={() => setDialog(null)} onConfirm={() => run(() => choose(dialog.entry))} />
+        <SwitchDialog name={dialog.entry.name} effects={dialog.effects} ask={dialog.ask} busy={busy} onClose={() => setDialog(null)}
+          onConfirm={() => run(() => choose(dialog.entry, Boolean(dialog.ask)))} />
       ) : null}
       {removing ? (
         <RemoveDialog model={removing} busy={busy} error={error} onClose={() => { setDialog(null); setError(""); }}

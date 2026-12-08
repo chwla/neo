@@ -1655,6 +1655,7 @@ class _Run:
                 "structured_output": "json_schema",
                 "thinking": "disabled",
                 "temperature": 0.1,
+                "cloud": ", ".join(sorted(self.llm_budget.cloud)),
             },
             "search": {
                 "providers": [getattr(p, "name", "") for p in self.deps.providers],

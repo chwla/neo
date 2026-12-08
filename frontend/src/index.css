@@ -1027,6 +1027,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--neo-green); }
 .message-edit-form { display: grid; max-width: 100%; gap: 8px; }
 .message-edit-form textarea { min-height: 90px; padding: 10px; resize: vertical; }
 .chat-message-status { color: var(--neo-danger); font: 10px "JetBrains Mono", monospace; }
+.message-cloud { margin-top: 8px; color: var(--neo-fg-7); font-size: 12px; }
 
 /* ---------------------------------------------------------------------------
    Composer. One rounded card outlined in terminal green: message line on top

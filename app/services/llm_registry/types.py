@@ -137,6 +137,8 @@ class HostedFallbackRequest(BaseModel):
     #: The fallback the person was shown when they allowed it.
     provider_id: str | None = None
     model_id: str | None = None
+    #: Make that model the fallback first, in the same step.
+    choose: bool = False
 
 
 class HealthRequest(BaseModel):

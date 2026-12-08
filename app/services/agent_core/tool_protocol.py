@@ -251,6 +251,7 @@ def request_tool_calls(
                 ("model_name", getattr(result, "model_name", None)),
                 ("total_tokens", getattr(result, "total_tokens", None)),
                 ("duration_ms", getattr(result, "duration_ms", None)),
+                ("cloud", getattr(result, "cloud", None)),
             )
             if value is not None
         }

@@ -35,6 +35,7 @@ import { createSetWriter } from "./setWriter.js";
 import WorkspaceIcon from "./WorkspaceIcon.jsx";
 
 const AccountSettings = lazyPanel(() => import("./AccountSettings.jsx"));
+const AiPrivacySettings = lazyPanel(() => import("./AiPrivacySettings.jsx"));
 const AppearanceSettings = lazyPanel(() => import("./AppearanceSettings.jsx"));
 const BackgroundSettings = lazyPanel(() => import("./BackgroundSettings.jsx"));
 const SidebarItemsSettings = lazyPanel(() => import("./SidebarItemsSettings.jsx"));
@@ -54,6 +55,13 @@ export const SETTINGS_SECTIONS = [
     icon: "globe",
     description: "How Neo searches the web, how it tells you a chat has finished, and how hard it works your computer.",
     preload: [],
+  },
+  {
+    id: "ai",
+    title: "AI and privacy",
+    icon: "shield",
+    description: "Which model each feature uses, and what can leave your computer.",
+    preload: [AiPrivacySettings],
   },
   {
     id: "account",
@@ -125,6 +133,8 @@ export const ADVANCED_PAGES = [
     pages: [
       ["models", "Models and providers",
         "Add a model server or an API, choose which model does each job, and set fallbacks.", null],
+      ["engine", "Built-in engine",
+        "Where it runs models, how long they stay loaded, its version and protection.", "engine"],
     ],
   },
   {
@@ -958,6 +968,8 @@ export default function SettingsDialog({
   let body = null;
   if (activeId === "general") {
     body = <GeneralSection profile={profile} />;
+  } else if (activeId === "ai") {
+    body = <AiPrivacySettings onSectionChange={onSectionChange} onOpenPage={onOpenPage} />;
   } else if (activeId === "account") {
     body = <AccountSettings profile={profile} onProfileUpdated={onProfileUpdated} />;
   } else if (activeId === "appearance") {

@@ -31,6 +31,7 @@ class PatchProposalService:
         self.files = WorkspaceFilesService()
         self.generator = generator or self._generate_with_llm
         self._route_name = "patch_proposal"
+        self._cloud: str | None = None
 
     def propose(self, request: PatchProposalRequest) -> dict:
         objective = clean_objective(request.objective)
@@ -93,6 +94,8 @@ class PatchProposalService:
                 content = f"# Patch Proposal\n\n## Objective\n{objective}\n\n{content}"
             if "This patch has not been applied." not in content:
                 content += "\n\n## Notes\nThis patch has not been applied."
+            if self._cloud:
+                content += f"\n\nAnswered by a cloud model: {self._cloud}."
             artifact_type = "patch_proposal"
         else:
             reason = (
@@ -288,6 +291,7 @@ class PatchProposalService:
             temperature=0.1,
             num_predict=2400,
         )
+        self._cloud = getattr(result, "cloud", None)
         return result.content
 
     @staticmethod

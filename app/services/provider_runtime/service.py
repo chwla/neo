@@ -25,6 +25,7 @@ from app.services.llm_registry.engines import (
     engine_traits,
     fallback_allowed,
     loaded_model_names,
+    needs_permission,
     runs_on_this_machine,
 )
 from app.services.llm_registry.providers import build_client
@@ -136,7 +137,7 @@ def _result_usage(result: Any) -> dict[str, Any]:
 
 _FALLBACK_WITHHELD = (
     " Its fallback is a hosted model, and Neo sends nothing there until you allow it in "
-    "Settings, under Models and providers."
+    "Settings, under AI and privacy."
 )
 
 
@@ -647,6 +648,14 @@ class ProviderRuntimeService:
             # Stopping reaches into the call itself on an engine that runs here. A hosted
             # provider is sent exactly what it was sent before: only what its caller asked.
             call_stop = stopped if stops and engine_traits(provider).local else should_stop
+            served = {
+                **route, "provider": provider["provider_type"], "model": model["model_name"]
+            }
+            if fallback and needs_permission(targets[0][:2], (provider, model)):
+                # Said under the answer: it did not come from where this feature usually asks.
+                served["cloud"] = (
+                    f"{model.get('display_name') or model['model_name']} ({provider['name']})"
+                )
             # What has already reached the person in this attempt; read in the handler below.
             partial = ""
             num_ctx = needed_ctx = 0
@@ -738,7 +747,7 @@ class ProviderRuntimeService:
                 return self._finish(
                     request["id"],
                     "completed",
-                    {**route, "provider": provider["provider_type"], "model": model["model_name"]},
+                    served,
                     None,
                     None,
                     attempts,
@@ -820,7 +829,7 @@ class ProviderRuntimeService:
                         return self._finish(
                             request["id"],
                             "completed",
-                            route,
+                            served,
                             None,
                             None,
                             attempts,
@@ -920,6 +929,8 @@ class ProviderRuntimeService:
             metadata["thinking"] = safe_stream_text(thinking)
         if finish_reason:
             metadata["finish_reason"] = finish_reason
+        if route.get("cloud"):
+            metadata["cloud"] = route["cloud"]
         metadata.update(_timing_metadata(usage, latency))
         store.update_request(
             request_id,
