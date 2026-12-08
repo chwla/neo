@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,12 @@ from app.core.config import get_settings
 from app.services.llm import LLMConfig, LLMRegistry, ollama_supports_vision
 from app.services.llm_registry import key_policy, store
 from app.services.llm_registry.engines import (
-    HOSTED_FALLBACK_ALLOWED,
+    HOSTED_FALLBACK,
     NATIVE_ENGINE_KEY,
     engine_traits,
     hosted_fallback_allowed,
+    needs_permission,
+    permission,
     runs_on_this_machine,
 )
 from app.services.llm_registry.types import (
@@ -35,6 +38,9 @@ _LOG = logging.getLogger(__name__)
 _DISCOVERY_ATTEMPTED: set[str] = set()
 #: The native model store's journal sequence last mirrored, per profile database.
 _NATIVE_SYNCED: dict[str, int] = {}
+#: Held while a registry is filled in. Several requests often arrive together just when
+#: there is something to add: a new profile's first ones, or those after a download.
+_FILLING = threading.RLock()
 NATIVE_PROVIDER_ID = "native-default"
 
 #: The routes the composer's model picker binds. Both chat and agent runs are
@@ -78,9 +84,20 @@ class LLMRegistryService:
             self.ensure_defaults()
 
     def ensure_defaults(self) -> None:
+        # The last route is written last, so a profile that has it is complete.
+        if not self.list_providers() or not self.get_route(DEFAULT_ROUTES[-1]):
+            self._seed()
+        self._refresh_environment_default()
+        self._migrate_legacy_json()
+        self._autodiscover_once()
+        self._sync_native_models()
+        self._ensure_default_routes()
+
+    def _seed(self) -> None:
         settings = get_settings()
-        providers = store.list_rows("workspace_llm_providers", "provider", "priority, name")
-        if not providers:
+        with _FILLING:
+            if self.list_providers():
+                return
             provider_type = settings.llm_provider.replace("-", "_")
             if provider_type not in {"ollama", "openai_compatible"}:
                 provider_type = "disabled"
@@ -160,11 +177,6 @@ class LLMRegistryService:
                         "updated_at": now,
                     }
                 )
-        self._refresh_environment_default()
-        self._migrate_legacy_json()
-        self._autodiscover_once()
-        self._sync_native_models()
-        self._ensure_default_routes()
 
     def _sync_native_models(self, *, force: bool = False) -> list[str]:
         """Mirror Neo's own model store into this profile's registry and picker.
@@ -176,21 +188,34 @@ class LLMRegistryService:
         """
 
         settings = get_settings()
-        if not settings.native_runtime_enabled:
+        key = str(settings.database_url)
+        if not settings.native_runtime_enabled or self._native_behind(key, force) is None:
             return []
+        with _FILLING:
+            # Another request may have caught up meanwhile.
+            current = self._native_behind(key, force)
+            return [] if current is None else self._copy_native_models(key, current)
+
+    def _native_behind(self, key: str, force: bool) -> int | None:
+        """The model store's sequence if this profile has yet to catch up with it."""
+
         from app.services.local_models import store as native_store
 
-        key = str(settings.database_url)
         try:
             current = native_store.seq()
         except (native_store.StoreError, OSError) as exc:
             # Other providers must not stop working because this list cannot be read, and
             # no model may be turned off for it.
             _LOG.warning("native_model_store_unreadable error=%s", exc)
-            return []
+            return None
+        synced = self.get_provider(NATIVE_PROVIDER_ID) and _NATIVE_SYNCED.get(key) == current
+        return None if synced and not force else current
+
+    def _copy_native_models(self, key: str, current: int) -> list[str]:
+        from app.services.local_models import store as native_store
+
+        settings = get_settings()
         provider = self.get_provider(NATIVE_PROVIDER_ID)
-        if not force and provider and _NATIVE_SYNCED.get(key) == current:
-            return []
         if provider is None:
             provider = self.create_provider(
                 ProviderCreate(
@@ -662,9 +687,13 @@ class LLMRegistryService:
         perfectly healthy. Seeding the gap is idempotent and cannot disturb a route
         the user has already pointed somewhere.
         """
-        missing = [name for name in DEFAULT_ROUTES if not self.get_route(name)]
-        if not missing:
+        if all(self.get_route(name) for name in DEFAULT_ROUTES):
             return []
+        with _FILLING:
+            return self._add_missing_routes()
+
+    def _add_missing_routes(self) -> list[str]:
+        missing = [name for name in DEFAULT_ROUTES if not self.get_route(name)]
         chat = self.get_route("chat")
         if not chat:
             # Nothing to model a new route on. ensure_defaults seeds the whole set
@@ -805,25 +834,33 @@ class LLMRegistryService:
                 RouteUpdate(
                     provider_id=provider["id"],
                     model_id=model["id"],
-                    metadata={"source": "picker_selection", **self._kept_consent(route_name)},
+                    metadata={"source": "picker_selection"},
                 ),
             )
         self.moved_routes = []
         self._follow_chat(provider, model)
         return True
 
-    def _kept_consent(self, route_name: str) -> dict[str, bool]:
-        """A hosted fallback allowed for a model on this machine stays allowed for another."""
-
-        route = self.get_route(route_name) or {}
-        provider = self.get_provider(route.get("provider_id") or "")
-        model = self.get_model(route.get("model_id") or "")
-        if not provider or not model or not runs_on_this_machine(provider, model):
-            return {}
-        return {HOSTED_FALLBACK_ALLOWED: True} if hosted_fallback_allowed(route) else {}
-
     def _follow_chat(self, provider: dict[str, Any], model: dict[str, Any] | None) -> None:
-        """Move the routes nobody has pointed anywhere along with the chat model.
+        """Move the routes nobody has pointed anywhere along with the chat model."""
+
+        for name, target in self.followers(provider, model):
+            self.update_route(
+                name,
+                RouteUpdate(
+                    provider_id=target["provider_id"],
+                    model_id=target["id"],
+                    metadata={"source": "follows_chat"},
+                ),
+            )
+            self.moved_routes.append(
+                {"route": name, "model": str(target.get("display_name") or target["model_name"])}
+            )
+
+    def followers(
+        self, provider: dict[str, Any], model: dict[str, Any] | None
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """The routes that would move along with this chat model, and to which model.
 
         A new profile's routes all point at Ollama. Someone who then chooses a model on
         Neo's own engine may not have Ollama at all, and Research, code suggestions,
@@ -834,7 +871,8 @@ class LLMRegistryService:
         """
 
         if model is None or not runs_on_this_machine(provider, model):
-            return
+            return []
+        moving: list[tuple[str, dict[str, Any]]] = []
         managed = engine_traits(provider).managed
         for route in self.list_routes():
             name, source = route["route_name"], (route.get("metadata") or {}).get("source")
@@ -857,19 +895,9 @@ class LLMRegistryService:
                      if m.get(capability) and m.get("enabled")),
                     None,
                 )
-            if target is None or target["id"] == route["model_id"]:
-                continue
-            self.update_route(
-                name,
-                RouteUpdate(
-                    provider_id=target["provider_id"],
-                    model_id=target["id"],
-                    metadata={"source": "follows_chat"},
-                ),
-            )
-            self.moved_routes.append(
-                {"route": name, "model": str(target.get("display_name") or target["model_name"])}
-            )
+            if target is not None and target["id"] != route["model_id"]:
+                moving.append((name, target))
+        return moving
 
     def picker_route_target(
         self, model_name: str, base_url: str | None
@@ -1029,8 +1057,78 @@ class LLMRegistryService:
         ):
             updates["metadata"] = {**route.get("metadata", {}), "source": "registry"}
         self._validate_route_targets({**route, **updates})
+        self._keep_permission(route, updates)
         updates["updated_at"] = store.now_iso()
         return store.update_row("workspace_llm_routes", "route", route["id"], updates)
+
+    @staticmethod
+    def _keep_permission(route: dict[str, Any], updates: dict[str, Any]) -> None:
+        """Carry the cloud permission through a change to a route, or drop it.
+
+        Only ``allow_hosted_fallback`` grants one. No other change can add it, and choosing
+        another fallback ends it.
+        """
+
+        given = (route.get("metadata") or {}).get(HOSTED_FALLBACK)
+        if any(
+            key in updates and updates[key] != route.get(key)
+            for key in ("fallback_provider_id", "fallback_model_id")
+        ):
+            given = None
+        metadata = updates.get("metadata")
+        metadata = dict(route.get("metadata") or {} if metadata is None else metadata)
+        metadata.pop(HOSTED_FALLBACK, None)
+        updates["metadata"] = {**metadata, HOSTED_FALLBACK: given} if given else metadata
+
+    def _targets(self, route: dict[str, Any]) -> tuple[tuple[dict, dict], tuple[dict, dict]]:
+        primary, fallback = (
+            (self.get_provider(route.get(f"{prefix}provider_id") or "") or {},
+             self.get_model(route.get(f"{prefix}model_id") or "") or {})
+            for prefix in ("", "fallback_")
+        )
+        return primary, fallback
+
+    def hosted_fallback(self, route: dict[str, Any]) -> dict[str, Any] | None:
+        """Where this route's fallback would send things, and whether that is allowed.
+
+        ``None`` when it has no fallback, or one that sends nothing anywhere new.
+        """
+
+        primary, fallback = self._targets(route)
+        if not all(fallback) or not needs_permission(primary, fallback):
+            return None
+        provider, model = fallback
+        return {
+            "provider": str(provider.get("name") or ""),
+            "address": str(provider.get("base_url") or ""),
+            "model": str(model.get("display_name") or model["model_name"]),
+            "from_this_computer": runs_on_this_machine(*primary),
+            "allowed": hosted_fallback_allowed(route, primary, fallback),
+        }
+
+    def allow_hosted_fallback(
+        self, route_name: str, allow: bool, provider_id: str | None, model_id: str | None
+    ) -> dict[str, Any]:
+        """Record or withdraw permission to use this route's hosted fallback.
+
+        ``provider_id`` and ``model_id`` are the ones the person was asked about, so a
+        permission is never given to a fallback that was changed meanwhile.
+        """
+
+        route = self.get_route(route_name)
+        if not route:
+            raise LookupError("LLM route not found.")
+        metadata = {k: v for k, v in (route.get("metadata") or {}).items() if k != HOSTED_FALLBACK}
+        if allow:
+            asked_about = (route.get("fallback_provider_id"), route.get("fallback_model_id"))
+            primary, fallback = self._targets(route)
+            if (provider_id, model_id) != asked_about or not all(fallback):
+                raise ValueError("The fallback has changed. Look at it again before allowing it.")
+            metadata[HOSTED_FALLBACK] = permission(primary, fallback)
+        return store.update_row(
+            "workspace_llm_routes", "route", route["id"],
+            {"metadata": metadata, "updated_at": store.now_iso()},
+        )
 
     def _validate_route_targets(self, route: dict[str, Any]) -> None:
         for prefix in ("", "fallback_"):

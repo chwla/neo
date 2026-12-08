@@ -132,6 +132,13 @@ class RouteUpdate(BaseModel):
     metadata: dict[str, Any] | None = None
 
 
+class HostedFallbackRequest(BaseModel):
+    allow: bool
+    #: The fallback the person was shown when they allowed it.
+    provider_id: str | None = None
+    model_id: str | None = None
+
+
 class HealthRequest(BaseModel):
     route_name: str | None = None
     provider_id: str | None = None

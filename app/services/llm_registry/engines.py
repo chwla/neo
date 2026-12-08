@@ -115,16 +115,57 @@ def runs_on_this_machine(provider: Mapping[str, Any], model: Mapping[str, Any]) 
     return is_local_engine(provider.get("base_url"))
 
 
-#: Kept on a route whose hosted fallback was allowed, when the model picker then moves it
-#: to another model on this machine.
-HOSTED_FALLBACK_ALLOWED = "allow_remote_fallback"
+#: Where a route keeps the permission to use its hosted fallback: which provider, address
+#: and model it was given for, and whether what is sent may come from this computer.
+HOSTED_FALLBACK = "hosted_fallback"
 
 
-def hosted_fallback_allowed(route: Mapping[str, Any]) -> bool:
-    """Whether someone chose this route's fallback with its first choice in view."""
+def permission(
+    primary: tuple[Mapping[str, Any], Mapping[str, Any]],
+    fallback: tuple[Mapping[str, Any], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """What someone agrees to when they allow this fallback for this first choice."""
 
-    metadata = route.get("metadata") or {}
-    return metadata.get("source") == "registry" or bool(metadata.get(HOSTED_FALLBACK_ALLOWED))
+    provider, model = fallback
+    return {
+        "provider_id": str(provider.get("id") or ""),
+        "address": str(provider.get("base_url") or "").rstrip("/"),
+        "model": str(model.get("model_name") or ""),
+        "from_this_computer": runs_on_this_machine(*primary),
+    }
+
+
+def needs_permission(
+    primary: tuple[Mapping[str, Any], Mapping[str, Any]],
+    fallback: tuple[Mapping[str, Any], Mapping[str, Any]],
+) -> bool:
+    """Whether falling back would send the conversation somewhere it does not already go."""
+
+    if runs_on_this_machine(*fallback) or provider_type(fallback[0]) in ("mock", "disabled"):
+        return False
+    here, there = primary[0], fallback[0]
+    return runs_on_this_machine(*primary) or (
+        (provider_type(here), str(here.get("base_url") or "").rstrip("/"))
+        != (provider_type(there), str(there.get("base_url") or "").rstrip("/"))
+    )
+
+
+def hosted_fallback_allowed(
+    route: Mapping[str, Any],
+    primary: tuple[Mapping[str, Any], Mapping[str, Any]],
+    fallback: tuple[Mapping[str, Any], Mapping[str, Any]],
+) -> bool:
+    """Whether someone allowed exactly this fallback for this route.
+
+    Another provider, address or model is not what they agreed to. Nor is a model on this
+    computer, when what they agreed to was one hosted service standing in for another.
+    """
+
+    given = (route.get("metadata") or {}).get(HOSTED_FALLBACK)
+    if not isinstance(given, Mapping):
+        return False
+    wanted = permission(primary, fallback)
+    return given == wanted or given == {**wanted, "from_this_computer": True}
 
 
 def fallback_allowed(
@@ -134,14 +175,13 @@ def fallback_allowed(
 ) -> bool:
     """Whether a route's fallback may answer when its first choice could not.
 
-    Going from a model on this machine to a hosted one sends the conversation out, so it
-    takes a choice made for exactly that pair of places, not one left over from when the
-    first choice was hosted too.
+    One that would send the conversation to a hosted service it does not already go to
+    takes a permission of its own. Choosing models never grants it.
     """
 
-    if not runs_on_this_machine(*primary) or runs_on_this_machine(*fallback):
-        return True
-    return hosted_fallback_allowed(route)
+    return not needs_permission(primary, fallback) or hosted_fallback_allowed(
+        route, primary, fallback
+    )
 
 
 def is_native_key(base_url: str | None) -> bool:

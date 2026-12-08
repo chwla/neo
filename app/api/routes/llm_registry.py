@@ -8,6 +8,7 @@ from app.services.llm_registry.health import check_health
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.types import (
     HealthRequest,
+    HostedFallbackRequest,
     ModelCreate,
     ModelUpdate,
     ProviderCreate,
@@ -108,16 +109,34 @@ def delete_model(model_id: str) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _shown(service: LLMRegistryService, route: dict) -> dict:
+    return {**route, "hosted_fallback": service.hosted_fallback(route)}
+
+
 @router.get("/routes")
 def list_routes() -> dict:
-    items = _service().list_routes()
+    service = _service()
+    items = [_shown(service, route) for route in service.list_routes()]
     return {"routes": items, "total": len(items)}
 
 
 @router.patch("/routes/{route_name}")
 def update_route(route_name: str, request: RouteUpdate) -> dict:
+    service = _service()
     try:
-        return {"route": _service().update_route(route_name, request)}
+        return {"route": _shown(service, service.update_route(route_name, request))}
+    except (ValueError, LookupError) as exc:
+        _raise(exc)
+
+
+@router.put("/routes/{route_name}/hosted-fallback")
+def allow_hosted_fallback(route_name: str, request: HostedFallbackRequest) -> dict:
+    """Allow a feature's hosted fallback to be used, or stop allowing it."""
+
+    service = _service()
+    try:
+        route = service.allow_hosted_fallback(route_name, **request.model_dump())
+        return {"route": _shown(service, route)}
     except (ValueError, LookupError) as exc:
         _raise(exc)
 

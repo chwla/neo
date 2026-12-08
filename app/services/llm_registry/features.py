@@ -15,7 +15,7 @@ import requests
 
 from app.core.config import get_settings
 from app.services.llm_registry.engines import engine_traits, runs_on_this_machine
-from app.services.llm_registry.service import LLMRegistryService
+from app.services.llm_registry.service import PICKER_ROUTES, LLMRegistryService
 
 #: Feature, its name, and the route it uses.
 _FEATURES = (
@@ -53,8 +53,13 @@ def _ollama_models(base_url: str, seen: dict[str, set[str] | None]) -> set[str] 
     return seen[base_url]
 
 
-def _problem(provider: dict, model: dict, seen: dict) -> tuple[str, str] | None:
-    """Why a model cannot be used now and what to do about it, or None."""
+def _problem(
+    provider: dict, model: dict, seen: dict, coming: bool = False
+) -> tuple[str, str] | None:
+    """Why a model cannot be used now and what to do about it, or None.
+
+    ``coming`` counts an engine that is being installed as there: for what a choice would
+    change, not for what works this second."""
 
     if not provider or not model:
         return "No model is set.", "Choose a model."
@@ -63,10 +68,11 @@ def _problem(provider: dict, model: dict, seen: dict) -> tuple[str, str] | None:
     traits = engine_traits(provider)
     if traits.managed:
         from app.services.local_models import store
-        from app.services.native_runtime.service import engine_state
+        from app.services.native_runtime.service import INSTALL_JOB, engine_state
 
         state = engine_state()
-        if state != "ready":
+        soon = coming and INSTALL_JOB.snapshot().get("state") == "running"
+        if state != "ready" and not (soon and state == "not_installed"):
             return _ENGINE_PROBLEMS[state]
         entry = store.get(str(model["model_name"]))
         if entry is None or not store.check_files(entry)[0]:
@@ -92,26 +98,136 @@ def _limits(feature: str, provider: dict, model: dict) -> tuple[str, str] | None
             "instructions instead. It may need more steps.",
             "Choose a model with verified tool calls.",
         )
-    if (model.get("capabilities") or {}).get("thinking") == "always":
-        return "This model always reasons first, so short answers take longer.", ""
     return None
 
 
-def feature_status() -> list[dict[str, Any]]:
+def _remark(model: dict) -> str:
+    """What to know about a model that does everything asked of it."""
+
+    if (model.get("capabilities") or {}).get("thinking") == "always":
+        return "This model always reasons first, so short answers take longer."
+    return ""
+
+
+def _standing(row: dict[str, Any]) -> int:
+    """How well a feature works, for comparing two models."""
+
+    if row["state"] == "ready":
+        return 2 if row["why"] else 3
+    return 1 if row["state"] == "limited" else 0
+
+
+def feature_status(
+    instead: dict[str, tuple[dict, dict]] | None = None, seen: dict | None = None
+) -> list[dict[str, Any]]:
+    """``instead`` gives routes the provider and model of a choice that is not made yet."""
+
     service = LLMRegistryService()
-    seen: dict[str, set[str] | None] = {}
+    seen = {} if seen is None else seen
     found = []
     for feature, name, route_name in _FEATURES:
         route = service.get_route(route_name) or {}
-        provider = service.get_provider(route.get("provider_id") or "") or {}
-        model = service.get_model(route.get("model_id") or "") or {}
-        found.append(_row(feature, name, provider, model, seen))
-    found.append(_memory_row(service, seen))
+        provider, model = (instead or {}).get(route_name) or (
+            service.get_provider(route.get("provider_id") or "") or {},
+            service.get_model(route.get("model_id") or "") or {},
+        )
+        row = _row(feature, name, provider, model, seen, coming=bool(instead))
+        if feature == "chat":
+            chat = provider, model
+        elif feature == "pictures" and row["state"] == "unavailable":
+            _explain_pictures(row, provider, *chat)
+        found.append(row)
+    found.append(_memory_row(service, seen, instead))
     return found
 
 
-def _row(feature: str, name: str, provider: dict, model: dict, seen: dict) -> dict[str, Any]:
-    problem = _problem(provider, model, seen)
+def _explain_pictures(row: dict[str, Any], provider: dict, chat: dict, model: dict) -> None:
+    """Pictures go to Ollama when the built-in model someone chats with cannot see them.
+    Without Ollama, that is the reason to give: they may never have used it."""
+
+    traits = engine_traits(provider)
+    if traits.local and not traits.managed and engine_traits(chat).managed:
+        if model and not model.get("supports_vision"):
+            name = model.get("display_name") or model["model_name"]
+            row.update(why=f"{name} cannot see pictures.", fix="Choose a model that can.")
+
+
+def used_for() -> dict[str, list[str]]:
+    """What this profile uses each model in Neo's own store for."""
+
+    service = LLMRegistryService()
+    found: dict[str, list[str]] = {}
+    for _feature, name, route_name in _FEATURES:
+        route = service.get_route(route_name) or {}
+        if engine_traits(service.get_provider(route.get("provider_id") or "")).managed:
+            model = service.get_model(route.get("model_id") or "") or {}
+            found.setdefault(str(model.get("model_name")), []).append(name)
+    return found
+
+
+def chat_status() -> dict[str, Any]:
+    """Whether this profile's chat has a model that can answer, and which."""
+
+    service = LLMRegistryService()
+    route = service.get_route("chat") or {}
+    provider = service.get_provider(route.get("provider_id") or "") or {}
+    model = service.get_model(route.get("model_id") or "") or {}
+    row = _row("chat", "Chat", provider, model, {})
+    return {"ready": row["state"] != "unavailable", "model_id": model.get("id"),
+            "model": row["model"], "provider": row["provider"],
+            "on_this_computer": row["on_this_computer"], "why": row["why"]}
+
+
+def _listed(names: list[str]) -> str:
+    return " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
+
+
+def effects_of_choosing(model_name: str, base_url: str | None) -> list[dict[str, Any]] | None:
+    """What choosing this model for chat would change elsewhere; None if it cannot be chosen.
+
+    Features that change in the same way share one line.
+
+    ``kind`` is ``leaves`` (what is written goes to a hosted service), ``worse``, ``better``
+    or ``moves`` (the feature uses another model and works as before).
+    """
+
+    service = LLMRegistryService()
+    target = service.picker_route_target(model_name, base_url)
+    if target is None:
+        return None
+    provider, model = target
+    instead = {name: target for name in PICKER_ROUTES}
+    for name, follower in service.followers(provider, model):
+        instead[name] = (service.get_provider(follower["provider_id"]) or {}, follower)
+    seen: dict[str, set[str] | None] = {}
+    before = {row["feature"]: row for row in feature_status(seen=seen)}
+    alike: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in feature_status(instead, seen):
+        was = before[row["feature"]]
+        if was["on_this_computer"] and not row["on_this_computer"] and row["provider"]:
+            change = "leaves", f": what you write will be sent to {row['provider']}."
+        elif _standing(row) < _standing(was):
+            change = "worse", f": {row['why']}"
+        elif _standing(row) > _standing(was):
+            change = "better", " will work better." if _standing(was) else " will work."
+        elif row["model"] != was["model"] and row["feature"] not in ("chat", "agent"):
+            change = "moves", f" will use {row['model']} too."
+        else:
+            continue
+        alike.setdefault(change, []).append(row)
+    effects = [
+        {"features": [row["feature"] for row in rows], "kind": kind,
+         "text": _listed([row["name"] for row in rows]) + text}
+        for (kind, text), rows in alike.items()
+    ]
+    order = ("leaves", "worse", "better", "moves")
+    return sorted(effects, key=lambda item: order.index(item["kind"]))
+
+
+def _row(
+    feature: str, name: str, provider: dict, model: dict, seen: dict, coming: bool = False
+) -> dict[str, Any]:
+    problem = _problem(provider, model, seen, coming)
     limits = None if problem or not model else _limits(feature, provider, model)
     here = bool(provider and model and runs_on_this_machine(provider, model))
     if feature == "meaning_search" and provider and not engine_traits(provider).local:
@@ -124,7 +240,7 @@ def _row(feature: str, name: str, provider: dict, model: dict, seen: dict) -> di
         limits, problem = (f"{problem[0]} Neo searches by words meanwhile.", problem[1]), None
     if feature == "pictures" and limits:
         problem, limits = limits, None
-    why, fix = problem or limits or ("", "")
+    why, fix = problem or limits or (_remark(model), "")
     return {
         "feature": feature,
         "name": name,
@@ -137,7 +253,9 @@ def _row(feature: str, name: str, provider: dict, model: dict, seen: dict) -> di
     }
 
 
-def _memory_row(service: LLMRegistryService, seen: dict) -> dict[str, Any]:
+def _memory_row(
+    service: LLMRegistryService, seen: dict, instead: dict[str, tuple[dict, dict]] | None = None
+) -> dict[str, Any]:
     """Saving memories from a conversation: only ever a model on this computer, unless an
     extraction server is named in the settings."""
 
@@ -146,14 +264,14 @@ def _memory_row(service: LLMRegistryService, seen: dict) -> dict[str, Any]:
     from app.services.memory.settings import MemorySettings
 
     settings = get_settings()
-    native = native_extraction_model(settings)
+    native = native_extraction_model(settings, instead)
     name = "Remembering from conversations"
     if native is not None:
         provider = service.get_provider(NATIVE_PROVIDER_ID) or {}
         model = next(
             (m for m in service.list_models(NATIVE_PROVIDER_ID) if m["model_name"] == native), {}
         )
-        return _row("memory", name, provider, model, seen)
+        return _row("memory", name, provider, model, seen, coming=bool(instead))
     memory = MemorySettings.from_settings(settings)
     provider = {
         "name": "Ollama", "enabled": True, "base_url": settings.ollama_url,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
@@ -89,6 +90,33 @@ def _folders_under(root: str) -> list[dict]:
             continue
         found.append({"name": child.name, "path": str(child), "is_git": is_git})
     return found
+
+
+_LATER_PART = re.compile(r"-(?!0*1-of-)\d+-of-\d+$", re.IGNORECASE)
+
+
+def _model_files(folder) -> list[dict]:
+    """The GGUF files in a folder; a model split over several files is listed once."""
+
+    from app.core.paths import is_reparse_point
+
+    found: list[dict] = []
+    try:
+        children = sorted(folder.iterdir(), key=lambda entry: entry.name.lower())
+    except OSError:
+        return []
+    for child in children:
+        if child.suffix.lower() != ".gguf" or _LATER_PART.search(child.stem):
+            continue
+        try:
+            if is_reparse_point(child) or not child.is_file():
+                continue
+            size = child.stat().st_size
+        except OSError:
+            continue
+        found.append({"name": child.name, "path": str(child), "size": size,
+                      "for_pictures": "mmproj" in child.name.lower()})
+    return found[:_MAX_LISTED_FOLDERS]
 
 
 def _configured_roots() -> list[str]:
@@ -219,7 +247,7 @@ def list_roots() -> dict:
 
 
 @router.get("/browse")
-def browse_folders(path: str | None = None) -> dict:
+def browse_folders(path: str | None = None, models: bool = False) -> dict:
     """List the directories under a configured root, one level at a time.
 
     The typed path field this replaces asked a question the user could not
@@ -230,6 +258,8 @@ def browse_folders(path: str | None = None) -> dict:
     current directory rather than by re-deriving the rules here. That keeps one
     source of truth -- a root reports itself as browse-only because
     ``validate_live_root`` refuses it, not because this route knows about roots.
+
+    ``models`` also lists the model files (GGUF) here, for choosing one to import.
     """
 
     from pathlib import Path
@@ -272,6 +302,7 @@ def browse_folders(path: str | None = None) -> dict:
             "parent": None,
             "roots": roots,
             "entries": entries,
+            "files": [],
             "can_attach": False,
             "attach_blocked_reason": (
                 "No workspace root is configured." if not roots else "Choose a workspace root."
@@ -308,6 +339,7 @@ def browse_folders(path: str | None = None) -> dict:
         "parent": parent,
         "roots": roots,
         "entries": entries,
+        "files": _model_files(target) if models else [],
         "can_attach": can_attach,
         "attach_blocked_reason": blocked,
         "containerized": in_container(),

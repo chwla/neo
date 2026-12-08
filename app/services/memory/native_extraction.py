@@ -12,7 +12,7 @@ when it has to wait.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from app.core.config import Settings, get_settings
@@ -35,11 +35,14 @@ _MAX_OUTPUT_TOKENS = 1024
 _MIN_OUTPUT_TOKENS = 256
 
 
-def native_extraction_model(settings: Settings) -> str | None:
+def native_extraction_model(
+    settings: Settings, instead: Mapping[str, tuple[dict, dict]] | None = None
+) -> str | None:
     """The model on the built-in engine that memories are extracted with, if it is one.
 
     The one someone chats with; with a hosted chat model, one on this machine that another
     feature uses. An extraction server or model named in the settings comes first.
+    ``instead`` gives routes the provider and model of a choice that is not made yet.
     """
 
     if (
@@ -55,8 +58,10 @@ def native_extraction_model(settings: Settings) -> str | None:
         service = LLMRegistryService(initialize=False)
         for name in _ROUTES:
             route = service.get_route(name) or {}
-            provider = service.get_provider(route.get("provider_id") or "")
-            model = service.get_model(route.get("model_id") or "")
+            provider, model = (instead or {}).get(name) or (
+                service.get_provider(route.get("provider_id") or ""),
+                service.get_model(route.get("model_id") or ""),
+            )
             if not provider or not model or not provider["enabled"] or not model["enabled"]:
                 continue
             traits = engine_traits(provider)
