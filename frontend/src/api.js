@@ -453,6 +453,9 @@ export const api = {
   // is one, or the list of roots when there are several.
   browseFolders: (path = null) =>
     request(`/repos/browse${path ? `?${new URLSearchParams({ path })}` : ""}`),
+  // The same folders, with the model files (GGUF) in each.
+  browseModelFiles: (path = null) =>
+    request(`/repos/browse?${new URLSearchParams({ models: "true", ...(path ? { path } : {}) })}`),
   attachFolder: ({ path, projectId = null, name = null }) =>
     request("/repos/register", {
       method: "POST",
@@ -780,6 +783,55 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ model_id: modelId }),
     }),
+  // Neo's built-in AI. A model's download includes the engine and the memory search model.
+  localAi: () => request("/native-runtime/setup"),
+  localAiSetup: (modelId, { licence = null, use = true } = {}) =>
+    request("/native-runtime/setup", {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId, accept_licence: licence, use }),
+    }),
+  localAiFinish: (change = false) =>
+    request("/native-runtime/setup/finish", {
+      method: "POST",
+      body: JSON.stringify({ switch: change }),
+    }),
+  localAiLater: () => request("/native-runtime/setup/later", { method: "POST" }),
+  localAiForget: () => request("/native-runtime/setup/forget", { method: "POST" }),
+  localAiAutoResume: (on) =>
+    request("/native-runtime/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ auto_resume: on }),
+    }),
+  localAiEngineInstall: () => request("/native-runtime/install", { method: "POST" }),
+  localAiCatalogue: ({ goals = ["chat"], fresh = false } = {}) =>
+    request(`/native-runtime/catalogue?${goalQuery(goals)}${fresh ? "&fresh=true" : ""}`),
+  localAiModels: () => request("/native-runtime/models"),
+  localAiDownload: (id, action) =>
+    request(`/native-runtime/downloads/${id}/${action}`, { method: "POST" }),
+  localAiRemove: (id) =>
+    request(`/native-runtime/models/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  localAiImport: (path, projectorPath = null) =>
+    request("/native-runtime/models/import", {
+      method: "POST",
+      body: JSON.stringify({ path, projector_path: projectorPath }),
+    }),
+  localAiImportStatus: () => request("/native-runtime/models/import"),
+  localAiImportCancel: () => request("/native-runtime/models/import/cancel", { method: "POST" }),
+  localAiEvents: () => new EventSource(`${API_BASE}/native-runtime/downloads/events`),
+  localAiSpeedCheck: () => request("/native-runtime/speed-check"),
+  localAiMeasure: (model) =>
+    request("/native-runtime/speed-check", { method: "POST", body: JSON.stringify({ model }) }),
+  llmFeatures: () => request("/llm/features"),
+  allowHostedFallback: (route, allow) =>
+    request(`/llm/routes/${encodeURIComponent(route.route_name)}/hosted-fallback`, {
+      method: "PUT",
+      body: JSON.stringify({
+        allow,
+        provider_id: route.fallback_provider_id,
+        model_id: route.fallback_model_id,
+      }),
+    }),
+  llmEffects: (id) => request(`/llms/${encodeURIComponent(id)}/effects`),
   compareUseCases: () => request("/model-compare/use-cases"),
   compareCandidates: () => request("/model-compare/candidates"),
   addComparisonModel: (model, baseUrl = "") =>

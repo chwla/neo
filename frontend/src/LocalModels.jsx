@@ -87,7 +87,7 @@ export function toggleGoal(selected, goal) {
   return [...selected, goal];
 }
 
-function readRememberedGoals() {
+export function readRememberedGoals() {
   try {
     return parseRememberedGoals(window.localStorage.getItem(REMEMBERED_GOAL));
   } catch {
@@ -96,7 +96,7 @@ function readRememberedGoals() {
   }
 }
 
-function rememberGoals(goals) {
+export function rememberGoals(goals) {
   try {
     window.localStorage.setItem(REMEMBERED_GOAL, goals.join(","));
   } catch {
@@ -134,7 +134,7 @@ function GoalPicker({ goals, selected, onToggle, heading, children }) {
 
 // Once there are results the question is a filter, so it shrinks to one row of chips.
 // The description each card carried is still there, on hover.
-function GoalChips({ goals, selected, onToggle }) {
+export function GoalChips({ goals, selected, onToggle }) {
   return (
     <div className="lm-chipbar" role="group" aria-label="What do you want it for?">
       <span className="lm-chipbar-label">Use it for</span>

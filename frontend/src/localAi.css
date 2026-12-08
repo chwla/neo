@@ -1,0 +1,180 @@
+/* Neo's built-in AI: setup, the model library and the sidebar card (.la).
+   Loaded with those screens, not with the app. Only Neo's tokens, so every theme carries
+   through; no blur and no looping animation, so nothing needs a lighter version except
+   the progress bar's glide. Text someone has to read is never dimmer than --neo-fg-8. */
+
+.la, .la-dialog, .la-card { --la-accent: color-mix(in srgb, var(--neo-accent) 70%, var(--neo-ink)); }
+.la-inner { width: 100%; max-width: 940px; margin: 2vh auto 0; }
+.la-title { margin: 0; color: var(--neo-text); font-size: 24px; font-weight: 600; letter-spacing: -.025em; }
+.la-lead { margin: 8px 0 0; max-width: 68ch; color: var(--neo-body); font-size: 14px; line-height: 1.6; }
+.la-note {
+  margin: 14px 0 0; max-width: 76ch; padding: 9px 12px; border-left: 2px solid var(--neo-warn);
+  background: var(--neo-panel); color: var(--neo-body); font-size: 13px; line-height: 1.55;
+}
+.la-notice { min-height: 20px; margin: 12px 0 0; color: var(--neo-body); font-size: 13px; }
+.la-notice:empty { min-height: 0; margin: 0; }
+.la-checking { margin: 28px 0; color: var(--neo-fg-7); font-size: 14px; }
+.la-problem { margin: 8px 0 0; max-width: 68ch; color: var(--neo-danger-text); font-size: 13px; line-height: 1.55; }
+.la-small { margin: 18px 0 0; max-width: 76ch; color: var(--neo-fg-8); font-size: 12.5px; line-height: 1.55; }
+.la-small small { font-size: inherit; }
+.la-link {
+  border: 0; background: none; padding: 4px 0; color: var(--la-accent); font-size: 13px;
+  text-decoration: underline; text-underline-offset: 3px; text-align: left; cursor: pointer;
+}
+.la-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.la .neo-button.primary, .la .lm-badge, .la .lm-row-main:hover .lm-row-name { color: var(--la-accent); }
+.la .neo-button { min-height: 36px; padding: 0 14px; font-size: 11px; }
+.la-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 20px; }
+.la-buttons .la-small { margin: 0; }
+.la .la-main { min-height: 44px; padding: 0 22px; font-size: 12px; white-space: nowrap; }
+
+/* -- the choice of a model -------------------------------------------------------- */
+.la-choices { display: grid; gap: 12px; margin: 24px 0 0; padding: 0; border: 0; min-width: 0; }
+.la-choices-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.la-choices-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.la-choices-1 { max-width: 520px; }
+.la-choice {
+  display: flex; flex-direction: column; min-width: 0; padding: 18px;
+  border: 1px solid var(--neo-line-bright); border-radius: 12px; background: var(--neo-panel);
+  cursor: pointer;
+}
+.la-choice:hover { background: var(--neo-panel-raised); }
+.la-choice.on { border-color: var(--neo-green); box-shadow: inset 0 0 0 1px var(--neo-green); }
+.la-choice:focus-within:has(:focus-visible) { outline: 2px solid var(--neo-green); outline-offset: 3px; }
+.la-choice input { position: absolute; opacity: 0; pointer-events: none; }
+.la-choice-label { color: var(--neo-text); font-size: 17px; font-weight: 600; letter-spacing: -.015em; }
+.la-choice-flag { margin-top: 3px; color: var(--neo-fg-7); font-size: 12px; }
+.la-choice-about { margin-top: 6px; color: var(--neo-body); font-size: 13px; line-height: 1.5; }
+.la-choice-name { margin-top: auto; padding-top: 14px; color: var(--neo-fg-8); font-size: 12px; }
+
+.la-facts { display: grid; gap: 8px; margin: 14px 0 0; }
+.la-facts div { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 8px; }
+.la-facts dt { color: var(--neo-fg-8); font-size: 12.5px; line-height: 1.5; }
+.la-facts dd { margin: 0; color: var(--neo-body); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.la-facts em { color: var(--neo-fg-8); font-style: normal; }
+.la-facts a { color: var(--la-accent); }
+.la-warnings { display: grid; gap: 6px; margin: 14px 0 0; padding: 0; list-style: none; }
+.la-warnings li { padding-left: 10px; border-left: 2px solid var(--neo-warn); color: var(--neo-body); font-size: 12.5px; line-height: 1.5; }
+
+.la-start { display: flex; align-items: center; gap: 20px; margin-top: 18px; }
+.la-total { margin: 0; color: var(--neo-body); font-size: 13px; line-height: 1.55; }
+.la-total strong { color: var(--neo-text); font-weight: 600; }
+.la-none { margin-top: 24px; padding: 18px 20px; border: 1px solid var(--neo-line-bright); border-radius: 12px; background: var(--neo-panel); }
+.la-none h2, .la-here h2 { margin: 0 0 8px; color: var(--neo-text); font-size: 16px; font-weight: 600; }
+.la-none p { margin: 0 0 8px; max-width: 72ch; color: var(--neo-body); font-size: 13.5px; line-height: 1.6; }
+.la-here { margin-top: 24px; }
+.la-here h2 { font-size: 14px; }
+.la-here > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 520px; padding: 6px 0; color: var(--neo-body); font-size: 13.5px; }
+.la-other { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--neo-line); }
+.la-other button { border: 0; background: none; padding: 6px 0; color: var(--neo-fg-7); font-size: 13px; cursor: pointer; }
+.la-other button:hover { color: var(--neo-green); text-decoration: underline; text-underline-offset: 3px; }
+
+/* -- getting ready ------------------------------------------------------------------ */
+.la-bar { display: block; height: 6px; margin-top: 22px; border-radius: 3px; background: var(--neo-line-bright); overflow: hidden; }
+.la-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--neo-green); transition: width .4s linear; }
+[data-render="light"] .la-bar > span { transition: none; }
+.la-figures { display: flex; flex-wrap: wrap; gap: 4px 18px; min-height: 20px; margin: 10px 0 0; color: var(--neo-fg-7); font-size: 13px; font-variant-numeric: tabular-nums; }
+.la-steps { max-width: 620px; margin: 20px 0 0; padding: 0; list-style: none; }
+.la-step { display: flex; align-items: baseline; justify-content: space-between; gap: 18px; padding: 9px 0; border-bottom: 1px solid var(--neo-line); font-size: 13.5px; }
+.la-step-name { color: var(--neo-body); }
+.la-step-state { color: var(--neo-fg-8); font-size: 12.5px; text-align: right; }
+.la-step-state small { display: block; max-width: 44ch; margin-top: 2px; color: var(--neo-fg-8); font-size: 12px; line-height: 1.5; }
+.la-step-done .la-step-state, .la-ready-ready .la-step-state, .la-step-now .la-step-state { color: var(--neo-text); }
+.la-ready-limited .la-step-state, .la-ready-unavailable .la-step-state { color: var(--neo-warn); }
+.la-confirm { margin-top: 20px; padding: 14px 16px; border: 1px solid var(--neo-line-bright); border-radius: 10px; background: var(--neo-panel); }
+.la-confirm p { margin: 0; color: var(--neo-body); font-size: 13.5px; }
+.la-confirm .la-buttons { margin-top: 12px; }
+
+/* -- the sidebar card ----------------------------------------------------------------- */
+.la-card {
+  display: grid; flex: none; gap: 3px; width: auto; margin: 10px 16px 4px; padding: 10px 12px;
+  border: 1px solid var(--neo-line-bright); border-radius: 8px; background: var(--neo-panel);
+  text-align: left; cursor: pointer;
+}
+.la-card:hover, .la-card:focus-visible { border-color: var(--neo-green); outline: none; }
+.la-card-title { color: var(--neo-text); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.la-card-detail { color: var(--neo-fg-8); font-size: 11.5px; line-height: 1.4; }
+.la-card .la-bar { height: 3px; margin-top: 6px; }
+
+/* -- the library ------------------------------------------------------------------------ */
+.la .lm-verdict, .la .lm-row-short { color: var(--neo-fg-7); }
+.la .lm-specline, .la .lm-chipbar-label { color: var(--neo-fg-8); }
+.la .lm-chipbar { margin: 4px 0 14px; border-top: 0; padding-top: 0; }
+.la .lm-chip, .la .lm-rescan, .la .lm-disclosure { color: var(--neo-fg-7); }
+.la .lm-chip.on { color: var(--la-accent); }
+.la-head-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; flex: none; }
+.la-section { margin-top: 26px; }
+.la-section > h2 { margin: 0 0 10px; color: var(--neo-text); font-size: 15px; font-weight: 600; }
+.la-section > h2 + .la-small { margin-top: 0; }
+.la-items { margin: 0; padding: 0 16px; border: 1px solid var(--neo-line); border-radius: 12px; background: var(--neo-panel); list-style: none; }
+.la-item { display: flex; align-items: center; gap: 16px; padding: 13px 0; }
+.la-item + .la-item { border-top: 1px solid var(--neo-line); }
+.la-item-main { flex: 1; min-width: 0; }
+.la-item-main strong { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--neo-text); font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.la-item-main > span { display: block; margin-top: 3px; color: var(--neo-fg-7); font-size: 12.5px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.la-item-main .la-bar { height: 4px; margin-top: 8px; }
+.la-item-actions { display: flex; flex: none; gap: 8px; }
+.la .la-plain { background: var(--neo-lift-a06); color: var(--neo-fg-7); }
+.la-row { display: flex; align-items: center; gap: 4px; padding-right: 10px; }
+.la-row .lm-row-main { flex: 1; min-width: 0; }
+.la-uses { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 10px 14px; margin: 14px 0 0; padding: 0; list-style: none; }
+.la-use { display: grid; gap: 1px; padding-left: 10px; border-left: 2px solid var(--neo-line-bright); font-size: 12.5px; line-height: 1.45; }
+.la-use span { color: var(--neo-fg-7); }
+.la-use strong { color: var(--neo-text); font-weight: 500; }
+.la-use small { color: var(--neo-fg-8); font-size: 11.5px; }
+.la-use-good { border-left-color: var(--neo-success); }
+.la-use-fair { border-left-color: var(--neo-info); }
+.la-use-weak { border-left-color: var(--neo-warn); }
+.la-check { display: flex; align-items: flex-start; gap: 10px; color: var(--neo-body); font-size: 13px; line-height: 1.5; cursor: pointer; }
+.la-check input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--neo-accent); }
+.la-check small { display: block; color: var(--neo-fg-8); font-size: 12px; }
+.la-setting { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--neo-line); }
+
+/* -- dialogs ------------------------------------------------------------------------------ */
+.neo-dialog.la-dialog p, .neo-dialog.la-dialog li { color: var(--neo-body); font-size: 13px; line-height: 1.6; }
+.neo-dialog.la-dialog p { margin: 12px 0 0; }
+.neo-dialog.la-dialog a { color: var(--la-accent); }
+.neo-dialog.la-dialog .dialog-actions { margin-top: 18px; }
+.neo-dialog.la-dialog.la-dialog .dialog-actions button { min-height: 36px; padding: 0 14px; color: var(--neo-fg-7); font-size: 11px; white-space: normal; }
+.neo-dialog.la-dialog.la-dialog .dialog-actions .la-go { border-color: var(--neo-green); color: var(--la-accent); }
+.neo-dialog.la-dialog.la-dialog .dialog-actions .la-danger { border-color: var(--neo-danger-line); color: var(--neo-danger); }
+.la-effects { display: grid; gap: 8px; margin: 14px 0 0; padding: 0; list-style: none; }
+.la-effects li { padding-left: 10px; border-left: 2px solid var(--neo-line-bright); }
+.la-effects .la-effect-leaves, .la-effects .la-effect-worse { border-left-color: var(--neo-warn); }
+.la-effects .la-effect-better { border-left-color: var(--neo-success); }
+.la-dialog .open-folder-trail { margin: 14px 0 8px; }
+.la-dialog .la-files { max-height: 34vh; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.neo-dialog.la-dialog .la-file { display: flex; align-items: center; gap: 10px; padding: 8px 10px; color: var(--neo-text); font: inherit; font-size: 13px; letter-spacing: 0; text-transform: none; cursor: pointer; }
+.la-file span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.neo-dialog.la-dialog small { color: var(--neo-fg-8); font-size: 12px; }
+.neo-dialog.la-dialog .la-check { align-items: flex-start; margin-top: 12px; color: var(--neo-body); font-size: 13px; }
+.neo-dialog.la-dialog label.la-path:has(input) { margin-top: 14px; color: var(--neo-fg-8); font: inherit; font-size: 12.5px; letter-spacing: 0; text-transform: none; }
+.neo-dialog.la-dialog .la-path input { padding: 8px 10px; }
+
+@media (pointer: coarse), (hover: none) {
+  .la .neo-button, .la .lm-rescan, .la .lm-chip, .la .lm-disclosure, .la-link, .la-other button,
+  .neo-dialog.la-dialog button { min-height: 44px; }
+  .la-check { min-height: 44px; }
+  .neo-dialog.la-dialog .la-file { min-height: 44px; }
+  .la-check input { width: 20px; height: 20px; }
+}
+@media (max-width: 860px) {
+  .la-choices-3 { grid-template-columns: 1fr; }
+  .la-choices-3 .la-choice-balanced { order: -1; }
+}
+@media (max-width: 640px) {
+  .ws-panel.la { padding: 22px 16px 40px; }
+  .la-inner { margin-top: 0; }
+  .la-title { font-size: 21px; }
+  .la-choices-2 { grid-template-columns: 1fr; }
+  .la-choices-2 .la-choice-balanced { order: -1; }
+  .la-start { flex-direction: column; align-items: stretch; gap: 12px; }
+  .la .lm-head, .la-item, .la-row { flex-wrap: wrap; }
+  .la-item-main { flex-basis: 100%; }
+  .la-head-actions { justify-content: flex-start; }
+  .la .lm-row-main { flex-wrap: wrap; }
+  .la .lm-row-short { display: block; order: 1; flex-basis: 100%; margin: 0; white-space: normal; }
+  .la-row { padding: 0 10px 10px; }
+  .la-row .lm-row-main { flex-basis: 100%; padding: 11px 2px 4px; }
+}
+@media (prefers-reduced-motion: reduce) { .la-bar > span { transition: none; } }

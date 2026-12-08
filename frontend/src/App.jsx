@@ -58,6 +58,7 @@ import { createKeyedWriter } from "./setWriter.js";
 import { SIDEBAR_FIELDS, patchSidebarChat, shouldCommitLoad } from "./chatView.js";
 import { chatStatusKey, createStatusFor } from "./chatStatus.js";
 import { effortTooltip, modelAlwaysReasons } from "./chatEffort.js";
+import { useLocalAi } from "./useLocalAi.js";
 
 const CommandPalette = lazyPanel(() => import("./CommandPalette.jsx"));
 //: Settings is one window; the screens it shows are lazy panels of its own
@@ -69,6 +70,9 @@ const UsagePanel = lazyPanel(() => import("./UsagePanel.jsx"));
 const SkillsPanel = lazyPanel(() => import("./SkillsPanel.jsx"));
 const CompareModels = lazyPanel(() => import("./CompareModels.jsx"));
 const LocalModels = lazyPanel(() => import("./LocalModels.jsx"));
+const LocalLibrary = lazyPanel(() => import("./LocalLibrary.jsx"));
+const LocalSetup = lazyPanel(() => import("./LocalSetup.jsx"));
+const LocalAiCard = lazyPanel(() => import("./LocalAiCard.jsx"));
 const Notes = lazyPanel(() => import("./Notes.jsx"));
 const Projects = lazyPanel(() => import("./Projects.jsx"));
 const Research = lazyPanel(() => import("./Research.jsx"));
@@ -690,6 +694,9 @@ export const Sidebar = memo(function Sidebar({
   onOpenGallery,
   onOpenLocalModels,
   onOpenCompareModels,
+  //: Neo's AI is being set up: show how far it is (LocalAiCard.jsx).
+  localSetupCard = false,
+  onOpenLocalSetup,
   //: The SYSTEM entries this profile turned off. Passed in rather than fetched
   //: here so the sidebar stays a rendering component and the settings panel can
   //: move it without a round trip.
@@ -1111,6 +1118,7 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       <div className="sidebar-spacer" />
+      {localSetupCard ? <LocalAiCard onOpen={onOpenLocalSetup} /> : null}
       {/* Heading and list together: a section label over nothing is worse than no
           section, and "SYSTEM" with an empty space under it reads as a list that
           failed to load rather than one that was emptied on purpose. */}
@@ -1905,6 +1913,9 @@ export const ChatComposer = memo(function ChatComposer({
   //: in rather than fetched here so the composer stays a rendering component,
   //: and so a test can hand it a warning without a server.
   usageWarnings = [],
+  //: Why Neo cannot answer yet and what to press: { text, action }, or null.
+  modelNotice = null,
+  onOpenLocalSetup,
   agentMessage,
   attachments = [],
   images = [],
@@ -2189,6 +2200,14 @@ export const ChatComposer = memo(function ChatComposer({
             thing about a limit worth saying before a turn is sent: the run is
             going to stop, and roughly when the window frees up. The panel behind
             the menu carries the rest. */}
+        {modelNotice && !externalEngine ? (
+          <div className="composer-usage-warning">
+            <span>
+              <span>{modelNotice.text}</span>
+              <button type="button" className="composer-notice-action" onClick={onOpenLocalSetup}>{modelNotice.action}</button>
+            </span>
+          </div>
+        ) : null}
         {externalEngine && liveWarnings.length ? (
           <div className="composer-usage-warning">
             {liveWarnings.map((limit) => (
@@ -2927,6 +2946,17 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
     }
   }
 
+  async function allowCloud(route, allow) {
+    setError("");
+    try {
+      await api.allowHostedFallback(route, allow);
+      await load();
+      setStatus(allow ? `${route.route_name} may now use its fallback.` : `${route.route_name} no longer uses its fallback.`);
+    } catch (nextError) {
+      setError(errorMessage(nextError));
+    }
+  }
+
   async function toggleProvider(provider) {
     setError("");
     try {
@@ -3084,6 +3114,18 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
                 {routeModelOptions(route.fallback_model_id, route.model_id)}
               </select>
               <NeoButton onClick={() => testRoute(route.route_name)}>{testingId === route.route_name ? "Testing..." : "Test"}</NeoButton>
+              {route.hosted_fallback ? (
+                <div className="llm-route-cloud">
+                  <p>
+                    {route.hosted_fallback.allowed
+                      ? `Allowed: if the first model fails, Neo sends this feature's messages, with any files and memories in them, to ${route.hosted_fallback.provider} (${route.hosted_fallback.address}).`
+                      : `Not used yet. This fallback would send this feature's messages, with any files and memories in them, to ${route.hosted_fallback.provider} (${route.hosted_fallback.address})${route.hosted_fallback.from_this_computer ? ". Without it they stay on this computer." : "."}`}
+                  </p>
+                  <NeoButton onClick={() => allowCloud(route, !route.hosted_fallback.allowed)}>
+                    {route.hosted_fallback.allowed ? "Stop allowing" : "Allow"}
+                  </NeoButton>
+                </div>
+              ) : null}
             </div>
           ))}
         </section>
@@ -3366,6 +3408,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     return map;
   }, [llmRegistryProviders, llmRegistryModels]);
   const [showResearch, setShowResearch] = useState(false);
+  //: false, "library" or "setup".
   const [showLocalModels, setShowLocalModels] = useState(false);
   const [showCompareModels, setShowCompareModels] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
@@ -3457,7 +3500,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     closeWorkspaces(); setInitialGalleryItemId(null); setShowGallery(true);
   }, [closeWorkspaces]);
   const openLocalModels = useCallback(() => {
-    closeWorkspaces(); setShowLocalModels(true);
+    closeWorkspaces(); setShowLocalModels("library");
+  }, [closeWorkspaces]);
+  const openLocalSetup = useCallback(() => {
+    closeWorkspaces(); setShowLocalModels("setup");
   }, [closeWorkspaces]);
   const openCompareModels = useCallback(() => {
     closeWorkspaces(); setShowCompareModels(true);
@@ -3721,10 +3767,43 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // be a second source of truth for the same thing, refetching for the whole
   // duration of every background turn to learn what the stream already said.
 
+  // Setting up Neo's AI ended with another chat model.
+  const reloadModels = useCallback(async () => {
+    try {
+      const [config, providers, models] = await Promise.all([api.llms(), api.llmProviders(), api.llmModels()]);
+      setLlms(config.llms || []);
+      setSelectedLlmId(config.active_id || "");
+      setLlmRegistryProviders(providers.providers || []);
+      setLlmRegistryModels(models.models || []);
+    } catch (error) {
+      setStatusError(`Could not load the models: ${errorMessage(error)}`);
+    }
+  }, []);
+  const [localAi, refreshLocalAi] = useLocalAi(reloadModels);
   const handleLlmConfigChanged = useCallback((next) => {
     setLlms(next.llms || []);
     setSelectedLlmId(next.active_id || "");
-  }, []);
+    refreshLocalAi();
+  }, [refreshLocalAi]);
+  // Setup opens by itself only on a first run, and only while nothing else was begun.
+  const firstRun = Boolean(localAi?.firstRun);
+  const atRest = activeView === "chat" && !composerValue && !showLlmSettings;
+  const atRestRef = useRef(atRest);
+  useEffect(() => { atRestRef.current = atRest; }, [atRest]);
+  useEffect(() => {
+    if (firstRun && atRestRef.current) openLocalSetup();
+  }, [firstRun, openLocalSetup]);
+  // The card appears once its code is here, so the sidebar never shows a loading line.
+  const [localCardLoaded, setLocalCardLoaded] = useState(LocalAiCard.isLoaded);
+  useEffect(() => {
+    if (localAi?.card) LocalAiCard.preload().then(() => setLocalCardLoaded(true), () => {});
+  }, [localAi?.card]);
+  const modelNotice = useMemo(() => {
+    if (!localAi?.enabled || localAi.chatReady) return null;
+    return localAi.busy
+      ? { text: "Neo can answer once its AI is set up.", action: "See progress" }
+      : { text: localAi.why || "Neo needs a model before it can answer.", action: "Set up" };
+  }, [localAi]);
 
   // Ask the backend to read ahead what the next message will send: the open
   // chat's prompt and history, then the router's. Event driven only -- Neo
@@ -5226,6 +5305,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenToolsPanel: handleOpenToolsPanel,
     onOpenSkillsPanel: () => setShowSkills(true),
     onOpenUsagePanel: () => setShowUsage(true),
+    onOpenLocalSetup: openLocalSetup,
     onOpenDisclosurePicker: openDisclosurePicker,
     onOpenDisclosureGrants: openDisclosureGrants,
     onClearDisclosure: () => setSharedChatMessage(null),
@@ -5271,6 +5351,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenCalendar: openCalendar,
     onOpenGallery: openGallery,
     onOpenLocalModels: openLocalModels,
+    onOpenLocalSetup: openLocalSetup,
     onOpenCompareModels: openCompareModels,
     onSwitchProfile: () => setConfirmingSignOut(true),
     onToggleCollapsed: toggleSidebar,
@@ -5332,6 +5413,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         selectedProjectId={selectedProjectId}
         showNewProjectForm={showNewProjectForm}
         hiddenSystemItems={hiddenSystemItems}
+        localSetupCard={Boolean(localAi?.card) && localCardLoaded && showLocalModels !== "setup"}
         activeView={activeView}
         profile={profile}
         collapsed={sidebarCollapsed}
@@ -5378,7 +5460,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onOpenFile={openWorkspaceFile}
         />
       ) : showLocalModels ? (
-        <LocalModels />
+        !localAi ? <main className="ws-panel"><p role="status">Loading…</p></main>
+          : !localAi.enabled ? <LocalModels />
+            : showLocalModels === "setup" ? (
+              <LocalSetup onLibrary={openLocalModels} onProviders={() => setShowLlmSettings(true)} onClose={openChatHome} />
+            ) : (
+              <LocalLibrary llms={llms} activeLlmId={selectedLlmId} onSetup={openLocalSetup} onModelChanged={handleLlmConfigChanged} />
+            )
       ) : showCompareModels ? (
         <CompareModels />
       ) : showCalendar ? (
@@ -5497,6 +5585,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           effortAlwaysReasons={effortAlwaysReasons}
           folderAttaching={false}
           usageWarnings={usageWarnings}
+          modelNotice={modelNotice}
           agentMessage={chatAgentMessage}
           disclosureSource={sharedChatMessage?.chatId === activeChat?.id ? sharedChatMessage : null}
           compacting={compacting}

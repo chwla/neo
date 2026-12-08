@@ -444,12 +444,12 @@ html { --neo-press: opacity(.75); }
   .cmp-slot-add, .cmp-slot-remove, .cmp-stepper button, .code-index-results > button,
   .code-index-tabs button, .coding-agent-buttons button, .coding-agent-runs > button,
   .composer-dictation-cancel, .composer-dictation-stop, .composer-menu-action, .composer-tool,
-  .composer-tool-accent, .composer-usage-dismiss, .context-window-trigger,
+  .composer-tool-accent, .composer-notice-action, .composer-usage-dismiss, .context-window-trigger,
   .dialog-actions button, .dialog-back, .dialog-close, .engine-button, .engine-connect-cta,
   .files-list button, .gal-add, .gal-btn, .gal-card-pin, .gal-card-shot, .gal-chip,
   .gal-density button, .gal-linkbtn, .gal-panel-close, .gal-panel-nav button, .gal-preview,
   .gal-search-clear, .gal-tagchip, .gal-toggle, .gallery-strip-button,
-  .kb-conflict-choices button, .kb-record, .kb-reset, .kb-resolve, .lbx-action, .lbx-close,
+  .kb-conflict-choices button, .kb-record, .kb-reset, .kb-resolve, .la-card, .la-choice, .la-link, .la-other button, .lbx-action, .lbx-close,
   .lbx-step, .llm-card-actions button, .llm-config-form > button, .llm-config-list > button,
   .llm-model-row, .lm-chip, .lm-disclosure, .lm-goal, .lm-more, .lm-rescan, .lm-row-main,
   .memory-card-edit, .memory-tabs button, .message-actions button,
@@ -1380,6 +1380,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--neo-green); }
 .llm-model-row { width: 100%; border: 0; background: transparent; padding: 7px 0; color: var(--neo-fg-10); text-align: left; }
 .llm-route-row { border-bottom: 1px solid var(--neo-line); padding: 8px 0; }
 .llm-route-row select { min-width: 150px; height: 32px; }
+.llm-route-row:has(.llm-route-cloud) { flex-wrap: wrap; }
+.llm-route-cloud { display: flex; flex-basis: 100%; align-items: center; justify-content: space-between; gap: 12px; border-left: 2px solid var(--neo-warn); padding-left: 10px; }
+.neo-dialog .llm-route-cloud p { margin: 0; color: var(--neo-body); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 
 .memory-dialog { width: min(1000px, 100%); }
 .memory-tabs { display:flex; gap:4px; border-bottom:1px solid var(--neo-line); padding:14px 0 0; }
@@ -5658,6 +5661,16 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
   line-height: 1;
 }
 .composer-usage-dismiss:hover { color: var(--neo-accent-soft); }
+.composer-notice-action {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  padding: 2px;
+  color: var(--neo-green);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 
 .usage-panel .usage-engine { margin-top: 18px; }
 .usage-panel .usage-engine:first-of-type { margin-top: 12px; }
