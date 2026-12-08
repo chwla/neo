@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.services.native_runtime import devices
+from app.services.native_runtime import devices, procinfo
 from app.services.native_runtime.launch import CHECKPOINTS, LaunchConfig
 from app.services.native_runtime.supervisor import (
     EngineError,
@@ -321,6 +321,26 @@ def footprint(request: Request, config: LaunchConfig) -> int:
     return weights + context + config.cache_ram_mib * _MIB + OVERHEAD_BYTES
 
 
+def expected(model: dict[str, Any], total_gb: float) -> int:
+    """The memory, in bytes, a catalogue model takes for ordinary use: a conversation of
+    the usual length, and room to set it aside."""
+
+    from app.services.local_models import sizing
+
+    native = model["native"]
+    known = native.get("engine") or {}
+    entry = {
+        "id": model["id"], "file": {"size": sum(int(f["size"]) for f in native["files"])},
+        "context_length": model.get("context_length"),
+        "kv_bytes_per_token": known.get("kv_bytes_per_token") or sizing.kv_bytes_per_token(model),
+        "state_bytes": known.get("state_bytes"),
+        "saved_state_bytes": known.get("saved_state_bytes"),
+    }
+    request = Request(entry=entry, model=Path(), projector=None, needed=MIN_CONTEXT // 2,
+                      embeddings=False, background=False)
+    return footprint(request, plan(request, total_gb))
+
+
 def _held(instance: Instance) -> int:
     """What stopping an instance gives back to the system's "available" figure."""
 
@@ -329,7 +349,30 @@ def _held(instance: Instance) -> int:
         return instance.estimate
     # Linux already counts mapped weights as available; macOS and Windows do not while
     # a process is using them.
-    return int(reading["private"] if sys.platform.startswith("linux") else reading["resident"])
+    if sys.platform.startswith("linux"):
+        return int(reading["private"])
+    return max(int(reading["resident"]), int(reading["private"]) + _locked_weights(instance))
+
+
+def _locked_weights(instance: Instance) -> int:
+    """macOS: the weights of a model on the GPU that are locked in memory.
+
+    Once memory runs short macOS stops counting them as the engine's own, though they are
+    still there: measured with a 17 GB model, 4.7 GB "resident" and 20 GB freed by stopping
+    it. Only the whole computer's locked memory tells, so it is compared with what it was
+    before the launch.
+    """
+
+    if instance.locked_before is None or instance.config.device != "gpu":
+        return 0
+    locked = procinfo.locked_memory()
+    if locked is None:
+        return 0
+    try:
+        weights = sum(path.stat().st_size for path in instance.config.readable_files())
+    except OSError:
+        return 0
+    return max(0, min(weights, locked - instance.locked_before))
 
 
 # --------------------------------------------------------------------------- deciding

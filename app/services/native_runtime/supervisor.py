@@ -148,6 +148,8 @@ class Instance:
     estimate: int = 0
     #: Measured memory in bytes: ``{"resident", "private"}``.
     memory: dict | None = None
+    #: macOS: what the computer kept locked in memory just before this launch.
+    locked_before: int | None = None
     #: (when, context needed) of recent requests, to tell whether it is larger than used.
     needs: deque = field(default_factory=lambda: deque(maxlen=64))
     #: macOS: where the engine finds GPU programs compiled ahead of time (``shader_cache``).
@@ -513,6 +515,7 @@ class Supervisor:
         argv, instance.protection = sandbox.wrap(argv, confinement)
         env = {**clean_env(instance.folder / "tmp"), **instance.shader_env}
         cwd = str(instance.folder / "tmp")
+        instance.locked_before = procinfo.locked_memory()
         started = time.monotonic()
         if IS_WINDOWS:
             from app.core.processes import ProcessTree

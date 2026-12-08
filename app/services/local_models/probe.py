@@ -376,20 +376,29 @@ def _total_memory_gb(scan: _Scan) -> float:
     return total
 
 
+def _macos_pages(scan: _Scan) -> dict[str, int]:
+    """vm_stat's page counts, in bytes."""
+
+    output = scan.run(["vm_stat"]) or ""
+    header = re.search(r"page size of (\d+) bytes", output)
+    page_size = int(header.group(1)) if header else 4096
+    pages = re.findall(r"^(.*?):\s+(\d+)\.$", output, re.MULTILINE)
+    return {name: int(count) * page_size for name, count in pages}
+
+
+def macos_locked_bytes() -> int | None:
+    """Memory that can be neither swapped nor reclaimed, models in use by the GPU included."""
+
+    return _macos_pages(_Scan()).get("Pages wired down")
+
+
 def _macos_available_gb(scan: _Scan) -> float | None:
     """Memory macOS would hand over without swapping, from vm_stat's page counts."""
 
-    output = scan.run(["vm_stat"])
-    if not output:
-        return None
-    page_size = 4096
-    header = re.search(r"page size of (\d+) bytes", output)
-    if header:
-        page_size = int(header.group(1))
-    pages = dict(re.findall(r"^(.*?):\s+(\d+)\.$", output, re.MULTILINE))
+    pages = _macos_pages(scan)
 
     def count(name: str) -> int:
-        return int(pages.get(name, 0))
+        return pages.get(name, 0)
 
     free = count("Pages free")
     if not free and not count("Pages inactive"):
@@ -397,7 +406,7 @@ def _macos_available_gb(scan: _Scan) -> float | None:
     # Free, plus what the OS would reclaim under pressure rather than swap. Purgeable
     # pages are deliberately excluded: they are already counted inside the active and
     # inactive totals, and adding them again overstates a machine by gigabytes.
-    return (free + count("Pages inactive") + count("Pages speculative")) * page_size / _GIB
+    return (free + count("Pages inactive") + count("Pages speculative")) / _GIB
 
 
 def _available_memory_gb(scan: _Scan, total_gb: float) -> float:

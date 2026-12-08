@@ -142,6 +142,16 @@ def _darwin_memory(pid: int) -> dict[str, int] | None:
     return {"resident": int(info.resident_size), "private": int(info.phys_footprint)}
 
 
+def locked_memory() -> int | None:
+    """macOS: what the whole computer keeps locked in memory, in bytes."""
+
+    from app.services.local_models import probe
+
+    if sys.platform != "darwin":
+        return None
+    return probe.macos_locked_bytes()
+
+
 def _linux_memory(pid: int) -> dict[str, int] | None:
     values: dict[str, int] = {}
     with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as handle:
