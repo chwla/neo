@@ -30,6 +30,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+from app.services.search.citations import close_gaps
+
 _MONTHS = {
     name: index
     for index, names in enumerate(
@@ -617,8 +619,7 @@ def guard_unsourced_status(body: str) -> TemporalAudit:
         else:
             pieces.append(sentence)
     pieces.append((body or "")[position:])
-    text = re.sub(r"[ \t]{2,}", " ", "".join(pieces))
-    return TemporalAudit(text.strip(), findings)
+    return TemporalAudit(close_gaps("".join(pieces)).strip(), findings)
 
 
 # --------------------------------------------------------------------------- evidence

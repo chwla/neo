@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from pydantic import BaseModel, Field
 
@@ -17,6 +18,36 @@ _INLINE_SOURCES_HEADER = re.compile(
     r"\s*\[\s*(?:sources?|references?)\s*:",
     re.IGNORECASE,
 )
+#: Code in an answer: fenced, also when the answer stops inside it, or inline.
+_CODE = re.compile(
+    r"^[ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)*(?P<fence>`{3,}|~{3,})"
+    r"[\s\S]*?(?:^[ \t>]*(?P=fence)[`~]*[ \t]*$|\Z)|`[^`\n]+`",
+    re.MULTILINE,
+)
+
+
+def keep_code(text: str, edit: Callable[[str], str]) -> str:
+    """``edit`` the prose of an answer and leave the code in it exactly as it was written.
+
+    ``[0]`` in code is an index, not a citation, and its spacing carries meaning.
+    """
+
+    if "\0" in text:  # The code is already set aside.
+        return edit(text)
+    kept: list[str] = []
+
+    def set_aside(match: re.Match) -> str:
+        kept.append(match.group(0))
+        return f"\0{len(kept) - 1}\0"
+
+    edited = edit(_CODE.sub(set_aside, text))
+    return re.sub(r"\0(\d+)\0", lambda match: kept[int(match.group(1))], edited)
+
+
+def close_gaps(text: str) -> str:
+    """Single spaces between words. Indentation stays: it is what nests a list."""
+
+    return re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", text)
 
 
 class CitationValidationResult(BaseModel):
@@ -191,8 +222,8 @@ def audit_citations(
         return f"[{', '.join(str(n) for n in kept)}]" if kept else ""
 
     cleaned = _MARKER.sub(rewrite, body)
-    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned) if cleaned != body else cleaned
-    cleaned = re.sub(r" {2,}", " ", cleaned)
+    if cleaned != body:
+        cleaned = close_gaps(re.sub(r"(?<=\S)[ \t]+([.,;:!?])(?=\s|$)", r"\1", cleaned))
 
     passages: dict[int, str] = {}
     for chunk in chunks:

@@ -82,6 +82,8 @@ from app.services.search.citations import (
     attach_supported_markers,
     audit_citations,
     citable_sentences,
+    close_gaps,
+    keep_code,
     validate_citation_markers,
 )
 from app.services.search.content import (
@@ -565,6 +567,9 @@ _THIS_CHATS: Any = object()
 class NeoChatService:
     """Connects memory context, Ollama generation, archiving, and extraction."""
 
+    #: Whether an earlier answer in this conversation had sources.
+    _cited_before = False
+
     def __init__(
         self,
         db: Session,
@@ -726,6 +731,9 @@ class NeoChatService:
         # not find..." without any search having run.
         has_evidence = bool(
             web_context is not None and web_context.needed and web_context.citations
+        )
+        self._cited_before = any(
+            turn.role == "assistant" and "\nSources:\n[" in turn.content for turn in history
         )
         if has_evidence:
             # The pack these messages show: an answer written from it is checked against
@@ -1118,6 +1126,7 @@ class NeoChatService:
         self._temporal_audit: dict[str, Any] | None = None
         self._prompted_pack: str | None = None
         self._prompted_citations: list | None = None
+        self._cited_before = False
         self._request_marks = {
             id(client): len(getattr(client, "request_ids", []) or []) for client in self._clients()
         }
@@ -4174,12 +4183,17 @@ class NeoChatService:
         return "normal_chat"
 
     def _with_web_citations(self, reply: str, web_context: WebContext | None) -> str:
+        return keep_code(reply, lambda prose: self._cited(prose, web_context))
+
+    def _cited(self, reply: str, web_context: WebContext | None) -> str:
         body = _strip_llm_sources_block(reply)
         if web_context is None or not web_context.needed:
             # No web search was involved, so a link here is ordinary content, a repo or
             # documentation URL the user asked for, not a citation claiming evidence.
-            # Deleting those corrupted normal answers, so they are left alone.
-            return self._strip_orphan_citation_markers(body)
+            # Deleting those corrupted normal answers, so they are left alone. So are
+            # numbers in brackets, which are lists, intervals and indexes: only where an
+            # earlier answer had sources can one be a marker copied from it.
+            return _COPIED_MARKER.sub("", body) if self._cited_before else body
         if not web_context.citations:
             # A search was attempted but produced nothing citable, so any source URL the
             # model offers cannot be backed by evidence and is dropped.
@@ -4231,6 +4245,9 @@ class NeoChatService:
     def _with_unmatched_sources(self, draft: str, web_context: WebContext) -> str:
         """An uncited draft with every source it was written from, and a note saying so."""
 
+        return keep_code(draft, lambda prose: self._unmatched(prose, web_context))
+
+    def _unmatched(self, draft: str, web_context: WebContext) -> str:
         body = self._strip_orphan_citation_markers(_strip_llm_sources_block(draft))
         body = _strip_fabricated_urls(body, {citation.url for citation in web_context.citations})
         temporal = audit_answer(body, self._today())
@@ -4273,9 +4290,8 @@ class NeoChatService:
         return self.citation_formatter.format_citations(cited or web_context.citations)
 
     def _strip_orphan_citation_markers(self, reply: str) -> str:
-        cleaned = re.sub(r"\s*\[(?:\d{1,2})(?:\s*,\s*\d{1,2})*\]", "", reply)
-        cleaned = re.sub(r" {2,}", " ", cleaned)
-        return cleaned.strip()
+        cleaned = re.sub(r"\s*\[(?:[1-9]\d?)(?:\s*,\s*[1-9]\d?)*\]", "", reply)
+        return close_gaps(cleaned).strip()
 
     def _has_web_citation_marker(self, reply: str, web_context: WebContext) -> bool:
         # Markers must be in the answer itself; a Sources block the model wrote
@@ -5393,8 +5409,19 @@ _LLM_SOURCES_HEADER = re.compile(
 _TRAILING_RULE = re.compile(r"\n[ \t]*(?:\*{3,}|-{3,}|_{3,})[ \t]*$")
 
 
+#: A marker copied from an earlier answer: one number, closing a clause or a sentence.
+_COPIED_MARKER = re.compile(
+    r"[ \t]+(?:\[[1-9]\d?\])+(?=[.,;:!?]|[ \t]*$)|(?<=[.!?])(?:\[[1-9]\d?\])+(?=\s|$)",
+    re.MULTILINE,
+)
+
+
 def _strip_llm_sources_block(reply: str) -> str:
     """Remove any Sources/References block the LLM generated; the backend appends its own."""
+    return keep_code(reply, _without_sources_block)
+
+
+def _without_sources_block(reply: str) -> str:
     cleaned = _LLM_SOURCES_HEADER.split(reply, maxsplit=1)[0]
     cleaned = re.sub(
         r"\n{1,3}(?:Sources|References|Citations)\s*:\s*\n(?:\s*\[?\d{1,2}\]?\s*.*\n?)*",
@@ -5439,8 +5466,7 @@ def _strip_fabricated_urls(reply: str, valid_urls: set[str]) -> str:
 
     cleaned = _MARKDOWN_LINK.sub(_replace_link, reply)
     cleaned = _BARE_URL.sub(_replace_url, cleaned)
-    cleaned = re.sub(r" {2,}", " ", cleaned)
-    return cleaned.strip()
+    return close_gaps(cleaned).strip()
 
 
 def _clean_snippet_text(text: str) -> str:
