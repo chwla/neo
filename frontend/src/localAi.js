@@ -219,7 +219,8 @@ export function createLocalAi(calls = api, page = globalThis.document) {
     const asking = person;
     const answer = await call();
     if (asking !== person) return answer;
-    if (answer && "stage" in answer) accept(answer);
+    // Only the whole setup has "enabled"; an engine install has a stage of its own.
+    if (answer && "enabled" in answer) accept(answer);
     else await refresh();
     return answer;
   }

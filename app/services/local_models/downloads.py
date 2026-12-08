@@ -502,6 +502,7 @@ class Downloads:
             checked += count
             self._live[record["id"]] = {"done": checked, "bytes_per_second": None}
 
+        damaged = 0
         for file in record["files"]:
             path = files / file["name"]
             try:
@@ -509,12 +510,13 @@ class Downloads:
             except store.StoreError:
                 raise _Stopped from None
             if digest != file["sha256"]:
+                # All are looked at, so that one more try gets everything that was wrong.
                 path.unlink(missing_ok=True)
                 file["synced"] = 0
+                damaged += 1
                 self._keep(record)
-                raise DownloadError(
-                    "The downloaded file is damaged, so it was discarded. Try again."
-                )
+        if damaged:
+            raise DownloadError("The downloaded file is damaged, so it was discarded. Try again.")
         entry = _entry(record, files)
         with self._lock:  # one step: after it there is no download left to pause or cancel
             if stop.is_set():
