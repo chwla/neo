@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 
 import { api } from "./api.js";
 import { localAi, placed, progressOf, size, timeLeft } from "./localAi.js";
-import { Bar, ImportDialog, LicenceDialog, Warnings } from "./localAiParts.jsx";
+import { Bar, ImportDialog, LicenceDialog, SpeedCheck, Warnings } from "./localAiParts.jsx";
 import "./localAi.css";
 
 export const CHOICES = [
@@ -47,7 +47,7 @@ function Card({ card, checked, onPick }) {
         <div><dt>Speed</dt><dd>{model.plain.speed} <em>(estimate)</em></dd></div>
         <div><dt>Good for</dt><dd>{goodAt(model)}</dd></div>
       </dl>
-      <Warnings model={model} most={3} />
+      <Warnings model={model} most={4} />
       <span className="la-choice-name">{model.name}</span>
     </label>
   );
@@ -336,46 +336,6 @@ function GettingReady({ state, onClose }) {
 }
 
 const READINESS = { ready: "Ready", limited: "Limited", unavailable: "Not available" };
-
-function SpeedCheck() {
-  const [job, setJob] = useState(null);
-  useEffect(() => {
-    if (job?.state !== "running") return undefined;
-    const timer = setTimeout(async () => {
-      try {
-        const { job: next } = await api.localAiSpeedCheck();
-        setJob({ ...next, model: job.model });
-      } catch {
-        setJob({ ...job });
-      }
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [job]);
-
-  async function measure() {
-    try {
-      const { models } = await api.localAiModels();
-      const used = models.find((model) => model.kind !== "embedding" && model.used_for.length);
-      setJob({ ...(await api.localAiMeasure(used.id)), model: used.id });
-    } catch (caught) {
-      setJob({ state: "failed", error: caught.message });
-    }
-  }
-
-  if (!job) return <button type="button" className="la-link" onClick={measure}>Measure its speed here (about a minute)</button>;
-  if (job.state === "running") return <p className="la-small" role="status">Measuring. This takes about a minute…</p>;
-  const best = job.result?.setups?.find((setup) => setup.device === job.result.device);
-  if (!best) {
-    return (
-      <>
-        <button type="button" className="la-link" onClick={measure}>Measure again</button>
-        <p className="la-small" role="status">{job.error || "The speed could not be measured."}</p>
-      </>
-    );
-  }
-  // A token is about three quarters of a word.
-  return <p className="la-small" role="status">It writes about {Math.round(best.write_tokens_per_second * 0.75)} words a second here.</p>;
-}
 
 function Ready({ outcome, onChat }) {
   const [features, setFeatures] = useState([]);

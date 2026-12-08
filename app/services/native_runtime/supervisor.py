@@ -42,7 +42,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.core.config import get_base_settings
 from app.core.paths import IS_WINDOWS, fsync_file, install_root, remove_tree, rename_durably
 from app.services.native_runtime import procinfo, sandbox, shader_cache
 from app.services.native_runtime.installer import active_runtime, clean_env
@@ -88,13 +87,17 @@ class EngineError(RuntimeError):
 
 
 def keep_alive_seconds(raw: str | None = None) -> float | None:
-    """``native_keep_alive`` in seconds: ``None`` keeps instances running for good.
+    """The time an idle model stays loaded, in seconds: ``None`` keeps it for good.
 
     Same forms as Ollama's ``keep_alive``: ``"30m"``, ``"1h"``, ``"90s"``, a bare
     number of seconds; a negative value means never stop, ``0`` stop once idle.
     """
 
-    text = str(get_base_settings().native_keep_alive if raw is None else raw).strip().lower()
+    if raw is None:
+        from app.services.local_models import preferences
+
+        raw = preferences.engine_option("keep_alive")["value"]
+    text = str(raw).strip().lower()
     match = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*(ms|s|m|h)?", text)
     if not match:
         return 30 * 60.0

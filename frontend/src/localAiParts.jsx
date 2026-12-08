@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Modal } from "./App.jsx";
 import { api } from "./api.js";
 import { placed, size } from "./localAi.js";
+import "./localAi.css";
 
 /** What a model was found to be good at. Words carry the meaning, not colour alone. */
 export function Uses({ model }) {
@@ -49,10 +50,40 @@ export function LicenceDialog({ model, busy, onAccept, onClose }) {
   );
 }
 
+/** Whether choosing a model needs an answer first. */
+export function asksFirst({ effects, ask }) {
+  return Boolean(ask) || effects.some((effect) => effect.kind === "worse");
+}
+
+/** One line after a switch that needed no question. */
+export function movedText(name, config) {
+  const chosen = (config.llms || []).find((entry) => entry.id === config.active_id);
+  const moved = (config.moved_routes || []).length ? " Features that follow your chat model use it too." : "";
+  const away = chosen?.on_this_computer === false ? ` What you write is sent to ${chosen.name}.` : "";
+  return `Neo now uses ${name}.${moved}${away}`;
+}
+
+/** Where things would go, in words. */
+export function Destination({ to }) {
+  return (
+    <>
+      <strong>{to.provider}</strong> ({to.address}){to.nearby
+        ? <>{placed(", another program on this computer")}. Neo cannot see whether it passes it on</> : null}
+    </>
+  );
+}
+
 /** Asked only when choosing a model would make something worse, or send things out. */
-export function SwitchDialog({ name, effects, busy, onConfirm, onClose }) {
+export function SwitchDialog({ name, effects, ask = null, busy, onConfirm, onClose }) {
   return (
     <Modal title={`Use ${name} for chat?`} onClose={onClose} className="la-dialog">
+      {ask ? (
+        <>
+          <p>What you write goes to <Destination to={ask} />. That includes the conversation, attached
+            files and pictures, and memories Neo adds to help answer.</p>
+          <p>Neo asks this once for each service.</p>
+        </>
+      ) : null}
       <ul className="la-effects">
         {effects.map((effect) => (
           <li key={effect.text} className={`la-effect-${effect.kind}`}>{placed(effect.text)}</li>
@@ -231,4 +262,45 @@ export function Bar({ percent, label }) {
       <span style={{ width: `${percent}%` }} />
     </div>
   );
+}
+
+/** How fast the chat model is here, measured when someone asks. */
+export function SpeedCheck() {
+  const [job, setJob] = useState(null);
+  useEffect(() => {
+    if (job?.state !== "running") return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const { job: next } = await api.localAiSpeedCheck();
+        setJob({ ...next, model: job.model });
+      } catch {
+        setJob({ ...job });
+      }
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [job]);
+
+  async function measure() {
+    try {
+      const { models } = await api.localAiModels();
+      const used = models.find((model) => model.kind !== "embedding" && model.used_for.length);
+      setJob({ ...(await api.localAiMeasure(used.id)), model: used.id });
+    } catch (caught) {
+      setJob({ state: "failed", error: caught.message });
+    }
+  }
+
+  if (!job) return <button type="button" className="la-link" onClick={measure}>Measure its speed here (about a minute)</button>;
+  if (job.state === "running") return <p className="la-small" role="status">Measuring. This takes about a minute…</p>;
+  const best = job.result?.setups?.find((setup) => setup.device === job.result.device);
+  if (!best) {
+    return (
+      <>
+        <button type="button" className="la-link" onClick={measure}>Measure again</button>
+        <p className="la-small" role="status">{job.error || "The speed could not be measured."}</p>
+      </>
+    );
+  }
+  // A token is about three quarters of a word.
+  return <p className="la-small" role="status">It writes about {Math.round(best.write_tokens_per_second * 0.75)} words a second here.</p>;
 }

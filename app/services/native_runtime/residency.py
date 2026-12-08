@@ -120,6 +120,8 @@ _POLL = 0.05
 _ladder: dict[str, tuple[int, float]] = {}
 _crashes: dict[str, list[float]] = {}
 _events: deque[dict[str, Any]] = deque(maxlen=50)
+#: When someone last chose where models run. What was loaded before moves once it is idle.
+_moved_at = 0.0
 _guard = threading.Lock()
 
 
@@ -655,6 +657,8 @@ def note_crash(entry: dict[str, Any], instance: Instance) -> None:
 def _idle_limit(sup: Supervisor, instance: Instance) -> float | None:
     """How long an idle instance may stay loaded; None for as long as it likes."""
 
+    if instance.started_at < _moved_at and instance.config.device != devices.choose()[0]:
+        return 0.0
     keep = keep_alive_seconds()
     if keep is None:
         return None
@@ -672,6 +676,16 @@ def _idle_limit(sup: Supervisor, instance: Instance) -> float | None:
     )
     spare = oversized or switched or instance.background
     return min(keep, SPARE_IDLE_SECONDS) if spare else keep
+
+
+def device_changed() -> None:
+    """Someone chose where models run: let go of what is loaded elsewhere, once it is idle."""
+
+    global _moved_at
+    _moved_at = time.time()
+    sup = _current()
+    if sup is not None:
+        trim(sup)
 
 
 def trim(sup: Supervisor, now: float | None = None) -> list[str]:
@@ -723,6 +737,13 @@ def loaded(model_id: str) -> dict[str, Any] | None:
             return {"context_length": instance.config.ctx, "size": size,
                     "size_vram": size if instance.config.device == "gpu" else 0}
     return None
+
+
+def held_bytes() -> dict[str, int]:
+    """What each running instance takes of the computer's memory, by its id."""
+
+    current = _current()
+    return {i.id: _held(i) for i in current.running()} if current is not None else {}
 
 
 def held_gb() -> float:

@@ -9,8 +9,8 @@ On that:
   them faster here: they share the processor's memory and are often no quicker;
 * with nothing else, the processor.
 
-``native_device`` in settings overrides this, and a model whose memory ran out on the
-GPU is moved to the processor for a while (``residency``).
+The choice in Settings, or ``native_device``, overrides this, and a model whose memory ran
+out on the GPU is moved to the processor for a while (``residency``).
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ import re
 import sys
 from dataclasses import dataclass
 
-from app.core.config import get_base_settings
 from app.services.native_runtime import host
 
 #: Graphics that are part of the processor, as Vulkan names them.
@@ -92,14 +91,22 @@ def unified_memory() -> bool:
     return apple_silicon() or all(gpu.integrated for gpu in found())
 
 
+def setting() -> str:
+    """``auto``, ``gpu`` or ``cpu``, as chosen in Settings or the environment."""
+
+    from app.services.local_models import preferences
+
+    return preferences.engine_option("device")["value"] or "auto"
+
+
 def choose(model_id: str | None = None) -> tuple[str, str]:
     """(``gpu`` | ``cpu``, why) for a model that has not failed here."""
 
-    setting = str(get_base_settings().native_device or "auto").strip().lower()
+    wanted = setting()
     gpus = found()
-    if setting == "cpu":
+    if wanted == "cpu":
         return "cpu", "chosen"
-    if setting == "gpu":
+    if wanted == "gpu":
         return ("gpu", "chosen") if gpus or apple_silicon() else ("cpu", "no_gpu")
     if apple_silicon():
         return "gpu", "apple_silicon"

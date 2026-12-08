@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app.core.config import get_base_settings
 from app.services.native_runtime import host, installer, manifest, sandbox, shader_cache
-from app.services.native_runtime.paths import native_home
+from app.services.native_runtime.paths import LockTimeout, native_home
 
 _LOG = logging.getLogger(__name__)
 
@@ -71,7 +71,8 @@ def runtime_status() -> dict:
     try:
         package = installer.choose_package()
         choice = {"package": package.name, "accelerators": list(package.accelerators),
-                  "download_bytes": package.size, "problems": host.preflight(package)}
+                  "download_bytes": package.size, "problems": host.preflight(package),
+                  "asset": package.asset, "url": pin.url(package)}
     except installer.InstallError as exc:
         choice = {"package": None, "accelerators": [], "download_bytes": 0, "problems": [str(exc)]}
 
@@ -91,11 +92,14 @@ def runtime_status() -> dict:
                      "devices": record.get("devices", [])}
 
     instances: list[dict] = []
+    from app.services.local_models import preferences
     from app.services.native_runtime import devices, residency
     from app.services.native_runtime import supervisor as supervisor_module
 
     if supervisor_module._SUPERVISOR is not None:  # never started just to report on it
         instances = supervisor_module._SUPERVISOR.status()
+    held = residency.held_bytes()
+    names = _model_names()
 
     return {
         "enabled": bool(settings.native_runtime_enabled),
@@ -109,9 +113,25 @@ def runtime_status() -> dict:
         "gpu_programs": shader_cache.status(),
         "install": INSTALL_JOB.snapshot(),
         "device": dict(zip(("chosen", "reason"), devices.choose(), strict=True)),
-        "instances": instances,
-        "memory_events": residency.events()[-20:],
+        "options": {name: preferences.engine_option(name) for name in ("device", "keep_alive")},
+        "instances": [{**item, "name": names.get(item["model"], item["model"]),
+                       "held_bytes": held.get(item["id"], 0)} for item in instances],
+        "memory_events": [{**item, "name": names.get(item["model"], item["model"])}
+                          for item in residency.events()[-20:]],
     }
+
+
+def _model_names() -> dict[str, str]:
+    """The stored models' names, by id and by file."""
+
+    from app.services.local_models import store
+
+    try:
+        entries = store.list_models()
+    except (store.StoreError, LockTimeout):
+        return {}
+    return {key: str(entry.get("name") or entry["id"]) for entry in entries
+            for key in (entry["id"], store.model_path(entry).name)}
 
 
 class InstallJob:
@@ -131,7 +151,7 @@ class InstallJob:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
-    def start(self, package_name: str | None = None) -> dict:
+    def start(self, package_name: str | None = None, source: Path | None = None) -> dict:
         package = None
         if package_name:
             package = manifest.load().packages.get(package_name)
@@ -144,7 +164,7 @@ class InstallJob:
             self._state = {"state": "running", "stage": "starting", "done": 0, "total": 0,
                            "message": "", "started_at": time.time()}
             _remember_wanted(True)
-            self._thread = threading.Thread(target=self._run, args=(package, self._cancel),
+            self._thread = threading.Thread(target=self._run, args=(package, self._cancel, source),
                                             daemon=True, name="native-engine-install")
             self._thread.start()
             return dict(self._state)
@@ -161,10 +181,12 @@ class InstallJob:
             self._state.update(stage=progress.stage, done=progress.done, total=progress.total,
                                message=progress.message)
 
-    def _run(self, package: manifest.Package | None, cancel: threading.Event) -> None:
+    def _run(self, package: manifest.Package | None, cancel: threading.Event,
+             source: Path | None) -> None:
         outcome: dict
         try:
-            current = installer.install(package, progress=self._progress, cancel=cancel)
+            current = installer.install(package, source_file=source, progress=self._progress,
+                                        cancel=cancel)
             outcome = {"state": "done", "install_id": current.get("install_id")}
         except installer.InstallError as exc:
             outcome = {"state": "cancelled" if cancel.is_set() else "failed", "error": str(exc)}

@@ -642,6 +642,11 @@ export const api = {
     request(`/gallery/items/${itemId}${purge ? "?purge=true" : ""}`, { method: "DELETE" }),
   describeGalleryItem: (itemId) =>
     request(`/gallery/items/${itemId}/describe`, { method: "POST" }),
+  cancelGalleryDescription: (itemId) =>
+    request(`/gallery/items/${itemId}/describe/cancel`, { method: "POST" }),
+  galleryQueue: () => request("/gallery/queue"),
+  describeGallery: () => request("/gallery/queue/start", { method: "POST" }),
+  stopGallery: () => request("/gallery/queue/stop", { method: "POST" }),
   searchGallery: (payload) =>
     request("/gallery/search", { method: "POST", body: JSON.stringify(payload) }),
   galleryImageUrl: (itemId) => `${API_BASE}/gallery/items/${itemId}/image`,
@@ -802,7 +807,15 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ auto_resume: on }),
     }),
-  localAiEngineInstall: () => request("/native-runtime/install", { method: "POST" }),
+  // With a path, from that file instead of the internet.
+  localAiEngineInstall: (path = null) =>
+    request("/native-runtime/install", { method: "POST", body: JSON.stringify({ path }) }),
+  engineStatus: () => request("/native-runtime"),
+  engineRollback: () => request("/native-runtime/rollback", { method: "POST" }),
+  saveEngineOption: (change) =>
+    request("/native-runtime/preferences", { method: "PUT", body: JSON.stringify(change) }),
+  setModelFolder: (path) =>
+    request("/native-runtime/models/location", { method: "PUT", body: JSON.stringify({ path }) }),
   localAiCatalogue: ({ goals = ["chat"], fresh = false } = {}) =>
     request(`/native-runtime/catalogue?${goalQuery(goals)}${fresh ? "&fresh=true" : ""}`),
   localAiModels: () => request("/native-runtime/models"),
@@ -822,6 +835,13 @@ export const api = {
   localAiMeasure: (model) =>
     request("/native-runtime/speed-check", { method: "POST", body: JSON.stringify({ model }) }),
   llmFeatures: () => request("/llm/features"),
+  llmPrivacy: () => request("/llm/privacy"),
+  /** Let a feature fall back on one exact cloud model, or stop it. */
+  setCloudFallback: (routeName, allow, model = {}) =>
+    request(`/llm/routes/${encodeURIComponent(routeName)}/hosted-fallback`, {
+      method: "PUT",
+      body: JSON.stringify({ allow, choose: allow, provider_id: model.provider_id, model_id: model.model_id }),
+    }),
   allowHostedFallback: (route, allow) =>
     request(`/llm/routes/${encodeURIComponent(route.route_name)}/hosted-fallback`, {
       method: "PUT",
@@ -849,8 +869,8 @@ export const api = {
       body: JSON.stringify({ run_id: runId }),
     }),
   llms: () => request("/llms"),
-  selectLlm: (id) =>
-    request("/llms/active/select", { method: "PUT", body: JSON.stringify({ id }) }),
+  selectLlm: (id, told = false) =>
+    request("/llms/active/select", { method: "PUT", body: JSON.stringify({ id, told }) }),
   saveLlm: (config) =>
     request(`/llms/${encodeURIComponent(config.id)}`, {
       method: "PUT",

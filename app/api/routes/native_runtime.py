@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -31,6 +33,9 @@ _TURNED_OFF = "The built-in engine is turned off (NEO_NATIVE_RUNTIME_ENABLED)."
 
 class InstallRequest(BaseModel):
     package: str | None = Field(default=None, max_length=64)
+    #: The engine's archive on this computer, for one without internet. It has to match the
+    #: pinned fingerprint exactly, like a download.
+    path: str | None = Field(default=None, max_length=4096)
 
 
 class ImportRequest(BaseModel):
@@ -62,7 +67,9 @@ class FinishRequest(BaseModel):
 
 
 class PreferencesRequest(BaseModel):
-    auto_resume: bool
+    auto_resume: bool | None = None
+    device: Literal["auto", "gpu", "cpu"] | None = None
+    keep_alive: Literal["auto", "5m", "30m", "2h", "-1"] | None = None
 
 
 class SpeedCheckRequest(BaseModel):
@@ -143,17 +150,25 @@ def finish_setup(request: FinishRequest) -> dict:
 
 @router.put("/preferences")
 def set_preferences(request: PreferencesRequest) -> dict:
-    """Whether interrupted downloads carry on by themselves, for everyone on this computer."""
+    """How downloads and the engine behave, for everyone on this computer."""
 
     from app.services.local_models import preferences
     from app.services.local_models.downloads import DOWNLOADS
+    from app.services.native_runtime import residency
 
     _require_enabled()
+    changes = request.model_dump(include={"device", "keep_alive"}, exclude_none=True)
     try:
-        DOWNLOADS.set_auto_resume(request.auto_resume)
+        if request.auto_resume is not None:
+            DOWNLOADS.set_auto_resume(request.auto_resume)
+        if changes:
+            preferences.save(**changes)
     except OSError as exc:
         raise HTTPException(status_code=409, detail="That could not be saved.") from exc
-    return {"auto_resume": preferences.auto_resume()}
+    if "device" in changes:
+        residency.device_changed()
+    kept = preferences.load()
+    return {name: kept[name] for name in ("auto_resume", "device", "keep_alive")}
 
 
 def _licence_required(exc) -> HTTPException:
@@ -166,8 +181,14 @@ def install(request: InstallRequest | None = None) -> dict:
     """Start installing the pinned engine in the background; poll GET /install."""
 
     _require_enabled()
+    request = request or InstallRequest()
+    source = None
+    if request.path:
+        source = Path(request.path.strip()).expanduser()
+        if not source.is_absolute() or not source.is_file():
+            raise HTTPException(status_code=400, detail="There is no file at that path.")
     try:
-        return INSTALL_JOB.start(request.package if request else None)
+        return INSTALL_JOB.start(request.package, source)
     except installer.InstallError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

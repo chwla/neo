@@ -1507,7 +1507,9 @@ def _as_engine_uses(
         on_gpu = device == "gpu"
     elif packaged_for is not None:
         # Not installed yet, so it has not listed its devices: go by what the scan found.
-        setting = str(get_settings().native_device or "auto").strip().lower()
+        from app.services.native_runtime.devices import setting as chosen_device
+
+        setting = chosen_device()
         on_gpu = setting != "cpu" and "vulkan" in packaged_for and bool(
             local.gpus if setting == "gpu" else cards
         )

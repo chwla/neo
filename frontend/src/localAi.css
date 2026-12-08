@@ -130,9 +130,35 @@
 .la-check small { display: block; color: var(--neo-fg-8); font-size: 12px; }
 .la-setting { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--neo-line); }
 
+/* -- settings: AI and privacy ----------------------------------------------------------- */
+.la-settings { display: grid; gap: 24px; min-width: 0; }
+.la-settings .la-steps { max-width: none; margin-top: 4px; }
+.la-settings .la-step-name small { display: block; margin-top: 2px; color: var(--neo-fg-8); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.la-settings .la-step-state { flex: 0 1 46%; }
+.la-settings .la-step-state small { max-width: none; }
+.la-settings .la-small { margin: 4px 0 12px; }
+.la-settings .la-link { padding: 0; font-size: 12px; }
+.settings-dialog .la-settings .stg-row-text p, .settings-dialog .la-settings .la-small { color: var(--neo-fg-7); font-size: 12px; }
+.settings-dialog .la-settings small { color: var(--neo-fg-7); }
+.settings-dialog .la-settings .stg-group-title { color: var(--neo-fg-7); }
+.la-leaves { margin: 4px 0 0; }
+.la-leaves > div { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 4px 16px; padding: 9px 0; border-bottom: 1px solid var(--neo-line); }
+.la-leaves dt { color: var(--neo-body); font-size: 13px; line-height: 1.5; }
+.la-leaves dd { margin: 0; color: var(--neo-fg-7); font-size: 12.5px; line-height: 1.55; }
+.la-engine { margin-top: 14px; }
+.la-engine dd small { display: block; margin-top: 3px; }
+.la-engine .la-small { margin: 0; }
+.la-engine-line { display: block; }
+.la-engine-folder { overflow-wrap: anywhere; }
+.la-engine-path { margin-top: 4px; }
+.la-engine summary { color: var(--neo-fg-7); font-size: 13px; cursor: pointer; }
+.la-engine-events { margin: 8px 0 0; padding: 0; list-style: none; }
+.la-engine-events time { display: inline-block; min-width: 5em; color: var(--neo-fg-8); font-variant-numeric: tabular-nums; }
+
 /* -- dialogs ------------------------------------------------------------------------------ */
 .neo-dialog.la-dialog p, .neo-dialog.la-dialog li { color: var(--neo-body); font-size: 13px; line-height: 1.6; }
 .neo-dialog.la-dialog p { margin: 12px 0 0; }
+.neo-dialog.la-dialog .dialog-close, .neo-dialog.la-dialog .dialog-back { color: var(--neo-fg-8); }
 .neo-dialog.la-dialog a { color: var(--la-accent); }
 .neo-dialog.la-dialog .dialog-actions { margin-top: 18px; }
 .neo-dialog.la-dialog.la-dialog .dialog-actions button { min-height: 36px; padding: 0 14px; color: var(--neo-fg-7); font-size: 11px; white-space: normal; }
@@ -164,6 +190,9 @@
 }
 @media (max-width: 640px) {
   .ws-panel.la { padding: 22px 16px 40px; }
+  .la-settings .la-step { flex-wrap: wrap; gap: 4px 18px; }
+  .la-settings .la-step-state { flex: 1 1 100%; text-align: left; }
+  .la-leaves > div { grid-template-columns: 1fr; }
   .la-inner { margin-top: 0; }
   .la-title { font-size: 21px; }
   .la-choices-2 { grid-template-columns: 1fr; }
