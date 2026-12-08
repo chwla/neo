@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import FeatureNotice from "./FeatureNotice.jsx";
+import { looksWith, PictureQueue, usePictureQueue } from "./GalleryQueue.jsx";
 import ImageLightbox from "./ImageLightbox.jsx";
 import Icon from "./WorkspaceIcon.jsx";
 import { useCommandHandlers } from "./keys/useCommands.js";
 
 const STATUS_LABEL = {
-  pending: "Describing",
+  pending: "Waiting",
   ready: "Described",
+  stopped: "Stopped",
   failed: "Not described",
   skipped: "Skipped",
 };
@@ -69,7 +72,7 @@ function dimensions(item) {
  * conversation it appeared in. So "last week" and "approval button" in one line
  * do what the user means, and the window it resolved is shown back to them.
  */
-export default function Gallery({ onOpenChat, initialItemId = null }) {
+export default function Gallery({ onOpenChat, onOpenAiSettings, initialItemId = null }) {
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
   /* A request is only ever in flight where effects run, so a static render
@@ -100,6 +103,8 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
   const fileInput = useRef(null);
   const searchInput = useRef(null);
   const gridRef = useRef(null);
+  const newest = useRef(0);
+  const [queue, askQueue] = usePictureQueue();
 
   /* Every keystroke used to post to the ranker. Let the typing settle first. */
   useEffect(() => {
@@ -107,8 +112,12 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
     return () => clearTimeout(handle);
   }, [typed]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (quietly = false) => {
+    /* Descriptions arrive by themselves, so a listing can be on its way when a filter
+       changes: only the newest one is shown. */
+    const turn = (newest.current += 1);
+    const old = () => turn !== newest.current;
+    if (!quietly) setLoading(true);
     try {
       if (!query) {
         const data = await api.galleryList({
@@ -118,12 +127,14 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
           pinned: pinnedOnly ? true : undefined,
           limit: 200,
         });
+        if (old()) return;
         setItems(data.items || []);
         setTotal(data.total ?? (data.items || []).length);
         setWindow(null);
         return;
       }
       const data = await api.searchGallery({ query, limit: 80, tags: tag ? [tag] : [] });
+      if (old()) return;
       let hits = (data.results || []).map((hit) => hit.item);
       if (status) hits = hits.filter((item) => item.description_status === status);
       if (origin) hits = hits.filter((item) => item.origin === origin);
@@ -132,7 +143,7 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
       setTotal(hits.length);
       setWindow(data.window || null);
     } finally {
-      setLoading(false);
+      if (!old()) setLoading(false);
     }
   }, [origin, pinnedOnly, query, status, tag]);
 
@@ -158,6 +169,23 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
   useEffect(() => {
     if (initialItemId) open(initialItemId);
   }, [initialItemId, open]);
+
+  /* Show each description as it arrives. A search is left alone until the last one:
+     repeating it for every picture would keep the search model busy too. */
+  const moved = queue ? `${queue.done} ${queue.total} ${queue.stopped} ${queue.failed} ${queue.state === "idle"}` : "";
+  const seen = useRef("");
+  useEffect(() => {
+    const first = !seen.current;
+    seen.current = moved;
+    if (!moved || first) return;
+    if (!query || queue.state === "idle") load(true).catch(() => {});
+    if (selectedId) {
+      api.galleryItem(selectedId).then(
+        ({ item }) => setDetail((shown) => (shown?.id === item.id ? item : shown)),
+        () => {},
+      );
+    }
+  }, [moved]); // eslint-disable-line react-hooks/exhaustive-deps -- only when the queue moves
 
   /* Search hits arrive pre-ranked; only a plain listing is ours to order. */
   const ordered = useMemo(
@@ -257,6 +285,7 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
     try {
       for (const file of images) await api.uploadGalleryImage(file, { origin: "upload" });
       await load();
+      await askQueue();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -309,13 +338,17 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
       await load();
     });
 
-  const redescribe = () =>
+  const describe = (call) =>
     mutate(async () => {
-      await api.describeGalleryItem(detail.id);
-      const data = await api.galleryItem(detail.id);
-      setDetail(data.item);
-      setAppearances(data.appearances || []);
+      const { item } = await call(detail.id);
+      setDetail((shown) => (shown?.id === item.id ? item : shown));
+      setItems((current) => current.map((entry) => (entry.id === item.id ? item : entry)));
+      await askQueue();
     });
+
+  const stateOf = (item) => (item.description_status === "pending" && queue?.now === item.id
+    ? "Describing"
+    : STATUS_LABEL[item.description_status] || item.description_status);
 
   function clearFilters() {
     setTyped("");
@@ -380,7 +413,8 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
               <select value={status} onChange={(event) => setStatus(event.target.value)} aria-label="Description state">
                 <option value="">Any state</option>
                 <option value="ready">Described</option>
-                <option value="pending">Describing</option>
+                <option value="pending">Waiting</option>
+                <option value="stopped">Stopped</option>
                 <option value="failed">Not described</option>
               </select>
               {origins.length > 1 && (
@@ -455,6 +489,9 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
             </p>
           )}
 
+          <FeatureNotice feature="pictures" onOpen={onOpenAiSettings} />
+          <PictureQueue queue={queue} ask={askQueue} onError={setError} />
+
           {error && (
             <div className="gal-error">
               <Icon name="warning" />
@@ -512,7 +549,7 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
                     />
                     {item.description_status !== "ready" && (
                       <span className={`gal-flag ${item.description_status}`}>
-                        {STATUS_LABEL[item.description_status] || item.description_status}
+                        {stateOf(item)}
                       </span>
                     )}
                   </button>
@@ -579,10 +616,17 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
             </div>
 
             <div className="gal-panel-actions">
-              <button className="gal-btn" type="button" disabled={busy} onClick={redescribe}>
-                <Icon name="sparkle" />
-                Describe again
-              </button>
+              {selected.description_status === "pending" ? (
+                <button className="gal-btn" type="button" disabled={busy} onClick={() => describe(api.cancelGalleryDescription)}>
+                  <Icon name="close" />
+                  Cancel description
+                </button>
+              ) : (
+                <button className="gal-btn" type="button" disabled={busy} onClick={() => describe(api.describeGalleryItem)}>
+                  <Icon name="sparkle" />
+                  {selected.description_status === "ready" ? "Describe again" : "Describe"}
+                </button>
+              )}
               <button
                 className={`gal-btn ${selected.pinned ? "on" : ""}`.trim()}
                 type="button"
@@ -635,7 +679,7 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
                 <h3>
                   Description
                   <em className={`gal-state ${selected.description_status}`}>
-                    {STATUS_LABEL[selected.description_status] || selected.description_status}
+                    {stateOf(selected)}
                   </em>
                 </h3>
                 <p className="gal-caption">{selected.caption || "Not described yet."}</p>
@@ -651,6 +695,7 @@ export default function Gallery({ onOpenChat, initialItemId = null }) {
                     ))}
                   </div>
                 )}
+                {queue?.model && !queue.on_this_computer && <p className="gal-hint">{looksWith(queue)}</p>}
                 {selected.user_edited && (
                   <p className="gal-hint">Edited by you. Describing again keeps your words.</p>
                 )}

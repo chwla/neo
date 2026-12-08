@@ -67,6 +67,9 @@ class LLMChatResult(BaseModel):
     provider_name: str | None = None
     model_name: str | None = None
     fallback_used: bool = False
+    #: The hosted model that answered because the first choice could not, where someone
+    #: allowed that: "model (provider)".
+    cloud: str | None = None
     provider_request_id: str | None = None
     finish_reason: str | None = None
     #: Where the provider reports them: time spent loading the model for this

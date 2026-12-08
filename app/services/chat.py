@@ -954,25 +954,34 @@ class NeoChatService:
         A status every second is also how Stop gets through.
         """
 
-        from app.services.gallery.describe import schedule_description
+        from app.services.gallery import describe
 
         if self.turn_images:
             return
         waiting = [
             item["id"] for item in self.turn_image_items
-            if item.get("description_status") == "pending"
+            if item.get("description_status") in ("pending", "stopped")
         ]
+        if not waiting:
+            return
         for item_id in waiting:
-            schedule_description(item_id, requested=True)
+            describe.schedule_description(item_id, requested=True)
+        model = describe.looks_with()["model"]
+        status = f"Looking at your picture with {model}" if model else "Looking at your picture"
         deadline = time.monotonic() + _PICTURE_WAIT_SECONDS
-        while waiting and time.monotonic() < deadline:
-            yield {"type": "status", "content": "Looking at your picture"}
-            time.sleep(1)
-            self.turn_image_items = self._image_items(self._pending_image_ids)
-            waiting = [
-                item["id"] for item in self.turn_image_items
-                if item.get("description_status") == "pending"
-            ]
+        try:
+            while waiting and time.monotonic() < deadline:
+                yield {"type": "status", "content": status}
+                time.sleep(1)
+                self.turn_image_items = self._image_items(self._pending_image_ids)
+                waiting = [
+                    item["id"] for item in self.turn_image_items
+                    if item.get("description_status") == "pending"
+                ]
+        except GeneratorExit:
+            # Stopped: the model is let go, and looks at the picture when it is free.
+            describe.no_longer_wanted(waiting)
+            raise
 
     def image_text_fallback(self) -> str:
         """What a blind model is told about the images it cannot see."""
@@ -3695,6 +3704,15 @@ class NeoChatService:
         data["request_ids"] = request_ids
         data["model_calls"] = len(request_ids)
         data["helper_calls"] = helper_calls
+        cloud = {
+            answered[request_id]
+            for client in self._clients()
+            if (answered := getattr(client, "cloud", None))
+            for request_id in request_ids
+            if request_id in answered
+        }
+        if cloud:
+            data["cloud"] = ", ".join(sorted(cloud))
         return data
 
     def _classify_answer_failure(

@@ -19,6 +19,8 @@ import logging
 import re
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 
 from app.core.config import get_settings
 from app.services.gallery import images, store
@@ -28,11 +30,6 @@ from app.services.provider_runtime.scheduler import Preempted
 
 _LOG = logging.getLogger("neo.gallery.describe")
 
-#: Items being described right now, so a double click, a retry and a re-enrol do
-#: not run three vision passes over the same picture.
-_ACTIVE: set[str] = set()
-#: Those someone asked for while an automatic pass was still waiting its turn.
-_WANTED: set[str] = set()
 #: Databases whose waiting pictures were picked up since Neo started.
 _RESUMED: set[str] = set()
 _LOCK = threading.Lock()
@@ -40,7 +37,7 @@ _LOCK = threading.Lock()
 _SYSTEM_PROMPT = (
     "You describe images so they can be found again later by search. "
     "Reply with a single JSON object and nothing else, using exactly these keys:\n"
-    '  "title": a short specific name, at most 8 words\n'
+    '  "name": a short specific name, at most 8 words\n'
     '  "caption": 1-3 sentences describing what the image shows, including any '
     "user interface state, errors, or anything that looks wrong\n"
     '  "ocr_text": every piece of text visible in the image, transcribed '
@@ -54,24 +51,26 @@ _SYSTEM_PROMPT = (
 
 _USER_PROMPT = "Describe this image as JSON."
 
-#: The shape above, for engines that can hold a model to one.
+#: The shape above, for engines that can hold a model to one. Not "title": schemas lose every
+#: key of that name on the way (``inline_schema``), so a model could never give one.
 _SCHEMA = {
     "type": "object",
     "properties": {
-        "title": {"type": "string"},
+        "name": {"type": "string"},
         "caption": {"type": "string"},
         "ocr_text": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
     },
-    "required": ["title", "caption", "ocr_text", "tags"],
+    "required": ["name", "caption", "ocr_text", "tags"],
 }
 
 #: A pass nobody asked for gives way to whoever is using the model. It asks again this
-#: often, and after this long is left for someone to start by hand.
+#: often. Once no picture was finished for this long, the rest are left for someone to
+#: start by hand: however many wait, a queue that moves is never given up.
 _RETRY_SECONDS = 15.0
 _GIVE_UP_SECONDS = 3600.0
-#: How many waiting pictures are picked up again after a restart.
-_RESUME_LIMIT = 50
+#: How many pictures have to be measured before Neo says how long the rest will take.
+_MEASURED_FIRST = 3
 
 
 class DescriptionUnavailable(RuntimeError):
@@ -116,8 +115,9 @@ def _clean_tags(value) -> list[str]:
 
 
 class VisionDescriber:
-    def __init__(self, client=None) -> None:
+    def __init__(self, client=None, should_stop: Callable[[], bool] | None = None) -> None:
         settings = get_settings()
+        self.should_stop = should_stop or (lambda: False)
         self.describe_max_px = settings.gallery_describe_max_px
         self.timeout = settings.vision_timeout_seconds
         self._client = client
@@ -133,14 +133,16 @@ class VisionDescriber:
             )
         except LookupError as exc:
             raise DescriptionUnavailable(
-                "No vision route is configured. Set one in Settings > LLMs."
+                "No model is set for pictures. Choose one in Settings, Advanced, Models "
+                "and providers."
             ) from exc
         provider, model = _vision_target(client.service, client.route)
         if engine_traits(provider).managed and not model.get("supports_vision"):
             raise DescriptionUnavailable(
                 f"{model.get('display_name') or client.model} cannot see pictures. Choose a "
-                "model that can for the vision route in Settings > LLMs."
+                "model that can in Local Models."
             )
+        client.should_stop = self.should_stop
         return client
 
     def describe(self, item_id: str, *, force: bool = False) -> dict:
@@ -157,7 +159,9 @@ class VisionDescriber:
         if item["description_status"] == "ready" and not force:
             return item
         try:
-            payload = self._ask(service, item)
+            payload, seen_by = self._ask(service, item)
+            if self.should_stop():
+                raise Preempted("the description was stopped")  # a hosted reply came anyway
         except Preempted:
             raise
         except Exception as exc:
@@ -176,13 +180,13 @@ class VisionDescriber:
             "ocr_text": str(payload.get("ocr_text") or "")[:20000],
             "description_status": "ready",
             "description_error": None,
-            "description_model": getattr(self._resolve_client(), "model", None),
+            "description_model": seen_by,
             "described_at": store.now_iso(),
         }
         # Words the user chose outrank words the model produced. Only an explicit
         # re-describe is allowed to replace them.
         if force or not item["user_edited"]:
-            title = str(payload.get("title") or "").strip()[:300]
+            title = str(payload.get("name") or payload.get("title") or "").strip()[:300]
             caption = str(payload.get("caption") or "").strip()[:8000]
             tags = _clean_tags(payload.get("tags"))
             if title:
@@ -196,7 +200,7 @@ class VisionDescriber:
         self._publish(item_id)
         return service.get(item_id)
 
-    def _ask(self, service, item: dict) -> dict:
+    def _ask(self, service, item: dict) -> tuple[dict, str | None]:
         from app.services.llm import LLMMessage
 
         client = self._resolve_client()
@@ -213,7 +217,7 @@ class VisionDescriber:
         reply = (result.content or "").strip()
         if not reply:
             raise DescriptionUnavailable("The vision model returned an empty reply.")
-        return _parse_json(reply)
+        return _parse_json(reply), getattr(result, "cloud", None) or getattr(client, "model", None)
 
     @staticmethod
     def _publish(item_id: str) -> None:
@@ -266,66 +270,156 @@ def _vision_engine() -> str | None:
         return None
 
 
-def _describe_in_turn(item_id: str, force: bool, requested: bool) -> None:
-    """One pass, behind everything someone is waiting for unless it was asked for."""
+class _Queue:
+    """The pictures one profile has waiting, described one after another."""
+
+    def __init__(self) -> None:
+        self.waiting: list[str] = []
+        #: Asked for by someone: these go first, and wait for nobody.
+        self.wanted: set[str] = set()
+        #: Described already, and to be described anew.
+        self.force: set[str] = set()
+        self.now: str | None = None
+        #: The automatic pass that is running, which can be told to make way.
+        self.token: scheduler.CancelToken | None = None
+        #: What to do with ``now`` once it has stopped: "drop" it, or have it wait again.
+        self.halted = ""
+        #: ``now`` had just failed when someone asked for it: it is looked at once more.
+        self.repeat = False
+        self.running = self.at_work = False
+        self.why = ""
+        self.done = 0
+        self.took: deque[float] = deque(maxlen=10)
+        self.moved = time.monotonic()
+
+    def halt(self, how: str) -> None:
+        """Stop what is running (lock held)."""
+
+        if self.now is not None:
+            self.halted = how
+            if self.token is not None:
+                self.token.cancel()
+
+
+_QUEUES: dict[str, _Queue] = {}
+
+
+def _queue() -> _Queue:
+    """This profile's queue (lock held)."""
+
+    return _QUEUES.setdefault(str(get_settings().database_url), _Queue())
+
+
+def _give_up(queue: _Queue) -> None:
+    with _LOCK:
+        left = [queue.now, *queue.waiting]
+        queue.waiting.clear()
+    store.set_status(
+        left, "failed",
+        "The model was busy or did not fit in free memory. Describe the picture again when "
+        "it is free.",
+    )
+
+
+def _take_turn(queue: _Queue, item_id: str, force: bool) -> bool:
+    """One pass, behind everything someone is waiting for unless it was asked for.
+
+    Returns whether the picture is dealt with; if not, it goes back to the front.
+    """
 
     engine = _vision_engine()
 
-    def wanted() -> bool:
+    def stopped() -> bool:
+        return bool(queue.halted)
+
+    def describe() -> None:
+        started = time.monotonic()
         with _LOCK:
-            return requested or item_id in _WANTED
+            queue.at_work, queue.why = True, ""
+        VisionDescriber(should_stop=stopped).describe(item_id, force=force)
+        with _LOCK:
+            queue.took.append(time.monotonic() - started)
+            queue.moved = time.monotonic()
+            queue.done += 1
 
-    asked = time.monotonic()
-    while engine and not wanted():
-        token = None
-        try:
-            with scheduler.background(
-                engine, kind="gallery_describe", defer=True, should_abort=wanted,
-                wait_seconds=max(0.0, _GIVE_UP_SECONDS - (time.monotonic() - asked)),
-                priority=scheduler.PRIORITY_INDEXING,
-            ) as token:
-                VisionDescriber().describe(item_id, force=force)
-                return
-        except Preempted:
-            if scheduler.closed():
-                return  # still "pending": picked up again when Neo next runs
-            if time.monotonic() - asked >= _GIVE_UP_SECONDS:
-                store.update_item(item_id, {
-                    "description_status": "failed",
-                    "description_error": "The model was busy or did not fit in free memory. "
-                    "Describe the picture again when it is free.",
-                })
-                return
-            if token is not None and not token.cancelled:
-                # The model does not fit in free memory now.
-                again = time.monotonic() + _RETRY_SECONDS
-                while time.monotonic() < again and not wanted():
-                    time.sleep(0.2)
-    with scheduler.foreground(engine):
-        VisionDescriber().describe(item_id, force=force)
+    def someone_asked() -> bool:
+        return stopped() or bool(queue.wanted)
 
-
-def _run_guarded(item_id: str, force: bool, requested: bool) -> None:
+    if not engine or item_id in queue.wanted:
+        with scheduler.foreground(engine):
+            describe()
+        return True
+    token = None
+    queue.why = queue.why or "busy"
     try:
-        _describe_in_turn(item_id, force, requested)
-    except Exception as exc:
-        if store.get_item(item_id, include_deleted=True) is None:
-            # Deleted while its description was queued or running: nothing is wrong.
-            _LOG.info("gallery describe skipped for %s: the item was deleted", item_id)
-            return
-        # describe() already records its own failures; this only catches a fault
-        # in the machinery around it, which must not kill the thread silently.
-        _LOG.exception("gallery describe worker crashed for %s: %s", item_id, exc)
-    finally:
+        with scheduler.background(
+            engine, kind="gallery_describe", defer=True, should_abort=someone_asked,
+            wait_seconds=max(0.0, _GIVE_UP_SECONDS - (time.monotonic() - queue.moved)),
+            priority=scheduler.PRIORITY_INDEXING,
+        ) as token:
+            with _LOCK:
+                queue.token = token
+            if not someone_asked():
+                describe()
+                return True
+    except Preempted:
         with _LOCK:
-            _ACTIVE.discard(item_id)
-            _WANTED.discard(item_id)
+            queue.at_work = False
+            # Not told to make way, yet it did not run: the model has no room just now.
+            queue.why = "memory" if token is not None and not token.cancelled else "busy"
+        if scheduler.closed() or someone_asked():
+            return False
+        if time.monotonic() - queue.moved >= _GIVE_UP_SECONDS:
+            _give_up(queue)
+            return True
+        again = time.monotonic() + _RETRY_SECONDS
+        while queue.why == "memory" and time.monotonic() < again and not someone_asked():
+            time.sleep(0.2)
+    return False
+
+
+def _work(queue: _Queue) -> None:
+    """Describe until nothing waits. Everything left when Neo stops is still "pending", and
+    picked up when it next runs."""
+
+    while True:
+        with _LOCK:
+            if scheduler.closed() or not queue.waiting:
+                queue.running = False
+                queue.why = ""
+                return
+            item_id = next((one for one in queue.waiting if one in queue.wanted), queue.waiting[0])
+            queue.waiting.remove(item_id)
+            queue.now, queue.halted, queue.repeat = item_id, "", False
+            force = item_id in queue.force
+        over = True
+        try:
+            over = _take_turn(queue, item_id, force)
+        except Preempted:
+            over = False  # one that was asked for, and then stopped
+        except Exception as exc:
+            if store.get_item(item_id, include_deleted=True) is None:
+                # Deleted while its description was queued or running: nothing is wrong.
+                _LOG.info("gallery describe skipped for %s: the item was deleted", item_id)
+            else:
+                # describe() records its own failures; this only catches a fault in the
+                # machinery around it, which must not kill the thread silently.
+                _LOG.exception("gallery describe worker crashed for %s: %s", item_id, exc)
+        with _LOCK:
+            if (over and not queue.repeat) or queue.halted == "drop":
+                queue.wanted.discard(item_id)
+                queue.force.discard(item_id)
+            elif item_id not in queue.waiting:
+                queue.waiting.insert(0, item_id)
+            queue.now = queue.token = None
+            queue.at_work = False
 
 
 def schedule_description(item_id: str, *, force: bool = False, requested: bool = False) -> bool:
-    """Describe in the background. Returns whether a pass was started.
+    """Put a picture in this profile's queue. Returns whether it was not there yet.
 
-    One that someone ``requested`` runs at once; the rest wait until the model is free.
+    One that someone ``requested`` goes first and runs at once; the rest wait until the
+    model is free.
 
     The context is copied into the thread because Neo selects the profile
     database through a ContextVar: without it the worker resolves the base
@@ -333,19 +427,75 @@ def schedule_description(item_id: str, *, force: bool = False, requested: bool =
     the same failure the agent worker documents.
     """
 
+    anew = requested and store.set_status([item_id], "pending", only=("failed", "stopped"))
     with _LOCK:
-        if item_id in _ACTIVE:
-            if requested:
-                _WANTED.add(item_id)
-            return False
-        _ACTIVE.add(item_id)
-    context = contextvars.copy_context()
-    threading.Thread(
-        target=lambda: context.run(_run_guarded, item_id, force, requested),
-        name=f"neo-gallery-{item_id[:8]}",
-        daemon=True,
-    ).start()
-    return True
+        queue = _queue()
+        fresh = item_id not in queue.waiting and item_id != queue.now
+        if fresh:
+            queue.waiting.append(item_id)
+            if force:
+                queue.force.add(item_id)
+        if requested:
+            queue.wanted.add(item_id)
+            queue.repeat = queue.repeat or bool(anew and queue.now == item_id)
+            if queue.halted if queue.now == item_id else queue.token is not None:
+                queue.halt("again")  # an automatic pass makes way for what was asked for
+        if not queue.running:
+            queue.running, queue.done, queue.moved = True, 0, time.monotonic()
+            context = contextvars.copy_context()
+            threading.Thread(
+                target=lambda: context.run(_work, queue), name="neo-gallery", daemon=True
+            ).start()
+    return fresh
+
+
+def describe_all() -> dict:
+    """Describe every picture that has no description, now: someone asked."""
+
+    for item_id in store.ids_with_status("pending", "stopped", "failed"):
+        schedule_description(item_id, requested=True)
+    return status()
+
+
+def stop(item_id: str | None = None) -> None:
+    """Stop describing one picture, or all of them, until someone asks again."""
+
+    with _LOCK:
+        queue = _queue()
+        going = [one for one in (queue.now, *queue.waiting) if one and item_id in (None, one)]
+        queue.waiting = [one for one in queue.waiting if one not in going]
+        queue.wanted.difference_update(going)
+        queue.force.difference_update(going)
+        if queue.now in going:
+            queue.halt("drop")
+    store.set_status(
+        [item_id] if item_id else store.ids_with_status("pending"), "stopped", only=("pending",)
+    )
+
+
+def no_longer_wanted(item_ids: list[str]) -> None:
+    """Nobody waits for these any more: they go on when the model is free."""
+
+    with _LOCK:
+        queue = _queue()
+        asked = queue.now in queue.wanted and queue.now in item_ids
+        queue.wanted.difference_update(item_ids)
+        if asked:
+            queue.halt("again")
+
+
+def stop_work() -> None:
+    """The profile is being deleted: leave its pictures alone. Changes none of them."""
+
+    with _LOCK:
+        queue = _queue()
+        queue.waiting.clear()
+        queue.halt("drop")
+
+
+def working(database_url: str) -> bool:
+    queue = _QUEUES.get(database_url)
+    return queue is not None and queue.running
 
 
 def resume_pending() -> int:
@@ -364,10 +514,49 @@ def resume_pending() -> int:
         _RESUMED.add(database)
     if _vision_engine() is None:
         return 0
-    waiting, _total = store.list_items(status="pending", limit=_RESUME_LIMIT)
-    return sum(schedule_description(item["id"]) for item in waiting)
+    return sum(schedule_description(item_id) for item_id in store.ids_with_status("pending"))
 
 
-def is_describing(item_id: str) -> bool:
+def looks_with() -> dict:
+    """The model pictures are described with, for a person."""
+
+    from app.services.llm_registry.service import LLMRegistryService
+
+    service = LLMRegistryService(initialize=False)
+    provider, model = _vision_target(service, service.get_route("vision") or {})
+    return {
+        "model": str(model.get("display_name") or model.get("model_name") or ""),
+        "provider": str(provider.get("name") or ""),
+        "on_this_computer": bool(provider and model and runs_on_this_machine(provider, model)),
+        "unloads_chat": _unloads_chat(service, provider, model),
+    }
+
+
+def _unloads_chat(service, provider: dict, model: dict) -> bool:
+    """Whether looking at a picture now may put the chat model out of memory."""
+
+    if not engine_traits(provider).managed:
+        return False
+    from app.services.native_runtime import residency
+
+    chat = service.get_model((service.get_route("chat") or {}).get("model_id") or "") or {}
+    loaded = residency.loaded_names()
+    return chat.get("model_name") in loaded and model.get("model_name") not in loaded
+
+
+def status() -> dict:
+    """How far this profile's pictures are."""
+
     with _LOCK:
-        return item_id in _ACTIVE
+        queue = _queue()
+        left = len(queue.waiting) + (queue.now is not None)
+        pace = sum(queue.took) / len(queue.took) if len(queue.took) >= _MEASURED_FIRST else None
+        found = {
+            "state": "idle" if not left else "working" if queue.at_work else "waiting",
+            "why": queue.why, "now": queue.now if queue.at_work else None,
+            "done": queue.done, "total": queue.done + left,
+            "seconds_left": round(pace * left) if pace and left and queue.at_work else None,
+            "asked": bool(queue.wanted),
+        }
+    counts = {name: len(store.ids_with_status(name)) for name in ("stopped", "failed")}
+    return {**found, **counts, **looks_with()}

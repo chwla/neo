@@ -7,8 +7,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.core.config import get_settings
-from app.services.gallery import store
-from app.services.gallery.describe import resume_pending
+from app.services.gallery import describe, store
 from app.services.gallery.images import ImageError
 from app.services.gallery.search import GallerySearch
 from app.services.gallery.service import GalleryError, GalleryService
@@ -155,7 +154,7 @@ def list_items(
         limit=limit,
         offset=offset,
     )
-    resume_pending()
+    describe.resume_pending()
     return GalleryListResponse(
         items=[GalleryItem.model_validate(item) for item in items], total=total
     )
@@ -197,6 +196,40 @@ def describe_item(item_id: str, force: bool = True) -> dict:
     except LookupError as exc:
         _raise(exc)
     return {"item": GalleryItem.model_validate(item)}
+
+
+@router.post("/items/{item_id}/describe/cancel")
+def cancel_description(item_id: str) -> dict:
+    """Take one picture out of the queue, or stop the model looking at it."""
+
+    try:
+        _service().get(item_id)
+    except LookupError as exc:
+        _raise(exc)
+    describe.stop(item_id)
+    return {"item": GalleryItem.model_validate(_service().get(item_id))}
+
+
+@router.get("/queue")
+def read_queue() -> dict:
+    """How far describing this profile's pictures is, and with which model."""
+
+    return describe.status()
+
+
+@router.post("/queue/start")
+def describe_everything() -> dict:
+    """Describe every picture that has no description yet, without waiting for a quiet moment."""
+
+    return describe.describe_all()
+
+
+@router.post("/queue/stop")
+def stop_describing() -> dict:
+    """Leave the waiting pictures until someone asks for them. Also holds after a restart."""
+
+    describe.stop()
+    return describe.status()
 
 
 @router.get("/items/{item_id}/image")

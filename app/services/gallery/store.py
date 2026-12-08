@@ -326,6 +326,44 @@ def find_by_phash(phash: str, *, max_distance: int = 0) -> list[dict]:
     return matches
 
 
+def ids_with_status(*statuses: str) -> list[str]:
+    """The pictures whose description is in one of these states, oldest first."""
+
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM gallery_items WHERE deleted = 0 AND description_status IN "
+            f"({', '.join('?' * len(statuses))}) ORDER BY created_at, id",
+            statuses,
+        ).fetchall()
+    finally:
+        conn.close()
+    return [row[0] for row in rows]
+
+
+def set_status(
+    item_ids: list[str | None], status: str, error: str | None = None,
+    only: tuple[str, ...] = ("pending",),
+) -> int:
+    """Change the state of these pictures' descriptions, where it is one of ``only``.
+
+    Returns how many were.
+    """
+
+    conn = _connect()
+    try:
+        changed = conn.executemany(
+            "UPDATE gallery_items SET description_status = ?, description_error = ?, "
+            "updated_at = ? WHERE id = ? AND description_status IN "
+            f"({', '.join('?' * len(only))})",
+            [(status, error, now_iso(), item_id, *only) for item_id in item_ids if item_id],
+        ).rowcount
+        conn.commit()
+        return max(0, changed)
+    finally:
+        conn.close()
+
+
 def list_items(
     *,
     q: str | None = None,

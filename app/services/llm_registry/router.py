@@ -13,7 +13,7 @@ from app.services.llm import (
     ProviderUsagePersistenceError,
     call_label,
 )
-from app.services.llm_registry.engines import engine_traits, fallback_allowed
+from app.services.llm_registry.engines import engine_traits, fallback_allowed, needs_permission
 from app.services.llm_registry.providers import build_client
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.usage import record_call, safe_error
@@ -38,6 +38,8 @@ class RoutedLLMClient(BaseLLMClient):
         model = self.service.get_model(self.route["model_id"])
         self.model = model["model_name"] if model else "unconfigured"
         self.last_metadata: dict[str, Any] = {}
+        #: Set by a caller whose work can be stopped while nobody else needs the engine.
+        self.should_stop: Any = None
 
     def _target(
         self, fallback: bool = False, messages: list[LLMMessage] | None = None,
@@ -89,12 +91,14 @@ class RoutedLLMClient(BaseLLMClient):
             estimate["completion_tokens_estimate"], messages,
         )
 
-    @staticmethod
-    def _extras(provider, json_schema) -> dict[str, Any]:
+    def _stopped(self, token) -> bool:
+        return bool(token and token.cancelled) or bool(self.should_stop and self.should_stop())
+
+    def _extras(self, provider, json_schema) -> dict[str, Any]:
         traits, token = engine_traits(provider), current_token.get()
         extras: dict[str, Any] = {"json_schema": json_schema} if traits.managed else {}
-        if token is not None and traits.local:
-            extras["should_stop"] = lambda: token.cancelled
+        if traits.local and (token is not None or self.should_stop):
+            extras["should_stop"] = lambda: self._stopped(token)
         return extras
 
     def _fallback(self, primary, messages, output_limit):
@@ -151,8 +155,7 @@ class RoutedLLMClient(BaseLLMClient):
             )
             return self._success(result, primary[0], primary[1], False, messages)
         except Exception as exc:
-            token = current_token.get()
-            if isinstance(exc, Preempted) or (token is not None and token.cancelled):
+            if isinstance(exc, Preempted) or self._stopped(current_token.get()):
                 # Background work that made way for someone: not the model's failure.
                 raise Preempted("the model was needed for something else") from None
             self._record_call(
@@ -170,7 +173,13 @@ class RoutedLLMClient(BaseLLMClient):
                 result = fallback[2].chat_with_metadata(
                     messages, temperature, output_limit, **self._extras(fallback[0], json_schema)
                 )
-                return self._success(result, fallback[0], fallback[1], True, messages)
+                result = self._success(result, fallback[0], fallback[1], True, messages)
+                if needs_permission(primary[:2], fallback[:2]):
+                    result.cloud = (
+                        f"{fallback[1].get('display_name') or fallback[1]['model_name']} "
+                        f"({fallback[0]['name']})"
+                    )
+                return result
             except Exception as fallback_exc:
                 self._record_call(
                     route_name=self.route_name,

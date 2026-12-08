@@ -1018,6 +1018,7 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
     from app.services import chat_events
     from app.services.agent_core import store as agent_store
     from app.services.agent_core import worker as agent_worker
+    from app.services.gallery import describe as gallery_describe
     from app.services.provider_runtime import store as provider_store
     from app.services.provider_runtime import streaming as provider_streaming
     from app.services.research import jobs as research_jobs
@@ -1027,6 +1028,7 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
     jobs: set[str] = set()
     requests: set[str] = set()
     with profile_database(profile_id, guest=guest):
+        gallery_describe.stop_work()
         try:
             generations = set(chat_events.cancel_active_generations())
             sessions = set(agent_store.cancel_active_sessions())
@@ -1050,6 +1052,7 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
         or sessions & agent_worker.active_ids()
         or jobs & research_jobs.running_job_ids()
         or provider_streaming.live(requests)
+        or gallery_describe.working(_database_url(directory))
     ):
         if time.monotonic() >= deadline:
             _logger.warning("A deleted profile's work was still stopping when its data was removed")

@@ -1,0 +1,22 @@
+/* The pictures waiting to be described, above the gallery's grid. */
+.gal-queue {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 16px;
+  border: 1px solid var(--gal-edge-lit);
+  border-radius: 6px;
+  background: var(--neo-lift-a04);
+  padding: 10px 12px;
+}
+.gal-queue-text { display: grid; gap: 2px; font-size: 12px; line-height: 1.5; }
+.gal-queue-text strong { color: var(--neo-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.gal-queue-text span { color: var(--neo-fg-7); overflow-wrap: anywhere; }
+.gal-queue-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.gal-queue-actions .gal-btn { color: var(--neo-fg-7); }
+.gal-queue-actions .gal-btn.primary { color: var(--neo-green); }
+.gal-queue-bar { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: var(--neo-line-bright); overflow: hidden; }
+.gal-queue-bar > span { display: block; height: 100%; background: var(--neo-green); transform-origin: left; }
+.gal-flag.stopped, .gal-state.stopped { color: var(--neo-fg-7); }
+.gal .composer-usage-warning { margin: 0; }
+@media (max-width: 560px) { .gal-queue { grid-template-columns: minmax(0, 1fr); } }
