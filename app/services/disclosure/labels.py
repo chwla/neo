@@ -110,8 +110,11 @@ def join(*labels: Label) -> Label:
             return Label.unknown("join_with_unrecognised_state")
     if saw_private:
         return Label(state="private", tags=frozenset(tags), basis=None)
-    bases = sorted({label.basis for label in labels if label.basis})
-    return Label(state="public", tags=frozenset(), basis=",".join(bases) or "public")
+    # A joined label is joined again at every agent step. Each source is kept once, in
+    # order, or the text would double with every step.
+    bases = sorted({label_of(label).basis for label in labels})
+    sources = dict.fromkeys(source for basis in bases for source in basis.split(","))
+    return Label(state="public", tags=frozenset(), basis=",".join(sources))
 
 
 @dataclass(frozen=True)
