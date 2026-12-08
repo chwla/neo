@@ -139,6 +139,8 @@ def warnings(item: Recommendation, *, room: bool = True) -> list[str]:
         notes.append("It writes more slowly than most people read on this computer.")
     rows = uses(model)
     levels = {row["use"]: row["level"] for row in rows}
+    if levels["pictures"] == "none":
+        notes.append("It cannot see pictures.")
     late = [row["name"] for row in rows if row["late"] and row["late"] / row["of"] >= OFTEN_LATE]
     # What is weak only because of the time it takes is said once, as that.
     weak = [row["name"] for row in rows
@@ -147,8 +149,6 @@ def warnings(item: Recommendation, *, room: bool = True) -> list[str]:
         notes.append(f"Often runs out of time on: {', '.join(late)}.")
     if weak:
         notes.append(f"Weak at: {', '.join(weak)}.")
-    if levels["pictures"] == "none":
-        notes.append("It cannot see pictures.")
     if catalog.capabilities(model)["thinking"] == "always":
         notes.append("It always thinks first, so even short answers take a moment.")
     return notes

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -903,13 +903,17 @@ def rank(
 FASTER_BY = 1.5
 
 
-def choices(ranked: Sequence[Recommendation]) -> dict[str, Recommendation]:
+def choices(
+    ranked: Sequence[Recommendation], prefer: Callable[[dict[str, Any]], bool] | None = None
+) -> dict[str, Recommendation]:
     """Up to three to pick from: ``balanced``, ``fastest`` and ``best``.
 
-    * balanced: first in the ranking, of those that leave room for other apps if any do;
-    * fastest: clearly quicker than that, with room to spare; of those that keep up
-      best with the goal, the most capable, so not simply the smallest there is;
+    * balanced: first in the ranking, of those that leave room for other apps if any do,
+      and of those the first that ``prefer`` accepts, if any;
+    * fastest: the quickest with room to spare, if it is clearly quicker than that;
     * best: the most capable, as long as replies arrive at reading speed.
+
+    The caller has left out models that are not good enough, so the quickest is worth having.
 
     Nothing that only just fits, or makes people wait, is suggested. A choice that would
     repeat another is left out, so there may be two, one or none.
@@ -922,13 +926,14 @@ def choices(ranked: Sequence[Recommendation]) -> dict[str, Recommendation]:
     if not usable:
         return {}
     roomy = [item for item in usable if item.fit.tier == "comfortable"]
-    balanced = (roomy or usable)[0]
+    preferred = [item for item in roomy or usable if prefer is not None and prefer(item.model)]
+    balanced = (preferred or roomy or usable)[0]
     found = {"balanced": balanced}
     pace = balanced.fit.tokens_per_sec or 0.0
     quicker = [item for item in roomy if (item.fit.tokens_per_sec or 0.0) >= pace * FASTER_BY]
     if quicker:
         found["fastest"] = max(
-            quicker, key=lambda item: (item.parts.responsiveness, item.parts.capability)
+            quicker, key=lambda item: (item.fit.tokens_per_sec or 0.0, item.parts.capability)
         )
     able = [item for item in usable if (item.fit.tokens_per_sec or 0.0) >= READING_PACE]
     if able:

@@ -156,15 +156,19 @@ class LocalModelsService:
         def room(item: Recommendation) -> bool:
             return not memory.total_gb or needs[item.model["id"]] <= spare_gb
 
+        def sees(model: dict[str, Any]) -> bool:
+            return bool(catalog.capabilities(model)["vision"])
+
         def judged(computer: Machine) -> tuple[list[Recommendation], dict[str, Recommendation]]:
             ranked = rank(models, computer, goals=chosen, limit=len(models), include_unfit=True)
             able = [i for i in ranked if suitability.suggestible(i.model)]
             # Fitting is not enough: a suggested model also leaves the rest of the computer
             # alone and keeps up with reading, unless no model here does. Of those, one with
-            # a weak spot is suggested only if there is no other.
+            # a weak spot is suggested only if there is no other. Among models that do all
+            # that, the recommended one sees pictures if any does.
             well = [i for i in able if room(i) and suitability.keeps_up(i)]
             sound = [i for i in well if suitability.sound(i.model)]
-            return ranked, choices(sound) or choices(well) or choices(able)
+            return ranked, choices(sound, sees) or choices(well, sees) or choices(able)
 
         ranked, suggested = judged(found)
         nothing = None if suggested else suitability.nothing_to_suggest(
