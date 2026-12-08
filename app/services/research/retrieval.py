@@ -14,6 +14,7 @@ comparison listicles, not of primary evidence.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import re
 import threading
@@ -289,7 +290,11 @@ class Retriever:
             workers = max(1, min(len(searches), self.max_workers))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(self._provider_chain, action, vertical, limit): index
+                    # Inside the profile that asked, as everything else about its run is.
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        self._provider_chain, action, vertical, limit,
+                    ): index
                     for index, (action, vertical, limit) in enumerate(searches)
                 }
                 for future in as_completed(futures):
@@ -574,7 +579,10 @@ class Retriever:
         self.fetches_used += len(batch)
         pages: dict[str, FetchedPage] = {}
         with ThreadPoolExecutor(max_workers=min(len(batch), self.max_workers)) as pool:
-            futures = {pool.submit(self._fetch_one, item.url): item for item in batch}
+            futures = {
+                pool.submit(contextvars.copy_context().run, self._fetch_one, item.url): item
+                for item in batch
+            }
             for future in as_completed(futures):
                 candidate = futures[future]
                 try:

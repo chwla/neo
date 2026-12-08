@@ -51,20 +51,32 @@ PLAN_PREVIEW_SECONDS = 600.0
 #: Previews still planning. A local model answers one request at a time, so a preview the
 #: person stopped -- or one a run has superseded -- must stop on the server too, or it holds
 #: the model and the run waits behind it.
-_previews: set[threading.Event] = set()
+#: The plan previews being made, with the profile each belongs to.
+_previews: dict[threading.Event, str] = {}
 _previews_lock = threading.Lock()
 
 
-def _cancel_previews() -> int:
+def _open_preview() -> threading.Event:
+    stop = threading.Event()
     with _previews_lock:
-        for stop in _previews:
-            stop.set()
-        return len(_previews)
+        _previews[stop] = get_settings().database_url
+    return stop
+
+
+def _cancel_previews() -> int:
+    """Stop this profile's plan previews. Another profile's are not this one's to stop."""
+
+    profile = get_settings().database_url
+    with _previews_lock:
+        mine = [stop for stop, owner in _previews.items() if owner == profile]
+    for stop in mine:
+        stop.set()
+    return len(mine)
 
 
 @router.delete("/plan")
 def cancel_research_plan_preview():
-    """Stop every plan preview still planning, freeing the model."""
+    """Stop this profile's plan previews, freeing the model."""
     return {"cancelled": _cancel_previews()}
 
 
@@ -76,7 +88,7 @@ def research_plan_preview(payload: PlanPreviewRequest):
     request open indefinitely; on timeout, or when the preview is stopped, the planning is
     cancelled and the model freed.
     """
-    stop = threading.Event()
+    stop = _open_preview()
     result: dict = {}
 
     def plan() -> None:
@@ -85,8 +97,6 @@ def research_plan_preview(payload: PlanPreviewRequest):
         except Exception as exc:  # reported below, in the request's own thread
             result["error"] = exc
 
-    with _previews_lock:
-        _previews.add(stop)
     try:
         # With this profile's context: a new thread has none, and would plan with the model
         # and database of no profile at all.
@@ -101,7 +111,7 @@ def research_plan_preview(payload: PlanPreviewRequest):
             stop.set()
     finally:
         with _previews_lock:
-            _previews.discard(stop)
+            _previews.pop(stop, None)
     if timed_out:
         raise HTTPException(
             504,

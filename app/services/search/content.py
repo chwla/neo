@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import contextvars
 import hashlib
 import io
 import json
@@ -1163,7 +1164,11 @@ def fetch_pages(
     try:
         while next_candidate < min(max_pages, len(candidates)):
             result = candidates[next_candidate]
-            future = executor.submit(fetcher.fetch, Labeled(result.url, label_of(selection_label)))
+            # Inside the profile that asked, as everything else about its search is.
+            future = executor.submit(
+                contextvars.copy_context().run,
+                fetcher.fetch, Labeled(result.url, label_of(selection_label)),
+            )
             pending[future] = result
             next_candidate += 1
         while pending and len(accepted) < max_pages:
@@ -1196,6 +1201,7 @@ def fetch_pages(
             ):
                 result = candidates[next_candidate]
                 future = executor.submit(
+                    contextvars.copy_context().run,
                     fetcher.fetch, Labeled(result.url, label_of(selection_label)),
                 )
                 pending[future] = result
