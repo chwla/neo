@@ -227,6 +227,10 @@ def needed_context(
     engine sizes instances itself (``residency``) and is told the real need: a doubled
     context is memory held for nothing. The margin covers the estimate, which counts
     characters; pictures and tools come on top.
+
+    Tools count on Ollama too: a long run left them out by thousands of tokens, and a long
+    reply was cut off. On the processor the agent has already fitted its step, tools
+    included, to what memory holds, so they never ask for more than that.
     """
 
     window = int(model.get("context_window") or DEFAULT_CONTEXT_WINDOW)
@@ -234,7 +238,30 @@ def needed_context(
         text = int(prompt_tokens * 1.1) + 64 + output_tokens
         beside = picture_tokens(messages or []) + tool_tokens(messages or [], tools)
         return min(window, text + beside)
-    return fit_context(prompt_tokens + output_tokens, window)
+    needed = fit_context(prompt_tokens + output_tokens, window)
+    beside = tool_tokens(messages or [], tools) if engine_traits(provider).load_per_request else 0
+    whole = fit_context(prompt_tokens + output_tokens + beside, window)
+    if whole > needed and not _memory_holds(provider, model, whole):
+        return needed
+    return whole
+
+
+def _memory_holds(provider: dict, model: dict, context: int) -> bool:
+    """Whether a model Ollama runs on the processor has memory for this context. Elsewhere
+    Ollama decides what fits, as it does for every request."""
+
+    from app.services import performance
+
+    base_url, name = str(provider.get("base_url") or ""), str(model.get("model_name") or "")
+    try:
+        if performance.placement(base_url, name) != "cpu":
+            return True
+        loaded = ollama_loaded_model(base_url, name)
+        safe = memory_budget.safe_context(base_url, name, loaded=loaded)
+    except Exception:  # noqa: BLE001 - unknown is treated as no room for more
+        _LOG.debug("context_budget_unavailable", exc_info=True)
+        return False
+    return safe is not None and context <= safe
 
 
 def _request_context(provider: dict, model: dict, needed: int) -> tuple[int, str]:
