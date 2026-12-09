@@ -875,7 +875,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--neo-green); }
   color: var(--neo-chatink-a48);
   font: 9px "JetBrains Mono", monospace;
 }
-.message-time { letter-spacing: .04em; }
+.message-time, .message-memory { letter-spacing: .04em; }
 .message-edit-form { width: min(660px, 74vw); }
 .chat-content { overflow-wrap: anywhere; color: var(--neo-fg-3); font-size: 14px; line-height: 1.7; }
 .neo-chat-message.user .chat-content { color: var(--neo-fg-2); line-height: 1.6; }

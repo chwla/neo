@@ -700,6 +700,7 @@ export const api = {
     }),
   // `signal` lets a newer chat-open cancel this one; see `loadChat`.
   getChat: (chatId, { signal } = {}) => request(`/chats/${chatId}`, signal ? { signal } : {}),
+  getMessageMemory: (chatId, messageId) => request(`/chats/${chatId}/messages/${messageId}/memory`),
   sendMessage: (chatId, prompt, llmId = null, context = {}) =>
     request(`/chats/${chatId}/messages`, {
       method: "POST",

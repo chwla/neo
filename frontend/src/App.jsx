@@ -5,6 +5,7 @@ import { api } from "./api.js";
 import { COPY_FAILED_MESSAGE, copyText as copyToClipboard } from "./clipboard.js";
 import { useStableActions } from "./useStableActions.js";
 import { createRequestId, createSendGuard } from "./sendGuard.js";
+import { MemoryNote } from "./MemoryNote.jsx";
 import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
 import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
@@ -1379,6 +1380,7 @@ export function ChatMessage({
                   ) : null}
                 </span>
               ) : null}
+              {isUser || isAgentTurn ? null : <MemoryNote message={message} />}
               <MessageActionsMenu label={isUser ? "Message actions" : "Response actions"}>
                 <button type="button" onClick={() => onCopy(message.content)}>
                   Copy
