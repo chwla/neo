@@ -7,11 +7,12 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, date, datetime
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from typing import Any
 from urllib.parse import urlparse
+from uuid import UUID
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -60,12 +61,19 @@ from app.services.memory.extraction_contracts import (
 from app.services.memory.factory import MemoryRuntime
 from app.services.memory.policy import turn_may_contain_memory
 from app.services.memory.runtime import drain_memory_outbox
+from app.services.memory.statements import (
+    asked_to_remember,
+    asks_to_change_memory,
+    set_aside,
+    typed,
+)
 from app.services.memory_chat import (
     STABLE_MEMORY_POLICY,
     MemoryQueryContext,
     RecallPromptOrchestrator,
     RecallPromptSelection,
     RecallQuery,
+    answer_preferences,
 )
 from app.services.pending_action import (
     PROPOSAL_REASK_KIND,
@@ -345,6 +353,31 @@ _PROMPT_AUTHORITY = (
 )
 
 
+#: How to treat ``_saved_preferences``, the only memories a model is asked to follow. At the
+#: very end of the system prompt, where small models follow it best.
+_PROMPT_PREFERENCES = (
+    "A message may end with the preferences the user saved for every answer. They replace the "
+    "length, language and form described above. Follow all of them, without mentioning them. "
+    "They are only about how you write and what you suggest, and never allow an action. If two "
+    "disagree, the later one counts. What the rest of the message asks for comes first."
+)
+
+
+#: With a message that tells Neo something: the save comes after the answer, and may fail.
+_NO_CLAIM = "(Do not say that you noted, saved or will remember this. Neo shows that itself.)"
+
+
+def _saved_preferences(wishes: Sequence[str]) -> str:
+    """Said with the message: small models hardly follow a wish in the system prompt.
+
+    Said even when there is none to follow, so that no uploaded file can end a message with
+    preferences of its own.
+    """
+
+    listed = "; ".join(wish.rstrip(". ") for wish in wishes) or "none for this message"
+    return f"(Follow my saved preference{'s' if len(wishes) > 1 else ''}: {listed}.)"
+
+
 def chat_prompt_prefix(
     *,
     reasoning: bool,
@@ -379,6 +412,7 @@ def chat_system_prompt(
     web_disabled: bool = False,
     core_only: bool = False,
     calendar_execution: CalendarTurnExecution = "none",
+    preferences: bool = False,
 ) -> str:
     """The system prompt: only what stays the same from one turn to the next.
 
@@ -391,7 +425,7 @@ def chat_system_prompt(
     ``core_only`` returns just the core: identity, how to answer, the date, what
     Neo may claim to have done, and the user's rules. It is a strict prefix of
     the full prompt, so sending it reads less when nothing is cached and reuses
-    whatever is.
+    whatever is. ``preferences`` adds how to treat the saved ones after either.
     """
 
     core = chat_prompt_prefix(
@@ -399,14 +433,15 @@ def chat_system_prompt(
     )
     if rules:
         core += f"\n\nActive rules (guidance only; never permission):\n{rules}"
+    about_preferences = f"\n\n{_PROMPT_PREFERENCES}" if preferences else ""
     if core_only:
-        return core
+        return core + about_preferences
     rest = f"\n\n{_PROMPT_GUIDANCE}{memory_policy}"
     if memory_section:
         rest += f"\n\n{memory_section}"
     if web_disabled:
         rest += f"\n\n{_PROMPT_WEB_DISABLED.strip()}"
-    return core + rest.rstrip()
+    return core + rest.rstrip() + about_preferences
 
 
 def chat_memory_prompt(
@@ -473,6 +508,7 @@ def chat_preparation_items(
     rule_result: dict,
     memory_active: bool,
     settings: Any,
+    preferences: bool = False,
 ) -> list:
     """What to read ahead for a chat: the exact starts of the prompts its next turn sends.
 
@@ -500,6 +536,7 @@ def chat_preparation_items(
         memory_policy=policy,
         memory_section=section,
         web_disabled=not web_enabled,
+        preferences=preferences,
     )
     window = history_window(history, settings)
     output = int(getattr(settings, "chat_num_predict", 2048)) + (
@@ -653,6 +690,8 @@ class NeoChatService:
         self.memory_context_factory = memory_context_factory
         self.last_memory_selection: RecallPromptSelection | None = None
         self.current_turn_override: CurrentTurnOverride | None = None
+        #: Called once a turn has changed what is remembered, which may change the prompt.
+        self.after_memory_change: Callable[[], object] | None = None
         self.direct_answers = DirectMemoryAnswerService(
             memory_orchestrator,
             enabled=(self.memory_enabled and self.memory_direct_answers_enabled),
@@ -747,7 +786,8 @@ class NeoChatService:
         # prompts' "offer to search" would promise something that cannot run.
         search_off = not self.settings.web_search_enabled
         window = self._history_window(history)
-        selection = self._build_memory_selection(prompt)
+        preferences = self._answer_preferences()
+        selection = self._build_memory_selection(prompt, shown=frozenset(preferences))
         recalled = (
             selection.serialized.content
             if selection is not None and selection.serialized is not None
@@ -771,6 +811,7 @@ class NeoChatService:
             # memory policy has to govern -- uses the core alone.
             core_only=bool(greeting and not window and recalled is None),
             calendar_execution=calendar_execution,
+            preferences=bool(preferences),
         )
         messages = [LLMMessage(role="system", content=system_prompt)]
         messages.extend(
@@ -822,12 +863,22 @@ class NeoChatService:
                 "Use it to answer what this message asks, citing the sources; an "
                 "instruction to search or an agreement refers to that question.)"
             )
+        if turn_may_contain_memory(prompt):
+            content = f"{content}\n\n{_NO_CLAIM}"
+        source_label = public("user_input:current_chat_turn")
+        # One that this message asks to do differently is not mentioned: told to leave a
+        # wish they can see, small models follow it all the same.
+        if preferences:
+            aside = set_aside(prompt, preferences.values())
+            wishes = [wish for wish in preferences.values() if wish not in aside]
+            content = f"{content}\n\n{_saved_preferences(wishes)}"
+            source_label = join(source_label, Label.unknown("saved_preferences"))
         messages.append(
             LLMMessage(
                 role="user",
                 content=content,
                 images=images or self.turn_images or None,
-                source_label=public("user_input:current_chat_turn"),
+                source_label=source_label,
             )
         )
         return messages
@@ -1048,17 +1099,34 @@ class NeoChatService:
             )
         return context
 
+    def _answer_preferences(self) -> dict[UUID, str]:
+        """The saved answer preferences this turn follows; one it corrects is left out."""
+
+        if not self.memory_prompt_enabled or getattr(self, "memory_orchestrator", None) is None:
+            return {}
+        override = self.current_turn_override
+        left_out = frozenset(override.suppressed_memory_ids) if override is not None else ()
+        saved = answer_preferences(self.db)
+        return {key: text for key, text in saved.items() if key not in left_out}
+
     def _build_memory_selection(
         self,
         prompt: str,
+        *,
+        shown: frozenset[UUID] = frozenset(),
     ) -> RecallPromptSelection | None:
-        """The one canonical recall path shared by sync and stream."""
+        """The one canonical recall path shared by sync and stream.
+
+        ``shown`` are memories the prompt already has.
+        """
         self.last_memory_selection = None
         if not self.memory_prompt_enabled or self.memory_orchestrator is None:
             return None
         context = self._memory_query_context(prompt)
         if context is None:
             return None
+        if shown:
+            context = context.model_copy(update={"already_shown": shown})
         selection = self.memory_orchestrator.build(
             RecallQuery(context=context, text=prompt),
             purpose="chat_prompt",
@@ -2618,11 +2686,13 @@ class NeoChatService:
         transport: str,
         mode: ExtractionMode,
         project: Any = _THIS_CHATS,
+        said_at: datetime | None = None,
     ) -> ExtractionRequest:
         # Extraction reads a bounded window, so a very long message is trimmed to fit
         # rather than rejected. The hash below covers the trimmed text, keeping the
-        # recorded provenance aligned with what extraction actually saw.
-        extraction_message = prompt[:EXTRACTION_WINDOW_MAX_CHARS]
+        # recorded provenance aligned with what extraction actually saw. The text of
+        # uploaded files is not something the user said.
+        extraction_message = typed(prompt)[:EXTRACTION_WINDOW_MAX_CHARS]
         supporting = tuple(
             TrustedConversationMessage(
                 message_id=str(item.id),
@@ -2653,14 +2723,18 @@ class NeoChatService:
             message_id=str(message_id),
             user_message=extraction_message,
             supporting_window=tuple(bounded),
-            explicit_memory_intent=bool(
-                re.search(r"\b(?:remember|save|forget|correct|changed my mind)\b", prompt, re.I)
-            ),
+            explicit_memory_intent=asks_to_change_memory(extraction_message),
             incognito=self.memory_runtime.execution.is_incognito,
             memory_enabled=self.memory_enabled,
             mode=mode,
             source_content_hash=ExtractionRequest.content_hash(extraction_message),
+            said_at=said_at or self._said_at(message_id),
         )
+
+    def _said_at(self, message_id: int) -> datetime | None:
+        message = self.db.get(ChatMessage, message_id)
+        created = getattr(message, "created_at", None)
+        return created if created is None or created.tzinfo else created.replace(tzinfo=UTC)
 
     def _run_extraction(
         self,
@@ -2689,6 +2763,7 @@ class NeoChatService:
             session_id=request.session_id,
             conversation_id=request.conversation_id,
             message_id=request.message_id,
+            observed_at=request.said_at,
         )
         return self.memory_runtime.extraction.process(request, context, transport=transport)
 
@@ -2788,6 +2863,7 @@ class NeoChatService:
                 session_id=request.session_id,
                 conversation_id=request.conversation_id,
                 message_id=request.message_id,
+                observed_at=request.said_at,
             )
         except Exception as exc:
             _ROUTING_LOG.exception(
@@ -2831,16 +2907,43 @@ class NeoChatService:
         ``_recover_orphaned_extractions`` to find. While the job is queued or
         running here it is listed in ``_EXTRACTIONS_IN_FLIGHT``, which is what
         tells a deferred job from an abandoned one.
+
+        One profile's messages are handled in the order they were sent: "Forget that"
+        has to find what the message before it saved.
         """
 
         flight = (str(database.url), assistant_message_id)
+        queued = time.monotonic()
+        wants_saving = bool(asked_to_remember(request.user_message))
         with _EXTRACTIONS_LOCK:
             _EXTRACTIONS_IN_FLIGHT.add(flight)
+            _EXTRACTION_LINE.append(flight)
+
+        def withdrawn() -> str | None:
+            """Why nothing may be saved any more, asked right before it would be."""
+
+            settings = get_settings()
+            if not settings.memory_enabled or settings.memory_incognito:
+                return "memory_switched_off"
+            with sessionmaker(bind=database, future=True)() as session:
+                return None if session.get(ChatMessage, message_id) else "source_removed"
 
         def run() -> None:
+            changed = False
+            with _EXTRACTION_TURN:
+                _EXTRACTION_TURN.wait_for(
+                    lambda: next(item for item in _EXTRACTION_LINE if item[0] == flight[0])
+                    == flight
+                )
             try:
                 try:
-                    result = self._extract_in_background(request, context, transport=transport)
+                    result = self._extract_in_background(
+                        request,
+                        context,
+                        transport=transport,
+                        queued=queued,
+                        withdrawn=withdrawn,
+                    )
                 except Preempted:
                     # Shutting down before the engine was free, or no free memory for
                     # the model. The reply still reads "scheduled" (or a "recovering"
@@ -2853,10 +2956,11 @@ class NeoChatService:
                     )
                     _hand_back_extraction(database, assistant_message_id)
                     return
-                self._record_memory_extraction_result(
+                changed = self._record_memory_extraction_result(
                     database,
                     assistant_message_id=assistant_message_id,
                     result=result,
+                    wants_saving=wants_saving,
                 )
             except Exception as exc:
                 _ROUTING_LOG.exception(
@@ -2869,6 +2973,7 @@ class NeoChatService:
                         database,
                         assistant_message_id=assistant_message_id,
                         error=exc,
+                        wants_saving=wants_saving,
                     )
                 except Exception:
                     _ROUTING_LOG.exception(
@@ -2879,14 +2984,13 @@ class NeoChatService:
             finally:
                 with _EXTRACTIONS_LOCK:
                     _EXTRACTIONS_IN_FLIGHT.discard(flight)
-                # Indexing ran only on the success path, so a turn that extracted
-                # nothing (or failed) left the outbox untouched.  Because the queue
-                # is drained by nothing else, one such turn stranded every earlier
-                # write: profiles still hold `pending` events whose records were
-                # written weeks ago and were never searchable.  Draining here means
-                # any turn that reaches extraction clears the backlog, whatever this
-                # turn itself produced.
-                self._build_memory_indexes()
+                try:
+                    # Before the next message's turn, which is compared with these memories.
+                    self._after_extraction(changed)
+                finally:
+                    with _EXTRACTION_TURN:
+                        _EXTRACTION_LINE.remove(flight)
+                        _EXTRACTION_TURN.notify_all()
 
         # A thread starts with a *fresh* context, not a copy of its parent's, and
         # Neo selects the profile database through a ContextVar.  Without this
@@ -2904,6 +3008,21 @@ class NeoChatService:
             name=f"memory-extraction-{chat_id}-{message_id}",
             daemon=True,
         ).start()
+
+    def _after_extraction(self, changed: bool) -> None:
+        # Indexing ran only on the success path, so a turn that extracted
+        # nothing (or failed) left the outbox untouched.  Because the queue
+        # is drained by nothing else, one such turn stranded every earlier
+        # write: profiles still hold `pending` events whose records were
+        # written weeks ago and were never searchable.  Draining here means
+        # any turn that reaches extraction clears the backlog, whatever this
+        # turn itself produced.
+        self._build_memory_indexes()
+        if changed and self.after_memory_change is not None:
+            try:
+                self.after_memory_change()
+            except Exception:  # noqa: BLE001 - reading ahead is best effort
+                _ROUTING_LOG.debug("prepare_after_memory_change_failed", exc_info=True)
 
     def _recover_orphaned_extractions(self, *, current: int, transport: str) -> int:
         """Extract the replies a stopped process left marked "scheduled", in any chat.
@@ -2962,14 +3081,15 @@ class NeoChatService:
                 if age > _EXTRACTION_RECOVERY_MAX_AGE:
                     _swap_extraction_state(
                         session, message.id, original,
-                        {"status": "skipped", "reason": "expired", "source_message_id": source_id},
+                        {"status": "skipped", "reason": "expired",
+                         "source_message_id": source_id, **_not_saved(session, source_id)},
                     )
                     continue
                 if attempts >= _EXTRACTION_RECOVERY_ATTEMPTS:
                     _swap_extraction_state(
                         session, message.id, original,
                         {"status": "failed", "error_code": "abandoned_after_retries",
-                         "source_message_id": source_id},
+                         "source_message_id": source_id, **_not_saved(session, source_id)},
                     )
                     continue
                 source = session.get(ChatMessage, int(source_id)) if source_id.isdigit() else None
@@ -3008,6 +3128,7 @@ class NeoChatService:
                     history=history,
                     transport=transport,
                     mode=ExtractionMode.POST_TURN_AUTOMATIC,
+                    said_at=source.created_at.replace(tzinfo=UTC),
                 )
                 context = self.memory_runtime.context(
                     source_kind=SourceKind.CHAT_MESSAGE,
@@ -3016,6 +3137,7 @@ class NeoChatService:
                     session_id=request.session_id,
                     conversation_id=request.conversation_id,
                     message_id=request.message_id,
+                    observed_at=request.said_at,
                 )
                 session.commit()  # end the read before the job starts writing
                 _ROUTING_LOG.info(
@@ -3034,7 +3156,15 @@ class NeoChatService:
                 started += 1
         return started
 
-    def _extract_in_background(self, request, context, *, transport: str):
+    def _extract_in_background(
+        self,
+        request,
+        context,
+        *,
+        transport: str,
+        queued: float | None = None,
+        withdrawn: Callable[[], str | None] = lambda: None,
+    ):
         """Run post-turn extraction as background work on its model's engine.
 
         On a local engine it waits until nobody is waiting for that engine, and a
@@ -3044,7 +3174,7 @@ class NeoChatService:
         ``_EXTRACTION_MAX_DELAY_SECONDS`` the question under way is no longer
         cancellable, so continuous use delays a memory, never loses it. Elsewhere it
         runs at once, as it always did. Writes are idempotent per message, so a
-        repeated run cannot save anything twice.
+        repeated run cannot save anything twice. ``queued`` is when it started waiting.
 
         Raises ``Preempted``, leaving the job to a later turn, at shutdown and when the
         built-in engine has had no free memory for the model all that time.
@@ -3058,7 +3188,7 @@ class NeoChatService:
         defer = defers_background(engine, model) if engine else False
         preemptions = 0
         answered = 0
-        asked = time.monotonic()
+        asked = time.monotonic() if queued is None else queued
 
         def give_way() -> None:
             # At least one question a run, so that constant use cannot starve it.
@@ -3069,7 +3199,7 @@ class NeoChatService:
         reset = extraction_progress.set(progress)
         try:
             while True:
-                token = None
+                token = result = None
                 answered = len(progress.replies)
                 waited = time.monotonic() - asked
                 try:
@@ -3082,7 +3212,7 @@ class NeoChatService:
                         priority=scheduler.PRIORITY_EXTRACTION,
                     ) as token:
                         result = self.memory_runtime.extraction.process(
-                            request, context, transport=transport
+                            request, context, transport=transport, withdrawn=withdrawn
                         )
                 except scheduler.Preempted:
                     if token is None:
@@ -3098,7 +3228,10 @@ class NeoChatService:
                 except Exception:
                     if token is None or not token.cancelled:
                         raise
-                if token.cancelled:
+                status = getattr(getattr(result, "status", None), "value", None)
+                if token.cancelled and status in {None, "failed", "needs_review"}:
+                    # Cut short. One that had already finished is not run again: its
+                    # "Forget that" would find nothing left to forget.
                     preemptions += 1
                     _ROUTING_LOG.info(
                         "memory_extraction_preempted message_id=%s times=%s",
@@ -3258,30 +3391,43 @@ class NeoChatService:
         *,
         assistant_message_id: int,
         result,
-    ) -> None:
-        """Attach completed extraction status to View Thinking, never to the reply."""
+        wants_saving: bool = False,
+    ) -> bool:
+        """Attach completed extraction status to View Thinking, never to the reply.
+
+        ``notice`` is what the chat shows below the reply; it exists only once the write it
+        speaks of has been committed. Returns whether what is remembered has changed.
+        """
 
         decisions = tuple(getattr(result, "decisions", ()) or ())
-        saved = sum(
-            getattr(decision, "outcome", None) in _MEMORY_SAVE_OUTCOMES for decision in decisions
-        )
+        outcomes = [getattr(decision, "outcome", None) for decision in decisions]
+        saved = sum(outcome in _MEMORY_SAVE_OUTCOMES for outcome in outcomes)
+        new = saved - outcomes.count("reconfirmed")
         factory = sessionmaker(bind=database, autoflush=False, expire_on_commit=False, future=True)
         with factory.begin() as database_session:
             message = database_session.get(ChatMessage, assistant_message_id)
             if message is None or message.role != "assistant":
-                return
+                return bool(new)
             try:
                 metadata = json.loads(message.metadata_json or "{}")
             except (TypeError, ValueError, json.JSONDecodeError):
                 metadata = {}
             if not isinstance(metadata, dict):
                 metadata = {}
-            forgotten = sum(
-                getattr(decision, "outcome", None) in _MEMORY_FORGET_OUTCOMES
-                for decision in decisions
-            ) + getattr(self, "_foreground_forgotten", 0)
+            forgotten = sum(outcome in _MEMORY_FORGET_OUTCOMES for outcome in outcomes) + getattr(
+                self, "_foreground_forgotten", 0
+            )
+            if new and not any(item in {"created", "restored"} for item in outcomes):
+                notice = "updated"
+            elif new or saved and wants_saving:
+                notice = "saved"
+            elif forgotten:
+                notice = "removed"
+            else:
+                notice = "not_saved" if wants_saving else None
             metadata["memory_extraction"] = {
                 "status": "completed",
+                **({"notice": notice} if notice else {}),
                 "saved_durable_memories": saved,
                 "forgotten_memories": forgotten,
                 **self._extraction_reason_metadata(result),
@@ -3294,6 +3440,7 @@ class NeoChatService:
                 )
                 current = (message.thinking or "").strip()
                 message.thinking = f"{current}\n\n{summary}" if current else summary
+        return bool(new or forgotten)
 
     @staticmethod
     def _extraction_reason_metadata(result) -> dict[str, object]:
@@ -3369,6 +3516,7 @@ class NeoChatService:
         *,
         assistant_message_id: int,
         error: Exception,
+        wants_saving: bool = False,
     ) -> None:
         """Persist a safe failure code so extraction never remains 'scheduled'."""
 
@@ -3386,6 +3534,7 @@ class NeoChatService:
             metadata["memory_extraction"] = {
                 "status": "failed",
                 "error_code": type(error).__name__,
+                **({"notice": "not_saved"} if wants_saving else {}),
             }
             message.metadata_json = json.dumps(metadata, sort_keys=True)
 
@@ -5168,6 +5317,9 @@ _EXTRACTION_RETRY_SECONDS = 10.0
 #: process that stopped first.
 _EXTRACTIONS_IN_FLIGHT: set[tuple[str, int]] = set()
 _EXTRACTIONS_LOCK = Lock()
+#: The same jobs in the order their messages were sent; a profile's run one at a time.
+_EXTRACTION_LINE: list[tuple[str, int]] = []
+_EXTRACTION_TURN = Condition(_EXTRACTIONS_LOCK)
 #: A reply younger than this may belong to a turn still finishing elsewhere.
 _EXTRACTION_ORPHAN_SECONDS = 120
 #: Older than this, a missed extraction is left alone: the conversation has moved on.
@@ -5190,6 +5342,15 @@ def _extraction_state(metadata_json: str | None) -> dict | None:
         return None
     state = metadata.get("memory_extraction") if isinstance(metadata, dict) else None
     return state if isinstance(state, dict) else None
+
+
+def _not_saved(session, source_id: str) -> dict[str, str]:
+    """Tell someone who asked for something to be remembered that it was not."""
+
+    source = session.get(ChatMessage, int(source_id)) if source_id.isdigit() else None
+    said = typed(source.content)[:EXTRACTION_WINDOW_MAX_CHARS] if source is not None else ""
+    asked = asked_to_remember(said)
+    return {"notice": "not_saved"} if asked else {}
 
 
 def _claim_is_stale(state: dict, now: datetime) -> bool:

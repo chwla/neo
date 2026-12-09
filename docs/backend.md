@@ -290,6 +290,21 @@ Behaviours worth knowing:
 - **Recall** is hybrid (FTS + semantic + slot match + importance weights), capped by
   `memory_recall_max_records` / `_max_chars`, and untrusted memory text is serialised safely into
   prompts (`prompt.py`) with usage accounting of which IDs were actually used.
+- **What counts as the user's words** (`statements.py`): only what was typed. Quotes, pasted
+  text, code and attached files are never read as statements or wishes. A memory must have the
+  user in it; facts about someone else alone are kept only when asked for ("remember that ...").
+- **Answer preferences** ("always give distances in km") are the only memories a model is asked
+  to follow, and only in chat. They go along with each message (`_saved_preferences` in
+  `chat.py`), one that the message asks to do differently is left out (`set_aside`), and
+  anything about permissions, tools or security is refused. All other memories stay untrusted
+  context.
+- **Order** (`timeline.py`): messages are handled in the order they were sent, and a save that
+  comes late never overrules what was said, edited or forgotten since. The chat shows "Saved to
+  memory" only after the save (`GET /chats/{chat_id}/messages/{message_id}/memory`).
+  A message that may tell Neo something asks the model not to claim a save (`_NO_CLAIM`).
+- **Changes** (`extraction_coordinator.py`): a wish that picks another unit, language or length
+  (`chooses_otherwise`) or says the opposite (`reverses`) replaces the old one, and "I don't
+  work at the bakery any more" ends a saved job or home whatever slot it was filed under.
 - Extraction and embeddings use Ollama by default; failures put the provider on cooldown
   (`memory_provider_cooldown_seconds`) instead of failing chat.
 - Switches: `memory_enabled`, `memory_extraction_enabled`, `memory_incognito` (don't write),

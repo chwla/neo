@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import time
@@ -45,7 +46,7 @@ from app.services.llm import (
 from app.services.llm_registry.providers import ProviderConfigurationError
 from app.services.memory.contracts import DetachMemorySourceCommand, TargetRevision
 from app.services.memory.factory import build_memory_runtime
-from app.services.memory_chat import build_chat_memory_runtime
+from app.services.memory_chat import answer_preferences, build_chat_memory_runtime
 from app.services.profile_accounts import database_identity_for_profile, profile_database
 from app.services.provider_runtime import streaming
 from app.services.provider_runtime.errors import (
@@ -1075,6 +1076,16 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 effort=str(generation_options.get("effort") or chat.effort or "low"),
                 image_ids=list(generation_options.get("image_ids") or []),
             )
+            prepare_next = functools.partial(
+                _prepare_chat,
+                chat.id,
+                effort=str(generation_options.get("effort") or chat.effort or "low"),
+                timezone=generation.timezone,
+                memory_enabled=bool(generation_options.get("memory_enabled", True)),
+                memory_incognito=bool(generation_options.get("memory_incognito", False)),
+            )
+            # A new answer preference changes the prompt that was read ahead below.
+            service.after_memory_change = prepare_next
             partial_response = ""
             thinking = ""
             emitter = _ChatEventEmitter(chat.id, generation_id)
@@ -1178,13 +1189,7 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 # The person is reading the reply now: read ahead what their next
                 # message will replay (this exchange included), ahead of extraction.
                 try:
-                    _prepare_chat(
-                        chat.id,
-                        effort=str(generation_options.get("effort") or chat.effort or "low"),
-                        timezone=generation.timezone,
-                        memory_enabled=bool(generation_options.get("memory_enabled", True)),
-                        memory_incognito=bool(generation_options.get("memory_incognito", False)),
-                    )
+                    prepare_next()
                 except Exception:  # noqa: BLE001 - preparation is best effort
                     _GENERATION_LOG.debug("prepare_next_turn_failed", exc_info=True)
             if generation is not None and generation.status == "running":
@@ -1861,14 +1866,15 @@ def _prepare_chat(
             else []
         )
         reasoning = (effort or (chat.effort if chat is not None else None) or "low") == "high"
+        memory_active = bool(
+            settings.memory_enabled
+            and not settings.memory_incognito
+            and memory_enabled
+            and not memory_incognito
+        )
+        preferences = memory_active and bool(answer_preferences(db))
     finally:
         db.close()
-    memory_active = bool(
-        settings.memory_enabled
-        and not settings.memory_incognito
-        and memory_enabled
-        and not memory_incognito
-    )
     items = chat_preparation_items(
         history=history,
         reasoning=reasoning,
@@ -1876,6 +1882,7 @@ def _prepare_chat(
         rule_result=rule_result,
         memory_active=memory_active,
         settings=settings,
+        preferences=preferences,
     )
     return warmup.submit(items, route_name=RuleResolver.route_name(rule_result, "chat", "chat"))
 
@@ -2526,6 +2533,18 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
                 chat_events.wait_for_events(seen, CHAT_STREAM_POLL_INTERVAL)
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+
+@router.get("/chats/{chat_id}/messages/{message_id}/memory")
+def message_memory(chat_id: int, message_id: int, store: StoreDependency) -> dict[str, str]:
+    """How looking for memories after a reply ended, or that it has not yet."""
+
+    message = store.db.get(ChatMessage, message_id)
+    if message is None or message.chat_id != chat_id:
+        raise HTTPException(status_code=404, detail="Message not found")
+    state = _json_object(message.metadata_json).get("memory_extraction")
+    found = state if isinstance(state, dict) else {}
+    return {key: str(found[key]) for key in ("status", "notice") if found.get(key)}
 
 
 @router.get("/chats/{chat_id}/generations/active", response_model=ChatGenerationRead | None)
