@@ -319,6 +319,24 @@ CORE_IDENTITY_SLOT_KEYS = frozenset(
 )
 
 
+#: A lasting wish about how Neo answers. Chat follows these (``answer_preferences``); every
+#: other memory is only ever read as information.
+ANSWER_STYLE = "answer_style"
+#: One wish each, as old as the slots themselves: a new one takes the place of the old one.
+_ANSWER_STYLE_DIMENSIONS = frozenset({"verbosity", "tone", "format", "explanation_depth"})
+
+
+def is_named_answer_style(slot_key: str) -> bool:
+    prefix, _, dimension = slot_key.rpartition(":")
+    return prefix == "preference:global" and dimension in _ANSWER_STYLE_DIMENSIONS
+
+
+def is_answer_style(slot_key: str) -> bool:
+    return is_named_answer_style(slot_key) or slot_key.startswith(
+        f"preference:global:{ANSWER_STYLE}_"
+    )
+
+
 def _entity_component(entity_id: UUID | str | None) -> str:
     if entity_id is None:
         raise TaxonomyError("additive_memory_requires_entity_id")

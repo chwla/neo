@@ -50,6 +50,7 @@ from app.services.memory.coordinator import (
 )
 from app.services.memory.idempotency import MemoryIdempotency
 from app.services.memory.taxonomy import Cardinality, MemoryType
+from app.services.memory.timeline import ChangesSince
 
 
 class MemoryAdapterError(RuntimeError):
@@ -183,6 +184,9 @@ class GenericMemoryAdapter:
             limit=limit,
             include_archived=include_archived,
         )
+
+    def changes_since(self, context: MemoryAdapterContext, said_at: datetime) -> ChangesSince:
+        return self.coordinator.changes_since(context.execution, said_at)
 
     def candidate_status(
         self,

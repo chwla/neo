@@ -16,6 +16,7 @@ from app.services.memory.contracts import (
     MemoryRejectionCode,
     Sensitivity,
 )
+from app.services.memory.statements import RELATIVE, may_state_something
 from app.services.memory.versions import POLICY_VERSION
 
 MEMORY_POLICY_VERSION = POLICY_VERSION
@@ -129,10 +130,34 @@ _PROHIBITED_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    # PINs and the codes that open things: what a thief needs, not what a helper does.
+    re.compile(
+        r"\b(?:pin|pin\s+code|pin\s+number|passcode|pass\s+code|security\s+code|cvv|cvc|"
+        r"(?:door|gate|alarm|safe|lock|locker|garage|entry|access|unlock)\s+"
+        r"(?:code|combination)|combination)\b[^.?!\d]{0,24}\d(?:[ -]?\d){2,9}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:seed|recovery|backup)\s+(?:phrase|words|codes?)\b\s*(?:is|are|[:=])", re.IGNORECASE
+    ),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE),
 )
 
+_CONDITIONS = (
+    r"(?:cancer|diabetes|diabetic|asthma|adhd|autis(?:m|tic)|depress(?:ion|ed)|bipolar|"
+    r"schizophreni\w*|anxiety|epilep(?:sy|tic)|hiv|aids|migraines?|arthritis|dementia|"
+    r"alzheimer\w*|parkinson\w*|stroke|chemo(?:therapy)?|dialysis|rehab|therap(?:y|ist)|"
+    r"pregnan(?:t|cy)|miscarriage|addict(?:ed|ion)?|alcoholi[cs]m?|suicidal|disorder|disease|"
+    r"syndrome|illness|wheelchair|disabled|disability|allerg(?:y|ies|ic)|"
+    r"\w+(?:itis|osis|emia|opathy))"
+)
 _SENSITIVE_PATTERNS = (
+    # The health of other people, whom nobody asked.
+    re.compile(
+        rf"\b(?:(?:my|our|his|her|their)\s+(?:[\w-]+\s+){{0,2}}?{RELATIVE}\b(?:\s+\w+)?|he|she|they)"
+        rf"(?:['’]s|['’]re)?\s+(?:[\w'’-]+\s+){{0,4}}?{_CONDITIONS}\b",
+        re.IGNORECASE,
+    ),
     # The "i have" branch is a health disclosure, so it must be followed by
     # something medical.  Left bare it matched every ordinary "I have ..."
     # sentence ("I have two cats"), classifying routine facts as sensitive and
@@ -191,71 +216,16 @@ def _contains_complete_card_number(text: str) -> bool:
     return any(_luhn_valid(candidate) for candidate in candidates)
 
 
-# Anchored to the start of a sentence so it reads an instruction rather than a
-# mention.  Unanchored, "what do you remember about my goals?" matched and every
-# recall question was treated as a memory write.
-#
-# The polite forms are included deliberately.  "Can you remember that I'm
-# vegetarian?" is an explicit instruction to store something, but it opens with an
-# interrogative and ends in a question mark, so the sentence loop below skipped it
-# and the clearest possible request to remember was the one shape guaranteed to be
-# dropped.  Anchoring still holds: "what do you remember about my goals?" does not
-# start with one of these verbs and so continues to be treated as a recall query.
-_MEMORY_COMMAND = re.compile(
-    r"^\s*(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
-    r"(?:remember|memorise|memorize|forget|save this|save that|note that|call me)\b",
-    re.IGNORECASE,
-)
-_CORRECTION = re.compile(
-    r"\b(?:changed my mind|no longer|not anymore|instead of)\b",
-    re.IGNORECASE,
-)
-# "me" is deliberately absent: it appears in requests for output ("give me a
-# practice session") far more often than in statements about the user, and those
-# requests state nothing to store.
-_FIRST_PERSON = re.compile(r"\b(?:i|i'm|im|i've|ive|i'd|my|mine)\b", re.IGNORECASE)
-_QUESTION_OPENER = re.compile(
-    r"^\s*(?:what|who|when|where|why|which|how|do|does|did|is|are|was|were|can|could|"
-    r"would|will|should|have|has|tell me|remind me|list|show)\b",
-    re.IGNORECASE,
-)
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
-
-
 def turn_may_contain_memory(text: str) -> bool:
-    """Return whether a turn can plausibly contain a fact worth storing.
+    """Return whether a turn can plausibly contain something worth storing.
 
     Extraction used to run on every turn, so asking "what do you remember about
     my goals?" spent a local model call on a message that states nothing, and,
     because extraction also reads the supporting window, re-asserted facts from
-    earlier messages as brand new candidates.  A question is the one shape that
-    reliably carries nothing to store, so it is the only shape skipped here.
-
-    The gate stays deliberately generous: anything with an explicit memory
-    instruction runs, and so does any sentence the user speaks about themselves.
-    Only a turn made entirely of questions is skipped, because a false negative
-    silently loses a memory while a false positive merely costs what every turn
-    already cost before this existed.
+    earlier messages as brand new candidates.  See ``may_state_something``.
     """
 
-    stripped = text.strip()
-    if not stripped:
-        return False
-    for sentence in _SENTENCE_SPLIT.split(stripped):
-        candidate = sentence.strip()
-        if not candidate:
-            continue
-        # Tested before the question guard, not after it: an explicit memory
-        # command is an instruction whatever punctuation it carries, and checking
-        # it second meant "Can you remember that I'm vegetarian?" was discarded by
-        # the question rule before it was ever considered.
-        if _MEMORY_COMMAND.match(candidate):
-            return True
-        if candidate.endswith("?") or _QUESTION_OPENER.match(candidate):
-            continue
-        if _CORRECTION.search(candidate) or _FIRST_PERSON.search(candidate):
-            return True
-    return False
+    return may_state_something(text)
 
 
 def classify_sensitivity(text: str) -> Sensitivity:

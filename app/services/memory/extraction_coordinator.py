@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from time import monotonic
@@ -34,6 +34,7 @@ from app.services.memory.correction_resolver import (
     CorrectionResolutionKind,
     DeterministicCorrectionResolver,
     build_candidate,
+    distinct_slot,
 )
 from app.services.memory.extraction import (
     ExtractionModel,
@@ -64,22 +65,129 @@ from app.services.memory.extraction_diagnostics import (
 from app.services.memory.grounding import ground_assertion, ground_retraction
 from app.services.memory.idempotency import MemoryIdempotency
 from app.services.memory.model_schema import (
+    DurabilityHint,
+    ModelAssertionProposal,
     ModelOutputError,
     ModelProposalResponse,
     ModelRetractionProposal,
+    ModelSourceSpan,
+    SubjectHint,
     parse_model_output,
 )
+from app.services.memory.normalization import is_current_fact
 from app.services.memory.policy import (
     ExtractionTrigger,
     classify_sensitivity,
     extraction_timing_policy,
 )
 from app.services.memory.preparser import deterministic_model_response, preparse
-
-_SEMANTIC_LOG = logging.getLogger("neo.memory.extraction_coordinator")
+from app.services.memory.recall import lexical_tokens
+from app.services.memory.statements import (
+    asked_to_remember,
+    chooses_otherwise,
+    details,
+    forbids,
+    reverses,
+    says_less,
+    tells_a_change,
+    turned,
+    wished_for,
+)
+from app.services.memory.taxonomy import ANSWER_STYLE, MemoryType, is_answer_style
+from app.services.memory.timeline import ChangesSince
+from app.services.provider_runtime.scheduler import current_token
 
 EXTRACTOR_VERSION = "memory-extractor-v1"
 REDACTED_SENSITIVE_ASSERTION = "[sensitive memory]"
+
+
+#: How close a saved memory has to be for the model to be asked about it, and how many are.
+_CLOSE = 0.65
+_COMPARED = 2
+#: Enough for a wish that changes an earlier one, and what only one statement reaches twice.
+_RELATED = 0.5
+_ALIKE = 0.9
+_REPEATED = 0.8
+
+
+#: What a person can stop being or doing, so a statement that it ended retires it.
+_ENDING_KEYS = frozenset({"employer", "occupation", "current_location"})
+_ARTICLES = frozenset({"a", "an", "the", "my", "our"})
+_ENDED = "ended"
+#: "I don't work at the bakery any more", not "I don't need any more help".
+_ANY_MORE = re.compile(
+    r"(?:n['’]t|\bnot|\bnever)\b[^.;!?]*\bany\s?more\b(?=\s*(?:[,.;!?]|$))", re.IGNORECASE
+)
+
+
+def _over(text: str) -> bool:
+    return not is_current_fact(text) or bool(_ANY_MORE.search(text))
+
+def _same_text(left: str, right: str) -> bool:
+    return lexical_tokens(left) == lexical_tokens(right)
+
+
+def _add_distinct(
+    built: list[NormalizedExtractionCandidate], candidate: NormalizedExtractionCandidate
+) -> None:
+    """Add a fact unless it only repeats part of another one from the same message.
+
+    Models split "I take milk these days, not black" into that and "I take milk these days".
+    """
+
+    def told(item: NormalizedExtractionCandidate) -> str:
+        return f" {' '.join(lexical_tokens(item.proposal.display_text))} "
+
+    if candidate.proposal.memory_type is not MemoryType.IDENTITY:
+        for index, other in enumerate(built):
+            if other.proposal.memory_type is MemoryType.IDENTITY:
+                continue
+            if told(candidate) in told(other):
+                return
+            if told(other) in told(candidate):
+                built[index] = candidate
+                return
+    built.append(candidate)
+
+
+def _adapted(
+    candidate: NormalizedExtractionCandidate,
+    related: CorrectionResolution,
+    records: tuple[CanonicalMemorySnapshot, ...],
+) -> NormalizedExtractionCandidate:
+    """``candidate`` as it has to be written for what the comparison found."""
+
+    proposal = candidate.proposal
+    if related.kind is CorrectionResolutionKind.RECONFIRM:
+        # The same fact: the saved record is confirmed as it is.
+        target = related.targets[0]
+        same = {
+            name: getattr(target, name)
+            for name in ("memory_type", "domain_key", "slot_key", "cardinality",
+                         "canonical_value", "display_text", "sensitivity")
+        }
+        return candidate.model_copy(update={"proposal": proposal.model_copy(update=same)})
+    if related.kind is CorrectionResolutionKind.REPLACE:
+        target = related.targets[0]
+        if is_answer_style(proposal.slot_key) and target.memory_type is proposal.memory_type:
+            # What was a plain preference is now one that chat follows.
+            return candidate.model_copy(
+                update={
+                    "explicit_slot_change": target.slot_key != proposal.slot_key,
+                    "explicit_domain_change": target.domain_key != proposal.domain_key,
+                }
+            )
+        return candidate
+    if any(item.slot_key == proposal.slot_key for item in records):
+        # Another fact about the same value ("cats") must not land in its slot.
+        return candidate.model_copy(
+            update={
+                "proposal": proposal.model_copy(
+                    update={"slot_key": distinct_slot(proposal.slot_key, proposal.display_text)}
+                )
+            }
+        )
+    return candidate
 
 
 class CurrentTurnOverrideBuilder:
@@ -200,6 +308,224 @@ class MemoryExtractionCoordinator:
         self.duplicate_finder = duplicate_finder
         self.duplicate_threshold = duplicate_threshold
 
+    def _model(self) -> ExtractionModel | None:
+        if self.model is None and self._model_factory is not None:
+            self.model = self._model_factory()
+        return self.model
+
+    def _related(
+        self,
+        candidate: NormalizedExtractionCandidate,
+        resolution: CorrectionResolution,
+        records: tuple[CanonicalMemorySnapshot, ...],
+        said: str,
+    ) -> CorrectionResolution | None:
+        """Ask the model whether a new fact repeats or replaces one that is saved.
+
+        Values and words cannot tell: "I love cats" and "I hate cats" are about the same
+        value, "distances in miles" and "distances in kilometres" nearly the same words, and
+        "keep it brief" and "short answers" share none. Only the closest memories are asked
+        about, and nothing is asked when none is close. Where the model could be wrong, both
+        are kept: a repetition costs less than a lost memory.
+
+        None when there is no answer: the rules decide as they do without a model.
+        """
+
+        proposal = candidate.proposal
+        if proposal.memory_type is MemoryType.IDENTITY:
+            return None
+        if _over(proposal.display_text):
+            # "I don't work at the bakery any more" ends "a bakery", whichever slot a model
+            # filed it under. Names and ages never end this way.
+            told = set(lexical_tokens(proposal.display_text))
+            over = tuple(
+                item
+                for item in records
+                if item.memory_type is MemoryType.IDENTITY
+                and item.subject_key == proposal.subject_key
+                and item.slot_key.rsplit(":", 1)[-1] in _ENDING_KEYS
+                and (named := set(lexical_tokens(item.display_text)) - _ARTICLES)
+                and named <= told
+            )
+            if over:
+                return CorrectionResolution(CorrectionResolutionKind.REPLACE, _ENDED, over)
+        style = is_answer_style(proposal.slot_key)
+        pool = {
+            item.memory_id: item
+            for item in records
+            if item.subject_key == proposal.subject_key
+            and item.memory_type is not MemoryType.IDENTITY
+            and (not style or item.memory_type is MemoryType.PREFERENCE)
+            and item.scope_type == proposal.scope_type
+            and item.scope_project_id == proposal.scope_project_id
+        }
+        if any(_same_text(item.display_text, proposal.display_text) for item in pool.values()):
+            return None
+        for item in pool.values():
+            if turned(item.display_text, proposal.display_text) or (
+                style and (
+                    chooses_otherwise(item.display_text, proposal.display_text)
+                    or reverses(item.display_text, proposal.display_text)
+                )
+            ):
+                return CorrectionResolution(
+                    CorrectionResolutionKind.REPLACE, "compared_replaces", (item,)
+                )
+        near = getattr(self.duplicate_finder, "near", None)
+        scores = dict(near(proposal.display_text, frozenset(pool))) if near and pool else {}
+        words = set(lexical_tokens(proposal.display_text))
+
+        def closeness(item: CanonicalMemorySnapshot) -> float:
+            if item in resolution.targets:
+                return 1.0
+            if item.memory_id in scores:
+                return scores[item.memory_id]
+            # Not in the index, or there is none.
+            return len(words & set(lexical_tokens(item.display_text))) / max(1, len(words))
+
+        # "Long answers" and "actually, short ones" are further apart than two wordings of one.
+        changed = tells_a_change(said, denied=False)
+        enough = _RELATED if style and changed else _CLOSE
+        close = sorted(
+            (item for item in pool.values() if closeness(item) >= enough),
+            key=closeness,
+            reverse=True,
+        )[:_COMPARED]
+        compare = getattr(self._model(), "compare", None) if close else None
+        if compare is None:
+            return None
+        relation = None
+        for item in close:
+            try:
+                relation = compare(item.display_text, proposal.display_text)
+            except ExtractionModelError:
+                token = current_token.get()
+                if token is not None and token.cancelled:
+                    raise
+                return None
+            if relation is None:
+                return None
+            if relation == "separate":
+                continue
+            other = details(proposal.display_text) - details(item.display_text)
+            if style and closeness(item) < _REPEATED and (
+                forbids(item.display_text) and forbids(proposal.display_text)
+            ):
+                continue  # "No slang" and "no Latin" never stand in each other's way
+            if style or is_answer_style(item.slot_key):
+                # The latest wording counts, whichever of the two it is.
+                kind = CorrectionResolutionKind.REPLACE
+            elif says_less(item.display_text, proposal.display_text):
+                kind = CorrectionResolutionKind.RECONFIRM
+            elif relation == "replaces":
+                if item not in resolution.targets and not tells_a_change(said) and (
+                    other or closeness(item) < _ALIKE
+                ):
+                    continue
+                kind = CorrectionResolutionKind.REPLACE
+            elif other and changed:
+                kind = CorrectionResolutionKind.REPLACE  # the same question, another answer
+            elif other:
+                continue  # another name, day or number: not the same after all
+            else:
+                kind = CorrectionResolutionKind.RECONFIRM
+            return CorrectionResolution(kind, f"compared_{relation}", (item,))
+        if relation is None:
+            return None
+        return CorrectionResolution(CorrectionResolutionKind.CREATE, "separate_from_saved")
+
+    def _resolve(
+        self,
+        request: ExtractionRequest,
+        candidate: NormalizedExtractionCandidate,
+        records: tuple[CanonicalMemorySnapshot, ...],
+    ) -> tuple[NormalizedExtractionCandidate, CorrectionResolution]:
+        """What a new fact means for the memories there are, and the fact as it is then saved."""
+
+        resolution = self.resolver.resolve(candidate, records)
+        related = None
+        if request.mode is not ExtractionMode.FOREGROUND_DETERMINISTIC and resolution.kind in {
+            CorrectionResolutionKind.CREATE,
+            CorrectionResolutionKind.RECONFIRM,
+        }:
+            related = self._related(candidate, resolution, records, request.user_message)
+        if related is not None:
+            candidate, resolution = _adapted(candidate, related, records), related
+        elif resolution.kind is CorrectionResolutionKind.CREATE:
+            restated = self._semantic_duplicate(candidate, records)
+            if restated is not None:
+                resolution = CorrectionResolution(
+                    CorrectionResolutionKind.RECONFIRM,
+                    "semantic_active_duplicate",
+                    (restated,),
+                )
+        if resolution.kind is CorrectionResolutionKind.RECONFIRM and resolution.targets:
+            # Recognising a restatement is not enough on its own.  The write
+            # kernel matches on the canonical fingerprint, and the slot key is
+            # part of that fingerprint, so a candidate the resolver matched to
+            # a record in a different slot still hashed differently and was
+            # written as a second copy.  The model naming another dimension
+            # for one preference does not make it another preference: adopt
+            # the slot of the record this restates.
+            target = resolution.targets[0]
+            if target.slot_key != candidate.proposal.slot_key:
+                proposal = candidate.proposal.model_copy(
+                    update={
+                        "slot_key": target.slot_key,
+                        "cardinality": target.cardinality,
+                    }
+                )
+                candidate = candidate.model_copy(update={"proposal": proposal})
+        return candidate, resolution
+
+    @staticmethod
+    def _requested(
+        request: ExtractionRequest, response: ModelProposalResponse | None
+    ) -> ModelProposalResponse | None:
+        """Add what the user asked to remember, or wished for "from now on", and the model left
+        out, in their own words."""
+
+        covered = [
+            (span.start, span.end)
+            for item in (response.assertions if response else ())
+            for span in item.source_spans
+            if span.message_id == request.message_id
+        ]
+        missing = []
+        wishes = wished_for(request.user_message)
+        for start, end, value in (*asked_to_remember(request.user_message), *wishes):
+            at = request.user_message.find(value, start, end) if value else -1
+            if at < 0 or any(left < end and start < right for left, right in covered):
+                continue
+            missing.append(
+                ModelAssertionProposal(
+                    proposal_id=f"requested-{start}",
+                    source_spans=(
+                        ModelSourceSpan(
+                            message_id=request.message_id,
+                            start=at,
+                            end=at + len(value),
+                            quoted_text=value,
+                        ),
+                    ),
+                    subject_hint=SubjectHint.USER,
+                    memory_type_hint=(
+                        MemoryType.PREFERENCE if (start, end, value) in wishes
+                        else MemoryType.KNOWLEDGE
+                    ),
+                    slot_hint=ANSWER_STYLE if (start, end, value) in wishes else None,
+                    typed_value=value,
+                    display_hint=value,
+                    durability=DurabilityHint.DURABLE,
+                    confidence=0.99,
+                    sensitivity_hint=Sensitivity.NORMAL,
+                )
+            )
+        if not missing:
+            return response
+        base = response or ModelProposalResponse()
+        return base.model_copy(update={"assertions": (*base.assertions, *missing)})
+
     def _semantic_duplicate(
         self,
         candidate: NormalizedExtractionCandidate,
@@ -226,13 +552,6 @@ class MemoryExtractionCoordinator:
             and item.scope_type == proposal.scope_type
             and item.scope_project_id == proposal.scope_project_id
         }
-        _SEMANTIC_LOG.warning(
-            "semantic_duplicate_entry comparable=%d finder=%s type=%s domain=%s",
-            len(comparable),
-            self.duplicate_finder is not None,
-            proposal.memory_type.value,
-            proposal.domain_key,
-        )
         if not comparable:
             return None
         try:
@@ -254,7 +573,14 @@ class MemoryExtractionCoordinator:
         context: MemoryAdapterContext,
         *,
         transport: str = "sync",
+        withdrawn: Callable[[], str | None] = lambda: None,
     ) -> ExtractionResult:
+        """Find and save what a message says.
+
+        ``withdrawn`` is asked right before anything is saved, as the model may have taken a
+        while: a reason why nothing may be, such as memory having been switched off.
+        """
+
         if transport not in {"sync", "stream"}:
             raise ValueError("unsupported_chat_transport")
         gated = self._gate(request, context)
@@ -291,6 +617,15 @@ class MemoryExtractionCoordinator:
             )
 
         response, model_summary, model_error, model_meta = self._proposals(request, parsed)
+        token = current_token.get()
+        if (
+            request.mode is not ExtractionMode.FOREGROUND_DETERMINISTIC
+            and not parsed.deterministic
+            and (response is not None or token is None or not token.cancelled)
+        ):
+            response = self._requested(request, response)
+            if response is not None:
+                model_error = None
         if source_sensitivity is Sensitivity.SENSITIVE:
             model_summary = model_summary.model_copy(update={"raw_output_hash": None})
         if model_error is not None or response is None:
@@ -368,7 +703,7 @@ class MemoryExtractionCoordinator:
                 )
                 reason_codes.append(candidate.reason)
             else:
-                built.append(candidate.candidate)
+                _add_distinct(built, candidate.candidate)
 
         effective_sensitivity = source_sensitivity
         if any(item.proposal.sensitivity is Sensitivity.SENSITIVE for item in built):
@@ -389,8 +724,57 @@ class MemoryExtractionCoordinator:
             source_message_id=request.message_id,
         )
 
+        # Every question to the model comes before the first write: one of them may be cut
+        # short for someone's message, and the run then starts again.
+        prepared = []
         for candidate in built:
             status = self.adapter.candidate_status(context, candidate.proposal.proposal_id)
+            resolution = None
+            if status is None or status.state not in {
+                CandidateLifecycleState.APPLIED,
+                CandidateLifecycleState.NEEDS_REVIEW,
+            }:
+                candidate, resolution = self._resolve(request, candidate, active_records)
+            prepared.append((candidate, status, resolution))
+        # "I don't work at the bakery any more, I work at a school now": where the school takes
+        # the bakery's place, the bakery is not ended on its own as well.
+        taken = {
+            item.memory_id
+            for _candidate, _status, resolution in prepared
+            if resolution is not None
+            and resolution.kind is CorrectionResolutionKind.REPLACE
+            and resolution.reason != _ENDED
+            for item in resolution.targets
+        }
+        prepared = [
+            (
+                candidate,
+                status,
+                replace(resolution, targets=tuple(
+                    item for item in resolution.targets if item.memory_id not in taken
+                ))
+                if resolution is not None and resolution.reason == _ENDED
+                else resolution,
+            )
+            for candidate, status, resolution in prepared
+        ]
+        since = ChangesSince()
+        if built and request.said_at is not None:
+            since = self.adapter.changes_since(context, request.said_at)
+        reason = withdrawn()
+        if reason is not None:
+            return self._finish(
+                request,
+                parsed,
+                timing=timing,
+                status=ExtractionStatus.NO_ACTION,
+                model_summary=model_summary,
+                reason_codes=(reason,),
+                model_meta=model_meta,
+                sensitivity=source_sensitivity,
+            )
+
+        for candidate, status, resolution in prepared:
             if status is not None and status.state is CandidateLifecycleState.APPLIED:
                 decisions.append(
                     ExtractionCandidateDecision(
@@ -415,33 +799,75 @@ class MemoryExtractionCoordinator:
                 )
                 continue
 
-            resolution = self.resolver.resolve(candidate, active_records)
-            if resolution.kind is CorrectionResolutionKind.CREATE:
-                restated = self._semantic_duplicate(candidate, active_records)
-                if restated is not None:
-                    resolution = CorrectionResolution(
-                        CorrectionResolutionKind.RECONFIRM,
-                        "semantic_active_duplicate",
-                        (restated,),
-                    )
-            if resolution.kind is CorrectionResolutionKind.RECONFIRM and resolution.targets:
-                # Recognising a restatement is not enough on its own.  The write
-                # kernel matches on the canonical fingerprint, and the slot key is
-                # part of that fingerprint, so a candidate the resolver matched to
-                # a record in a different slot still hashed differently and was
-                # written as a second copy.  The model naming another dimension
-                # for one preference does not make it another preference: adopt
-                # the slot of the record this restates.
-                target = resolution.targets[0]
-                if target.slot_key != candidate.proposal.slot_key:
-                    proposal = candidate.proposal.model_copy(
-                        update={
-                            "slot_key": target.slot_key,
-                            "cardinality": target.cardinality,
-                        }
-                    )
-                    candidate = candidate.model_copy(update={"proposal": proposal})
             targets = resolution.targets
+            outdated = None
+            if since.removed_like(candidate.proposal.memory_type, candidate.proposal.slot_key):
+                outdated = "removed_after_it_was_said"
+            elif resolution.kind is not CorrectionResolutionKind.RECONFIRM and any(
+                item.memory_id in since.newer for item in targets
+            ):
+                outdated = "something_newer_is_saved"
+            if outdated is not None:
+                decisions.append(
+                    ExtractionCandidateDecision(
+                        candidate_id=candidate.proposal.proposal_id,
+                        action=CandidateAction.REJECT,
+                        reason=outdated,
+                    )
+                )
+                reason_codes.append(outdated)
+                continue
+            if (
+                resolution.kind is CorrectionResolutionKind.REPLACE
+                and not is_answer_style(candidate.proposal.slot_key)
+                and (
+                    resolution.reason == _ENDED
+                    or not is_current_fact(candidate.proposal.display_text)
+                )
+            ):
+                if not targets:
+                    decisions.append(
+                        ExtractionCandidateDecision(
+                            candidate_id=candidate.proposal.proposal_id,
+                            action=CandidateAction.REJECT,
+                            reason="ended_by_what_replaces_it",
+                        )
+                    )
+                    reason_codes.append("ended_by_what_replaces_it")
+                    continue
+                # "I no longer have a dog": nothing new to save, and the old one is over.
+                # It is archived, not deleted: nobody asked for that.
+                spans = tuple(
+                    ModelSourceSpan(
+                        message_id=item.message_id,
+                        start=item.start,
+                        end=item.end,
+                        quoted_text=request.authorized_user_messages()[item.message_id][
+                            item.start : item.end
+                        ],
+                    )
+                    for item in candidate.grounding_spans
+                )
+                for target in targets:
+                    applied = self._apply_retraction(
+                        request,
+                        context,
+                        ModelRetractionProposal(
+                            proposal_id=f"ended-{candidate.proposal.proposal_id}",
+                            source_spans=spans,
+                            subject_hint=SubjectHint.USER,
+                            old_value_hint=target.display_text,
+                            confidence=candidate.proposal.confidence,
+                        ),
+                        target.memory_id,
+                        target.revision,
+                        LifecycleHint.ARCHIVE,
+                    )
+                    decisions.append(applied)
+                    override_builder.record_final_outcome(
+                        CorrectionResolutionKind.RETRACT, (target,), applied
+                    )
+                continue
             if not targets:
                 for hint in candidate.old_value_hints:
                     override_builder.record_unresolved_hint(hint)
@@ -711,9 +1137,7 @@ class MemoryExtractionCoordinator:
             )
         if request.mode is ExtractionMode.FOREGROUND_DETERMINISTIC:
             return None, self._empty_model_summary(), "foreground_structure_not_deterministic", {}
-        model = self.model
-        if model is None and self._model_factory is not None:
-            model = self._model_factory()
+        model = self._model()
         if model is None:
             return None, self._empty_model_summary(), "extraction_model_not_configured", {}
 

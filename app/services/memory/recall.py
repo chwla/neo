@@ -189,6 +189,8 @@ class CanonicalRecallService:
             [record.id for record in records]
         )
         views, sensitivity_filtered = self._views(records, context, source_ids)
+        if context.mode is RecallMode.SCOPED_LEXICAL:
+            views = [view for view in views if view.canonical_id not in context.already_shown]
         suppressed_ids, suppressed_slots = self._suppression(context)
         unsuppressed = [
             view

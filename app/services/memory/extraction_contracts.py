@@ -114,6 +114,9 @@ class ExtractionRequest(ExtractionContractModel):
     mode: ExtractionMode
     maximum_candidates: int = Field(default=DEFAULT_AUTOMATIC_CANDIDATE_LIMIT, ge=1, le=50)
     source_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    #: When the message was sent. Set, nothing in it outlives what was said, edited or
+    #: forgotten later.
+    said_at: datetime | None = None
 
     @staticmethod
     def content_hash(value: str) -> str:

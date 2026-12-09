@@ -73,6 +73,8 @@ class MemoryQueryContext(RecallContractModel):
     current_turn_override: CurrentTurnOverride | None = None
     explicit_sensitive_lookup: bool = False
     lexical_available: bool = True
+    #: Memories the prompt has elsewhere. An overview of everything still lists them.
+    already_shown: frozenset[UUID] = frozenset()
 
     @model_validator(mode="after")
     def validate_override_owner(self) -> MemoryQueryContext:

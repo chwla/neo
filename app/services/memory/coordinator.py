@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
 
 from app.core.identifiers import canonical_uuid
 from app.db.memory_migrations import upgrade_memory
@@ -32,6 +34,7 @@ from app.services.memory.crypto import (
 )
 from app.services.memory.mutations import MemoryMutationService
 from app.services.memory.settings import MemorySettings
+from app.services.memory.timeline import ChangesSince, changes_since
 
 EngineFactory = Callable[[str], Engine]
 MutationServiceFactory = Callable[..., MemoryMutationService]
@@ -199,6 +202,15 @@ class MemoryMutationCoordinator:
                 limit=limit,
                 include_archived=include_archived,
             )
+        finally:
+            engine.dispose()
+
+    def changes_since(self, context: MemoryExecutionContext, said_at: datetime) -> ChangesSince:
+        owner = self._require_canonical_query_context(context)
+        engine = self._engine_factory(context.database_url)
+        try:
+            with Session(engine) as session:
+                return changes_since(session, owner, said_at)
         finally:
             engine.dispose()
 

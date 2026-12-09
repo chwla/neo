@@ -23,6 +23,14 @@ from app.services.memory.model_schema import (
     ModelSourceSpan,
     SubjectHint,
 )
+from app.services.memory.statements import (
+    about_someone_else,
+    asked_to_remember,
+    hedged,
+    may_state_something,
+    own_words,
+    sentences,
+)
 from app.services.memory.taxonomy import MemoryType
 
 _IMPLICIT_GOAL_CORRECTION = re.compile(
@@ -178,7 +186,13 @@ _DOMAIN_PREFERENCE = re.compile(
     r"^For\s+video[- ]editing\s+advice,\s*(?P<value>.+?)\.?$",
     re.IGNORECASE,
 )
-_GLOBAL_STYLE = re.compile(r"^Always\s+(?P<value>answer\s+me\s+.+?)\.?$", re.IGNORECASE)
+# Only how long an answer is: "Always answer me in French" is a wish of its own, and
+# both hold at once.
+_GLOBAL_STYLE = re.compile(
+    r"^Always\s+(?P<value>answer\s+me\s+"
+    r"(?=[^.?!]*\b(?:concis|brief|short|long|detail|length|thorough|depth))[^.?!]+?)\.?$",
+    re.IGNORECASE,
+)
 _GOAL_AND_GLOBAL_STYLE = re.compile(
     r"^I\s+want\s+to\s+(?P<goal>[^.]+)\.\s*"
     r"Always\s+(?P<preference>answer\s+me\s+[^.]+)\.?$",
@@ -186,23 +200,19 @@ _GOAL_AND_GLOBAL_STYLE = re.compile(
 )
 _REMEMBER = re.compile(r"^Remember(?:\s+that|:)?\s+(?P<value>.+?)\.?$", re.IGNORECASE)
 _EXPLICIT_LIFECYCLE = re.compile(
-    r"^(?P<action>forget|archive|erase permanently|restore)\s+(?P<value>.+?)\.?$",
+    r"^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+    r"(?P<action>forget|archive|erase permanently|restore)\s+(?P<value>.+?)[.?]?$",
     re.IGNORECASE,
 )
 _TEMPORARY = re.compile(
-    r"\b(?:right now|today|at the moment|currently drinking|have a headache|"
-    r"temporary|for this turn)\b",
+    r"^(?:(?:I\s+am|I['’]?m|I\s+feel|We\s+are|We['’]re|It\s+is|It['’]s)\b"
+    r"(?!.*\b(?:work|job|learning|studying|training|living|new)\b)|I\s+have\s+an?\b).*"
+    r"\b(?:right now|today|tonight|at the moment|this (?:morning|afternoon|evening))\b",
     re.IGNORECASE,
 )
-_HYPOTHETICAL = re.compile(
-    r"\b(?:maybe|perhaps|might|could|someday|if I|imagine)\b",
-    re.IGNORECASE,
-)
-# A firm, present-tense statement about the user.  "could" is a hypothetical
-# marker but also ordinary conversational filler, so "I work at Stripe, could be
-# worth noting" was discarded whole for a word in its trailing aside.  Only a
-# hedge that appears *before* the assertion governs it: "Maybe I am a designer" is
-# still hypothetical, while a fact stated outright and then commented on is not.
+# A firm, present-tense statement about the user.  Only a hedge that appears
+# *before* the assertion governs it: "Maybe I am a designer" is still
+# hypothetical, while a fact stated outright and then commented on is not.
 _DURABLE_ASSERTION = re.compile(
     r"\b(?:I am an?|I'm an?|I work as|I work at|I work for|I live in|I prefer|"
     r"my name is)\b",
@@ -213,17 +223,10 @@ _DURABLE_ASSERTION = re.compile(
 def _hedged_before_assertion(text: str) -> bool:
     """Return whether a hypothetical marker governs the statement that follows."""
 
-    hedge = _HYPOTHETICAL.search(text)
-    if hedge is None:
-        return False
     assertion = _DURABLE_ASSERTION.search(text)
-    return assertion is None or hedge.start() < assertion.start()
+    return hedged(text if assertion is None else text[: assertion.start()])
 
 
-_THIRD_PARTY = re.compile(
-    r"^(?:My friend|My colleague|My partner|He|She|They)\b",
-    re.IGNORECASE,
-)
 _AMBIGUOUS_PRONOUN = re.compile(r"^(?:That|It|This)\b", re.IGNORECASE)
 
 # "Forget my name" names the *attribute* to clear, not the value stored in it.
@@ -515,7 +518,25 @@ def _identity_facts(request: ExtractionRequest, text: str) -> PreparseResult | N
 
 def preparse(request: ExtractionRequest) -> PreparseResult:
     text = request.user_message.strip()
-    if _THIRD_PARTY.search(text):
+    if text.endswith("?") and not may_state_something(text):
+        return PreparseResult(
+            kind=PreparseKind.IGNORE,
+            reason="question_not_memory",
+            question=True,
+        )
+    own = own_words(text)
+    if own != text:
+        # The grammars below read the whole message, quoted and pasted parts included.
+        return PreparseResult(
+            kind=(
+                PreparseKind.MODEL_REQUIRED
+                if may_state_something(text)
+                else PreparseKind.IGNORE
+            ),
+            reason="message_carries_other_text",
+        )
+    requested = asked_to_remember(text)
+    if not requested and all(about_someone_else(item.text) for item in sentences(own)):
         return PreparseResult(
             kind=PreparseKind.IGNORE,
             reason="third_party_subject",
@@ -531,7 +552,7 @@ def preparse(request: ExtractionRequest) -> PreparseResult:
     question_command = _QUESTION_MEMORY_COMMAND.fullmatch(text)
     if question_command:
         value = question_command.group("value")
-        if not _HYPOTHETICAL.search(value) and not _TEMPORARY.search(value):
+        if not hedged(value) and not _TEMPORARY.search(value):
             return PreparseResult(
                 kind=PreparseKind.DETERMINISTIC_ASSERTION,
                 reason="explicit_remember_grammar",
@@ -549,7 +570,7 @@ def preparse(request: ExtractionRequest) -> PreparseResult:
                 deterministic=_remembered_domain(value) is not None,
             )
 
-    if _hedged_before_assertion(text) and not _has_multiple_statements(text):
+    if not requested and _hedged_before_assertion(text) and not _has_multiple_statements(text):
         return PreparseResult(
             kind=PreparseKind.IGNORE,
             reason="hypothetical_language",
@@ -561,21 +582,20 @@ def preparse(request: ExtractionRequest) -> PreparseResult:
             reason="transient_location_not_residence",
             temporary=True,
         )
-    if _TEMPORARY.search(text) and not re.search(
-        r"\b(?:I am a|I work as|I prefer|my ongoing|my goal)\b",
-        text,
-        re.IGNORECASE,
+    if (
+        _TEMPORARY.search(text)
+        and not text.endswith("?")
+        and not _has_multiple_statements(text)
+        and not re.search(
+            r"\b(?:I am a|I work as|I prefer|my ongoing|my goal)\b",
+            text,
+            re.IGNORECASE,
+        )
     ):
         return PreparseResult(
             kind=PreparseKind.IGNORE,
             reason="temporary_state",
             temporary=True,
-        )
-    if text.endswith("?"):
-        return PreparseResult(
-            kind=PreparseKind.IGNORE,
-            reason="question_not_memory",
-            question=True,
         )
 
     category = _CATEGORY_CORRECTION.fullmatch(text)
@@ -1018,7 +1038,7 @@ def preparse(request: ExtractionRequest) -> PreparseResult:
         )
 
     remember = _REMEMBER.fullmatch(text)
-    if remember:
+    if remember and any(value for _start, _end, value in requested):
         domain = _remembered_domain(remember.group("value"))
         return PreparseResult(
             kind=PreparseKind.DETERMINISTIC_ASSERTION,

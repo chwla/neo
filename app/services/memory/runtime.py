@@ -100,6 +100,8 @@ def build_semantic_duplicate_finder(
     The vector index already holds an embedding of every record's display text,
     so identity costs one embedding of the candidate and one search.
 
+    ``near`` on the returned callable gives the closest memories with their scores.
+
     Returns ``None`` when semantic recall is switched off or the provider is
     unavailable: failing to notice a duplicate must never block a write.
     """
@@ -107,9 +109,9 @@ def build_semantic_duplicate_finder(
     if not flags.semantic_recall_enabled or not flags.owner_is_enabled(owner_id):
         return None
 
-    def find(text: str, allowed: frozenset[UUID], *, threshold: float) -> UUID | None:
+    def near(text: str, allowed: frozenset[UUID]) -> list[tuple[UUID, float]]:
         if not text.strip() or not allowed:
-            return None
+            return []
         engine = build_engine(database_url)
         try:
             dependencies = build_memory_recall_dependencies(
@@ -122,7 +124,7 @@ def build_semantic_duplicate_finder(
             provider = dependencies.semantic_provider
             index = dependencies.vector_index
             if provider is None or index is None:
-                return None
+                return []
             # Deliberately no pre-emptive health check.  The shared provider
             # reports unhealthy for a cooldown window after any recent timeout,
             # including one from an unrelated recall on a busy turn, and skipping
@@ -130,27 +132,24 @@ def build_semantic_duplicate_finder(
             # in fact working.  Attempt the call and let the failure path below
             # decide, since a genuine failure costs one timeout and no data.
             vector = provider.embed(text)
-            best: tuple[UUID, float] | None = None
+            scores: dict[UUID, float] = {}
             for hit in index.search(vector, owner_id, len(allowed) + 8):
                 memory_id = getattr(hit, "memory_id", None)
-                score = float(getattr(hit, "score", 0.0))
-                if memory_id in allowed and (best is None or score > best[1]):
-                    best = (memory_id, score)
-            if best is not None and best[1] >= threshold:
-                return best[0]
-            _LOG.warning(
-                "semantic_duplicate_miss best=%s threshold=%.3f comparable=%d",
-                f"{best[1]:.4f}" if best else "none",
-                threshold,
-                len(allowed),
-            )
-            return None
+                if memory_id in allowed:
+                    score = float(getattr(hit, "score", 0.0))
+                    scores[memory_id] = max(score, scores.get(memory_id, score))
+            return sorted(scores.items(), key=lambda item: -item[1])
         except Exception:
             _LOG.exception("semantic_duplicate_check_failed")
-            return None
+            return []
         finally:
             engine.dispose()
 
+    def find(text: str, allowed: frozenset[UUID], *, threshold: float) -> UUID | None:
+        best = next(iter(near(text, allowed)), None)
+        return best[0] if best is not None and best[1] >= threshold else None
+
+    find.near = near
     return find
 
 

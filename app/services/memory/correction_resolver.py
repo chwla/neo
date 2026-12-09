@@ -29,14 +29,27 @@ from app.services.memory.model_schema import (
     ModelAssertionProposal,
     ModelRetractionProposal,
 )
+from app.services.memory.normalization import is_current_fact
 from app.services.memory.policy import classify_sensitivity
+from app.services.memory.statements import (
+    asked_for,
+    asked_to_remember,
+    in_full,
+    names_someone_else,
+    refusal,
+    sentence_at,
+    wish_subject,
+)
 from app.services.memory.taxonomy import (
+    ANSWER_STYLE,
     CORE_IDENTITY_SLOT_KEYS,
     Cardinality,
     InitialDomain,
     MemoryType,
     TaxonomyError,
     build_slot,
+    is_answer_style,
+    is_named_answer_style,
     resolve_domain,
 )
 
@@ -106,6 +119,21 @@ def _candidate_uuid(request: ExtractionRequest, proposal_id: str) -> UUID:
     )
 
 
+def _explicitly_asked(request: ExtractionRequest, proposal: ModelAssertionProposal) -> bool:
+    """Whether the user asked for this fact to be remembered.
+
+    "Remember that I like tea. I have diabetes." asks for the tea only.
+    """
+
+    if not request.explicit_memory_intent or not asked_to_remember(request.user_message):
+        return request.explicit_memory_intent
+    return any(
+        item.message_id == request.message_id
+        and asked_for(request.user_message, item.start, item.end)
+        for item in proposal.source_spans
+    )
+
+
 def _sensitivity(
     request: ExtractionRequest,
     proposal: ModelAssertionProposal,
@@ -119,7 +147,7 @@ def _sensitivity(
     effective = max((detected, proposal.sensitivity_hint), key=order.__getitem__)
     if effective is Sensitivity.PROHIBITED:
         return None, "prohibited_content_not_persisted"
-    if effective is Sensitivity.SENSITIVE and not request.explicit_memory_intent:
+    if effective is Sensitivity.SENSITIVE and not _explicitly_asked(request, proposal):
         return None, "sensitive_requires_explicit_request"
     return effective, None
 
@@ -201,6 +229,15 @@ def _value_entity_id(
     )
 
 
+def distinct_slot(slot_key: str, text: str) -> str:
+    """A slot like ``slot_key`` for another fact about the same value."""
+
+    prefix, _, last = slot_key.rpartition(":")
+    entity = uuid5(NAMESPACE_URL, f"neo.memory.entity:{slot_key}:{_fold(text)}")
+    kind, separator, _token = last.rpartition("_")
+    return f"{prefix}:{kind}_{_entity_token(entity)}" if separator else f"{prefix}:{entity}"
+
+
 def _slot_for(
     proposal: ModelAssertionProposal,
     *,
@@ -221,6 +258,10 @@ def _slot_for(
         return return_tuple.slot_key, return_tuple.cardinality
     if memory_type is MemoryType.PREFERENCE:
         dimension = proposal.slot_hint
+        if dimension == ANSWER_STYLE:
+            # One slot per wish: several hold at once. Whether a new one replaces an old
+            # one is decided by comparing the two.
+            dimension = f"{ANSWER_STYLE}_{_entity_token(entity_id)}"
         if not dimension and domain == "global" and re.search(r"concis", source_text, re.I):
             dimension = "verbosity"
         if not dimension and domain == "video_creation":
@@ -249,6 +290,97 @@ def _slot_for(
     return definition.slot_key, definition.cardinality
 
 
+#: A home or job that is planned or over is not the current one.
+_NOT_CURRENT = re.compile(
+    r"\b(?:(?:moving|going|want|hope|hoping|plan|planning|like|love) to|will|used to|former(?:ly)?|"
+    r"retired)\b",
+    re.IGNORECASE,
+)
+_CURRENT_KEYS = frozenset({"employer", "occupation", "current_location"})
+#: "I don't work at the bakery any more, I work at a school now": over, in its own part only.
+_OVER_HERE = re.compile(r"\b(?:no longer|any\s?more|any longer)\b", re.IGNORECASE)
+_CLAUSE_EDGE = re.compile(r"[,;:]|\s(?:but|and|while|whereas|though)\s", re.IGNORECASE)
+_NO_VALUE = frozenset({"there", "here", "home", "it", "that", "this", "now", "me", "them"})
+
+
+def _own_detail(request: ExtractionRequest, proposal: ModelAssertionProposal) -> bool:
+    """Whether an identity fact really is the user's own and current.
+
+    Small models file "My sister is called Ana" under the user's name.
+    """
+
+    if isinstance(proposal.typed_value, str) and proposal.typed_value.casefold() in _NO_VALUE:
+        return False
+    sentence = _sentence(request, proposal)
+    return not names_someone_else(sentence) and not (
+        proposal.slot_hint in _CURRENT_KEYS
+        and (_NOT_CURRENT.search(sentence) or _OVER_HERE.search(_clause(request, proposal)))
+    )
+
+
+def _clause(request: ExtractionRequest, proposal: ModelAssertionProposal) -> str:
+    """The part of the sentence that a quote is in, between commas and "but"s."""
+
+    span = proposal.source_spans[0]
+    message = request.authorized_user_messages()[span.message_id]
+    whole = sentence_at(message, span.start, span.end)
+    before, after = message[whole.start : span.start], message[span.end : whole.end]
+    cuts = list(_CLAUSE_EDGE.finditer(before))
+    cut = _CLAUSE_EDGE.search(after)
+    return (
+        before[cuts[-1].end() if cuts else 0 :]
+        + message[span.start : span.end]
+        + after[: cut.start() if cut else len(after)]
+    )
+
+
+def _sentence(request: ExtractionRequest, proposal: ModelAssertionProposal) -> str:
+    span = proposal.source_spans[0]
+    return sentence_at(
+        request.authorized_user_messages()[span.message_id], span.start, span.end
+    ).text
+
+
+#: What is left once the subject is gone: "my desk is | number 14", "my shoe size? | It's 43".
+_SUBJECT_LEFT_OUT = re.compile(
+    r"(?:\b(?:is|are|was|were)|['’](?:s|re))\s*\|"
+    r"|\|\s*(?:it|that|this|they)(?:['’](?:s|re)|\s+(?:is|are|was|were))\b",
+    re.IGNORECASE,
+)
+
+
+def _asked_whole(
+    request: ExtractionRequest, proposal: ModelAssertionProposal, display: str
+) -> str | None:
+    """The one thing the user asked Neo to remember, when ``display`` left out what it is about.
+
+    "Can you remember my shoe size? It's 43" kept as "It's 43", or "Save this: my desk is
+    number 14" as "number 14", would be read back without what it is about. A request that
+    names several things is left as the model split it.
+    """
+
+    span = proposal.source_spans[0] if proposal.source_spans else None
+    shown = display.strip(" .!?")
+    if (
+        span is None
+        or not shown
+        or span.message_id != request.message_id
+        or proposal.memory_type_hint is MemoryType.IDENTITY
+    ):
+        return None
+    for start, end, value in asked_to_remember(request.user_message):
+        if (
+            start <= span.start
+            and span.end <= end
+            and value != shown
+            and value.lower().endswith(shown.lower())
+            and _SUBJECT_LEFT_OUT.search(f"{value[: len(value) - len(shown)]}|{shown}")
+            and not re.search(r"[,;]|\b(?:and|or|also)\b", value, re.IGNORECASE)
+        ):
+            return in_full(value, request.user_message)
+    return None
+
+
 def _display_text_for(
     request: ExtractionRequest,
     proposal: ModelAssertionProposal,
@@ -271,6 +403,9 @@ def _display_text_for(
     was read back as "You prefer the iPhone 15 Plus", and "I hate X" would have
     read back the same way. The quote is grounded by definition and invents
     nothing; dedupe is unaffected, because preference slots derive from the value.
+
+    A quote can also stop short of who or what it is about ("is allergic to
+    peanuts", "distances in kilometres"). ``in_full`` then gives the sentence.
     """
 
     authorized = request.authorized_user_messages()
@@ -284,10 +419,21 @@ def _display_text_for(
     if value_supported(proposal.display_hint, evidence_text, cited):
         return proposal.display_hint
     if proposal.memory_type_hint is not MemoryType.IDENTITY and evidence_text.strip():
-        return " ".join(evidence_text.split())
+        quote = " ".join(evidence_text.split())
+        wish = proposal.slot_hint == ANSWER_STYLE
+        told = in_full(quote, _sentence(request, proposal), whole=wish)
+        # "I used to row, now I sail": the rest of the sentence may tell of something over.
+        return told if wish or is_current_fact(told) else quote
     if isinstance(proposal.typed_value, str) and proposal.typed_value.strip():
         return proposal.typed_value
     return proposal.display_hint
+
+
+def _whole_display_text(
+    request: ExtractionRequest, proposal: ModelAssertionProposal, evidence_text: str
+) -> str:
+    display = _display_text_for(request, proposal, evidence_text)
+    return _asked_whole(request, proposal, display) or display
 
 
 def build_candidate(
@@ -306,6 +452,23 @@ def build_candidate(
     evidence_text = " ".join(
         authorized[item.message_id][item.start : item.end] for item in proposal.source_spans
     )
+    for item in proposal.source_spans:
+        reason = refusal(
+            authorized[item.message_id],
+            item.start,
+            item.end,
+            instruction=True if proposal.slot_hint == ANSWER_STYLE else None,
+        )
+        if reason is not None:
+            return CandidateBuildResult(None, reason)
+    if (
+        proposal.memory_type_hint is MemoryType.IDENTITY
+        and proposal.slot_hint
+        and not _own_detail(request, proposal)
+    ):
+        proposal = proposal.model_copy(
+            update={"memory_type_hint": MemoryType.KNOWLEDGE, "slot_hint": None}
+        )
     sensitivity, sensitivity_error = _sensitivity(request, proposal, evidence_text)
     if sensitivity_error:
         return CandidateBuildResult(None, sensitivity_error)
@@ -358,11 +521,11 @@ def build_candidate(
         slot_key=slot_key,
         cardinality=cardinality,
         canonical_value=proposal.typed_value,
-        display_text=_display_text_for(request, proposal, evidence_text),
+        display_text=_whole_display_text(request, proposal, evidence_text),
         sensitivity=sensitivity or Sensitivity.NORMAL,
         confidence=proposal.confidence,
         importance=7,
-        explicit_user_request=request.explicit_memory_intent,
+        explicit_user_request=_explicitly_asked(request, proposal),
         target_hints=CandidateTargetHints(
             old_value_phrases=old_values,
             explicit_domain_change=proposal.explicit_domain_change,
@@ -384,6 +547,43 @@ def build_candidate(
         "candidate_normalized",
     )
 
+
+#: "my sister's name": whose name is to be forgotten, with the value left unsaid.
+_WHOSE_NAME = re.compile(r"^(?:that\s+)?(?:my|our)\s+([\w\s-]{2,40}?)['’]s\s+name$", re.I)
+
+
+def _whose_name(
+    hint: str, records: tuple[CanonicalMemorySnapshot, ...]
+) -> CanonicalMemorySnapshot | None:
+    """The one memory that gives that person's name; ``None`` unless there is exactly one."""
+
+    asked = _WHOSE_NAME.match(" ".join(hint.split()).rstrip(" .!?"))
+    if asked is None:
+        return None
+    who = re.compile(rf"\b{re.escape(asked[1])}\b", re.IGNORECASE)
+    naming = re.compile(r"\b(?:called|named|name\s+is|['’]s\s+name)\b", re.IGNORECASE)
+    found = [
+        item for item in records
+        if who.search(item.display_text) and naming.search(item.display_text)
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+
+def _which_wish(
+    hint: str, records: tuple[CanonicalMemorySnapshot, ...]
+) -> CanonicalMemorySnapshot | None:
+    """"that I want answers to end with Over" for "End every answer with the word Over".
+
+    Only an answer wish about exactly what the forget names, and only when there is one.
+    """
+
+    about = wish_subject(hint)
+    found = [
+        item for item in records
+        if is_answer_style(item.slot_key) and about and wish_subject(item.display_text) == about
+    ]
+    return found[0] if len(found) == 1 else None
 
 class DeterministicCorrectionResolver:
     def resolve(
@@ -523,6 +723,14 @@ class DeterministicCorrectionResolver:
                 "restated_core_identity_attribute",
                 occupied,
             )
+        # The same goes for how long or how formal answers should be: there is one
+        # answer to that, and the latest wish is it.
+        if len(occupied) == 1 and is_named_answer_style(proposal.slot_key):
+            return CorrectionResolution(
+                CorrectionResolutionKind.REPLACE,
+                "restated_answer_style",
+                occupied,
+            )
 
         if proposal.cardinality is Cardinality.EXCLUSIVE and occupied:
             return CorrectionResolution(
@@ -558,6 +766,13 @@ class DeterministicCorrectionResolver:
             item for item in eligible if _contains_phrase(hint, _fold(item.canonical_value))
         )
         if not matches:
+            named = _whose_name(proposal.old_value_hint, eligible) or _which_wish(
+                proposal.old_value_hint, eligible
+            )
+            if named is not None:
+                return CorrectionResolution(
+                    CorrectionResolutionKind.RETRACT, "named_persons_name", (named,)
+                )
             # A forget that names a core identity attribute rather than its
             # value ("forget my name") has nothing for the value comparison
             # above to match, because the user never wrote "Soham".  The slot

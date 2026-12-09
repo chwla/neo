@@ -31,6 +31,7 @@ from app.services.memory.taxonomy import (
     MemoryIdentity,
     MemoryType,
     inherit_predecessor_identity,
+    is_answer_style,
     validate_domain_key,
 )
 
@@ -209,19 +210,26 @@ def canonical_fingerprint(
     return f"sha256:{hashlib.sha256(material).hexdigest()}"
 
 
-def _validate_positive_text(value: str) -> str:
-    normalized = normalize_text(value, code="positive_display_text_required", limit=4_000)
-    check = re.sub(r"\bnot only\b", "", normalized, flags=re.IGNORECASE)
-    if re.search(
+def is_current_fact(text: str) -> bool:
+    """Whether a statement says what is so, not what has ended or is not wanted."""
+
+    check = re.sub(r"\bnot only\b", "", text, flags=re.IGNORECASE)
+    return not re.search(
         # The negated-want forms are generated rather than listed. The list held
         # "do not want", "don't want" and "did not want" but not "does not want",
         # so a model-written third-person display hint was stored as a positive
         # fact. Enumerating auxiliary x negation covers all six.
-        r"\b(?:no longer|(?:do|does|did)(?:n't| not)\s+want"
+        r"\b(?:no longer|(?:do|does|did)(?:n['’]t| not)\s+want"
         r"|used to|stop(?:ped)? wanting)\b",
         check,
         flags=re.IGNORECASE,
-    ):
+    )
+
+
+def _validate_positive_text(value: str, slot_key: str = "") -> str:
+    normalized = normalize_text(value, code="positive_display_text_required", limit=4_000)
+    # "I don't want spoilers" is a wish that holds, not a fact that ended.
+    if not is_answer_style(slot_key) and not is_current_fact(normalized):
         raise MemoryNormalizationError("positive_current_fact_required")
     return normalized
 
@@ -374,7 +382,7 @@ def normalize_candidate(
 
     _validate_slot(identity)
     canonical_value = _normalize_json(proposal.canonical_value)
-    display_text = _validate_positive_text(proposal.display_text)
+    display_text = _validate_positive_text(proposal.display_text, proposal.slot_key)
     fingerprint = canonical_fingerprint(
         owner_id=owner,
         subject_key=normalize_text(proposal.subject_key, code="subject_required", limit=160),
@@ -458,7 +466,7 @@ def normalize_record_value(
     )
     _validate_slot(identity)
     normalized_value = _normalize_json(canonical_value)
-    positive_display = _validate_positive_text(display_text)
+    positive_display = _validate_positive_text(display_text, slot_key)
     fingerprint = canonical_fingerprint(
         owner_id=canonical_uuid(owner_id),
         subject_key=subject_key,

@@ -22,12 +22,20 @@ from app.services.memory.model_schema import (
     ModelProposalResponse,
     SubjectHint,
 )
-from app.services.memory.taxonomy import CORE_IDENTITY_SLOT_KEYS, MemoryType
+from app.services.memory.statements import (
+    about_answers,
+    instructs,
+    own_words,
+    refusal,
+    sentence_at,
+    shown,
+)
+from app.services.memory.taxonomy import ANSWER_STYLE, CORE_IDENTITY_SLOT_KEYS, MemoryType
 
 MAX_PROVIDER_RESPONSE_BYTES = 128_000
 MAX_SANITIZED_ERROR_CHARS = 240
 PROMPT_VERSION = "memory-extraction-schema-v2-fields"
-TWO_STAGE_PROMPT_VERSION = "memory-extraction-two-stage-v1"
+TWO_STAGE_PROMPT_VERSION = "memory-extraction-two-stage-v3"
 
 # The identity attributes recall privileges, taken from the slot keys themselves so
 # the extractor cannot propose an attribute the fast path does not recognise.
@@ -202,6 +210,12 @@ def proposal_response_schema() -> dict[str, Any]:
     schema["required"] = ["schema_version", "assertions", "retractions", "exclusions"]
     return schema
 
+
+#: How someone wants to be called, as ``preparser`` reads "Call me Skip".
+_CALLED = re.compile(r"\bcall\s+me\s+([A-Z][\w'’-]*)(?=[\s.,!?]|$)")
+_NOT_CALLED = re.compile(
+    r"\b(?:don['’]?t|do\s+not|never|stop|no\s+longer|not)\b[^.]*\bcall", re.IGNORECASE
+)
 
 class ExtractionProviderKind(StrEnum):
     DIRECT_JSON = "direct_json"
@@ -929,7 +943,8 @@ class OllamaChatExtractionProvider(_JsonHttpExtractionProvider):
 
 TWO_STAGE_FACT_INSTRUCTION = """You extract durable facts about the user from their message.
 
-Return JSON: {"facts": [{"fact": "...", "quote": "...", "value": "..."}]}
+Return JSON: {"facts": [{"fact": "...", "quote": "...", "value": "...", "about": "...",
+"lasts": "..."}]}
 
 For each fact:
 - "fact": one short sentence about the user, third person, starting with "User".
@@ -937,20 +952,63 @@ For each fact:
   state this fact. It must appear verbatim in the message. Never rephrase it.
 - "value": the specific thing being remembered, copied from the message (a name, place,
   tool, role, or short phrase).
+- "about": "user" for the user alone; "user_and_others" for something the user does, plans or
+  shares with someone, or who someone is to them; "someone_else" for another person's own life.
+- "lasts": "lasting" if it will still be true or wanted in other conversations next month, as
+  likes, dislikes, habits and changes in their life are; "only_now" for a mood, what they are
+  doing at this moment, or a wish about one answer.
 
 Extract facts even when the user did not ask you to remember anything.
 Include: identity, job, employer, role, location, preferences, ongoing goals, projects,
-skills, relationships, recurring activities.
-Exclude: questions, temporary states or moods, hypotheticals, facts about other people,
-and anything the assistant said.
+skills, relationships, recurring activities, plans and life shared with other people, and how
+the user wants to be answered (language, length, units, tone, what to use or leave out), also
+when they say it as an instruction.
+Exclude: questions, tasks for one answer, hypotheticals, and anything the assistant said.
 If there is nothing durable, return {"facts": []}.
 
 Examples:
 Message: "Hi, my name is John. I am a software engineer."
 Output: {"facts": [
-  {"fact": "User's name is John", "quote": "my name is John", "value": "John"},
+  {"fact": "User's name is John", "quote": "my name is John", "value": "John",
+   "about": "user", "lasts": "lasting"},
   {"fact": "User is a software engineer", "quote": "I am a software engineer",
-   "value": "software engineer"}]}
+   "value": "software engineer", "about": "user", "lasts": "lasting"}]}
+
+Message: "My aunt Rosa and I sell honey at the market."
+Output: {"facts": [
+  {"fact": "User sells honey at the market with their aunt Rosa",
+   "quote": "My aunt Rosa and I sell honey at the market", "value": "sell honey at the market",
+   "about": "user_and_others", "lasts": "lasting"}]}
+
+Message: "Quote film titles in the original language, please."
+Output: {"facts": [
+  {"fact": "User wants film titles in the original language",
+   "quote": "Quote film titles in the original language",
+   "value": "film titles in the original language", "about": "user", "lasts": "lasting"}]}
+
+Message: "I can't bear loud music. I'm stuck in traffic."
+Output: {"facts": [
+  {"fact": "User can't bear loud music", "quote": "I can't bear loud music",
+   "value": "loud music", "about": "user", "lasts": "lasting"},
+  {"fact": "User is stuck in traffic", "quote": "I'm stuck in traffic",
+   "value": "stuck in traffic", "about": "user", "lasts": "only_now"}]}
+
+Message: "I quit the choir, I paint on Mondays now."
+Output: {"facts": [
+  {"fact": "User quit the choir", "quote": "I quit the choir", "value": "choir",
+   "about": "user", "lasts": "lasting"},
+  {"fact": "User paints on Mondays", "quote": "I paint on Mondays now",
+   "value": "paint on Mondays", "about": "user", "lasts": "lasting"}]}
+
+Message: "I'm packing, so only the first step please."
+Output: {"facts": [
+  {"fact": "User wants only the first step while packing", "quote": "only the first step please",
+   "value": "only the first step", "about": "user", "lasts": "only_now"}]}
+
+Message: "My uncle retired early."
+Output: {"facts": [
+  {"fact": "User's uncle retired early", "quote": "My uncle retired early",
+   "value": "retired early", "about": "someone_else", "lasts": "lasting"}]}
 
 Message: "what's the weather like?"
 Output: {"facts": []}
@@ -963,12 +1021,15 @@ TWO_STAGE_CLASSIFY_INSTRUCTION = """Classify one fact about the user.
 Return JSON: {"memory_type": "...", "identity_key": null}
 
 memory_type is exactly one of:
-identity, preference, goal, project, education, employment, activity, event, knowledge
+identity, preference, goal, project, education, employment, activity, event, knowledge,
+answer_style
 
 Use "identity" for who the user durably is: their name, age, origin, employer,
-occupation, or where they currently live.
+occupation, or where they currently live. Never for the name, age or job of someone else.
+Use "answer_style" for how the user wants the assistant to answer: language, length, units,
+tone, format, what to call things, what to use or leave out in answers.
 Use "preference" only when the user states a liking, a dislike, or how they want
-things done. Something the user owns, has, or uses is "knowledge", not a
+things done elsewhere. Something the user owns, has, or uses is "knowledge", not a
 preference.
 When memory_type is "identity", identity_key is exactly one of:
 name, age, origin, employer, occupation, current_location
@@ -980,9 +1041,40 @@ Fact: "User is a software engineer" -> {"memory_type":"identity","identity_key":
 Fact: "User works at Stripe"          -> {"memory_type":"identity","identity_key":"employer"}
 Fact: "User lives in Berlin" -> {"memory_type":"identity","identity_key":"current_location"}
 Fact: "User prefers dark mode"        -> {"memory_type":"preference","identity_key":null}
+Fact: "User wants film titles in the original language"
+                                      -> {"memory_type":"answer_style","identity_key":null}
+Fact: "User's aunt is called Rosa"    -> {"memory_type":"knowledge","identity_key":null}
 Fact: "User has a Pixel 8"            -> {"memory_type":"knowledge","identity_key":null}
 Fact: "User uses Neovim for coding"   -> {"memory_type":"knowledge","identity_key":null}
 Fact: "User wants to learn Portuguese" -> {"memory_type":"goal","identity_key":null}"""
+
+COMPARE_INSTRUCTION = """Two things one person said, the second later. Say what each is about,
+then how they go together.
+
+Return JSON: {"first_about": "...", "second_about": "...", "relation": "..."}
+"first_about", "second_about": the exact thing, in two to four words.
+"relation":
+- "separate": about different things, or both can be true. People like, own, know and want
+  many things.
+- "same": the second repeats the first in other words.
+- "replaces": about exactly the same thing, and the first no longer holds.
+
+First: "I love jazz." Second: "I love opera."
+{"first_about": "liking jazz", "second_about": "liking opera", "relation": "separate"}
+First: "I love jazz." Second: "Jazz is my favourite music."
+{"first_about": "liking jazz", "second_about": "liking jazz", "relation": "same"}
+First: "I love jazz." Second: "I got tired of jazz."
+{"first_about": "liking jazz", "second_about": "liking jazz", "relation": "replaces"}
+First: "Write dates with the month first." Second: "Put the day before the month."
+{"first_about": "order in dates", "second_about": "order in dates", "relation": "replaces"}
+First: "Use big letters." Second: "I prefer small letters now."
+{"first_about": "letter size", "second_about": "letter size", "relation": "replaces"}
+First: "Speak Greek with me." Second: "Speak Welsh with me."
+{"first_about": "answer language", "second_about": "answer language", "relation": "replaces"}
+First: "Write dates with the month first." Second: "Write names in capitals."
+{"first_about": "order in dates", "second_about": "how names look", "relation": "separate"}
+First: "My horse is called Juno." Second: "My goat is called Pip."
+{"first_about": "name of horse", "second_about": "name of goat", "relation": "separate"}"""
 
 _FACTS_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -995,11 +1087,16 @@ _FACTS_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["fact", "quote", "value"],
+                "required": ["fact", "quote", "value", "about", "lasts"],
                 "properties": {
                     "fact": {"type": "string"},
                     "quote": {"type": "string"},
                     "value": {"type": "string"},
+                    "about": {
+                        "type": "string",
+                        "enum": ["user", "user_and_others", "someone_else"],
+                    },
+                    "lasts": {"type": "string", "enum": ["lasting", "only_now"]},
                 },
             },
         }
@@ -1013,12 +1110,26 @@ _CLASSIFY_SCHEMA: dict[str, Any] = {
     "properties": {
         "memory_type": {
             "type": "string",
-            "enum": [item.value for item in MemoryType],
+            "enum": [*(item.value for item in MemoryType), ANSWER_STYLE],
         },
         "identity_key": {
             "type": ["string", "null"],
             "enum": [None, *sorted(_IDENTITY_KEYS)],
         },
+    },
+}
+
+
+_RELATIONS = ("separate", "same", "replaces")
+_COMPARE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    # What each is about comes first: small models judge much better after saying it.
+    "required": ["first_about", "second_about", "relation"],
+    "properties": {
+        "first_about": {"type": "string"},
+        "second_about": {"type": "string"},
+        "relation": {"type": "string", "enum": list(_RELATIONS)},
     },
 }
 
@@ -1080,23 +1191,26 @@ class TwoStageExtraction:
         )
         facts_payload = self._ask(
             system=TWO_STAGE_FACT_INSTRUCTION,
-            user=request.user_message,
+            # As in the examples. Bare, a small model takes "Keep answers short" as something
+            # to do rather than something to report.
+            user=f'Message: "{shown(request.user_message)}"',
             schema=_FACTS_SCHEMA,
             forbidden_texts=forbidden,
         )
         assertions: list[dict[str, Any]] = []
+        exclusions: list[dict[str, Any]] = []
         raw_facts = facts_payload.get("facts")
         for index, item in enumerate(raw_facts if isinstance(raw_facts, list) else []):
             if len(assertions) >= request.maximum_candidates:
                 break
             proposal = self._assertion_for(request, item, index)
             if proposal is not None:
-                assertions.append(proposal)
+                (exclusions if "reason" in proposal else assertions).append(proposal)
         output = {
             "schema_version": 1,
             "assertions": assertions,
             "retractions": [],
-            "exclusions": [],
+            "exclusions": exclusions,
         }
         return ExtractionModelResponse(
             raw_output=json.dumps(output, ensure_ascii=False),
@@ -1118,6 +1232,9 @@ class TwoStageExtraction:
     ) -> dict[str, Any] | None:
         """Turn one extracted fact into a proposal, or drop it if it is not grounded.
 
+        One that is not for memory is returned as an exclusion, before it costs a second
+        question.
+
         A quote the model did not copy verbatim is discarded rather than repaired.
         Locating it ourselves is what keeps the span honest, and a quote we cannot
         find is exactly the case where the model has started paraphrasing.
@@ -1131,12 +1248,46 @@ class TwoStageExtraction:
         if not fact or not quote:
             return None
         message = request.user_message
-        start = message.find(quote)
+        own = own_words(message)
+        start = own.find(quote)
+        if start < 0:
+            quote = quote.rstrip(" .!?")  # ``shown`` may have ended the sentence differently
+            start = own.find(quote) if quote else -1
+        if start < 0:
+            # "I gave up squash and took up rowing": the second half quoted as "I took up rowing".
+            quote = re.sub(r"^(?:I|We)\s+", "and ", quote)
+            start = own.find(quote) if quote.startswith("and ") else -1
         if start < 0:
             return None
         if not value or value not in message:
             value = quote
+        reason = refusal(
+            message,
+            start,
+            start + len(quote),
+            lasts=item.get("lasts") != "only_now",
+            others=item.get("about") == "someone_else",
+        )
+        if reason is not None:
+            return {"proposal_id": f"fact-{index}", "reason": reason}
         memory_type, identity_key = self._classify(fact)
+        sentence = sentence_at(message, start, start + len(quote)).text
+        called = _CALLED.search(sentence)
+        if called and not _NOT_CALLED.search(sentence) and called[1] in message:
+            # "Actually, call me Robin from now on" is filed as "Please call me Skip" was.
+            memory_type, identity_key, value = MemoryType.IDENTITY.value, "name", called[1]
+        preference = memory_type == MemoryType.PREFERENCE.value
+        if memory_type == MemoryType.IDENTITY.value and identity_key not in {"name", "age"}:
+            if re.search(r"\bcall(?:ing)? me\b", sentence, re.IGNORECASE):
+                # "Don't call me Coach" does not say what someone's work is.
+                memory_type, identity_key = MemoryType.PREFERENCE.value, ANSWER_STYLE
+            elif re.fullmatch(r"(?:[\w-]+\s+){1,3}(?:years?|months?|weeks?|days?)", value):
+                # "I've been a plumber for ten years": "ten years" is no occupation.
+                memory_type, identity_key = MemoryType.KNOWLEDGE.value, None
+        if memory_type != MemoryType.IDENTITY.value and (
+            instructs(sentence, clearly=not preference) or preference and about_answers(sentence)
+        ):
+            memory_type, identity_key = MemoryType.PREFERENCE.value, ANSWER_STYLE
         proposal: dict[str, Any] = {
             "proposal_id": f"fact-{index}",
             "source_spans": [
@@ -1182,6 +1333,8 @@ class TwoStageExtraction:
                 raise  # stopped for someone's message, not answered: the run starts again
             return MemoryType.KNOWLEDGE.value, None
         raw_type = payload.get("memory_type")
+        if raw_type == ANSWER_STYLE:
+            return MemoryType.PREFERENCE.value, ANSWER_STYLE
         try:
             memory_type = MemoryType(str(raw_type)).value
         except ValueError:
@@ -1195,6 +1348,29 @@ class TwoStageExtraction:
             # identity fact would then fight over, each overwriting the last.
             return MemoryType.KNOWLEDGE.value, None
         return memory_type, identity_key
+
+    def compare(self, saved: str, new: str) -> str | None:
+        """Whether ``new`` says the same as ``saved``, replaces it or is separate from it.
+
+        None when the model gave no usable answer.
+        """
+
+        payload = self._ask(
+            system=COMPARE_INSTRUCTION,
+            user=f'First: "{_line(saved)}"\nSecond: "{_line(new)}"',
+            schema=_COMPARE_SCHEMA,
+            forbidden_texts=(new, saved),
+        )
+        relation = payload.get("relation")
+        if relation == "separate" and payload.get("first_about") == payload.get("second_about"):
+            return "replaces"  # two answers to the same question
+        return relation if relation in _RELATIONS else None
+
+
+def _line(text: str) -> str:
+    """One memory as one short line ending in a full stop."""
+
+    return f"{' '.join(text.split())[:300].rstrip('.')}."
 
 
 class TwoStageOllamaChatExtractionProvider(TwoStageExtraction, OllamaChatExtractionProvider):

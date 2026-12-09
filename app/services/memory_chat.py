@@ -6,11 +6,16 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
+from sqlalchemy import or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.models.memory import MemoryOwnerBinding, MemoryRecord
 from app.repositories.memory import MemoryRepository, MemoryRepositoryError
+from app.services.memory.contracts import MemoryLifecycleState, Sensitivity
 from app.services.memory.prompt import (
     STABLE_MEMORY_POLICY,
     RecallPromptOrchestrator,
@@ -25,12 +30,59 @@ from app.services.memory.queries import (
 from app.services.memory.recall import CanonicalRecallService
 from app.services.memory.runtime import build_memory_recall_dependencies
 from app.services.memory.settings import MemoryConfigurationError, MemorySettings
+from app.services.memory.statements import about_power
+from app.services.memory.taxonomy import MemoryType, is_answer_style
 
 _BROAD_MEMORY_QUERY = re.compile(
     r"\b(?:what do you remember|show (?:me )?(?:my )?saved memories|"
     r"summari[sz]e my current (?:goals|preferences|memories))\b",
     re.IGNORECASE,
 )
+
+
+#: How many answer preferences chat follows, the latest ones, and how long one may be.
+MAX_ANSWER_PREFERENCES = 8
+MAX_ANSWER_PREFERENCE_CHARACTERS = 200
+
+
+def answer_preferences(db: Session) -> dict[UUID, str]:
+    """The profile's lasting wishes about how Neo answers, oldest first.
+
+    Only these are put to a model as something to follow, and only in chat; all other
+    memories stay untrusted context. What could be more than a wish about style (what Neo may
+    do, a link, code) is left out here too, however it was saved.
+    """
+
+    try:
+        records = db.scalars(
+            select(MemoryRecord)
+            .where(
+                MemoryRecord.owner_id.in_(select(MemoryOwnerBinding.owner_id)),
+                MemoryRecord.status == MemoryLifecycleState.ACTIVE.value,
+                MemoryRecord.memory_type == MemoryType.PREFERENCE.value,
+                MemoryRecord.scope_type == "global",
+                MemoryRecord.sensitivity == Sensitivity.NORMAL.value,
+                or_(
+                    MemoryRecord.expires_at.is_(None),
+                    MemoryRecord.expires_at > datetime.now(UTC),
+                ),
+            )
+            .order_by(MemoryRecord.created_at.desc(), MemoryRecord.id)
+        ).all()
+    except SQLAlchemyError:
+        return {}
+    found: dict[UUID, str] = {}
+    for record in records:
+        text = " ".join((record.display_text or "").split())
+        if (
+            len(found) < MAX_ANSWER_PREFERENCES
+            and is_answer_style(record.slot_key)
+            and 0 < len(text) <= MAX_ANSWER_PREFERENCE_CHARACTERS
+            and not about_power(text)
+            and not re.search(r"[<>`{}]", text)
+        ):
+            found[UUID(record.id)] = text
+    return dict(reversed(found.items()))
 
 
 @dataclass(frozen=True)
@@ -118,5 +170,6 @@ __all__ = (
     "RecallPromptSelection",
     "RecallQuery",
     "STABLE_MEMORY_POLICY",
+    "answer_preferences",
     "build_chat_memory_runtime",
 )
