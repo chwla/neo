@@ -369,6 +369,11 @@ def _asked_whole(
     ):
         return None
     for start, end, value in asked_to_remember(request.user_message):
+        if value is None:
+            # "Remember how I was obsessed with my old phone": a request to remember that names
+            # no fact of its own, so there is nothing to read back whole. What the model found
+            # in it is filed as it is, and a later request in the message is still looked at.
+            continue
         if (
             start <= span.start
             and span.end <= end
