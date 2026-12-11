@@ -182,7 +182,12 @@ _SENSITIVE_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:my (?:home |private )?address|i live)\s*(?:is|at|[:=])\s*"
+        # Where the user lives, however it is put: "my home address is", "my home is at",
+        # "our flat's at", "we live at". A place of work ("my desk is", "my office is at")
+        # is not a home address and stays ordinary.
+        r"\b(?:(?:my|our) (?:home |private )?address\s*(?:is|at|[:=])"
+        r"|(?:my|our) (?:home|house|flat|apartment)\s*(?:is|['’]s)\s+at"
+        r"|(?:i|we) live\s*(?:is|at|[:=]))\s*"
         r"\d{1,6}\s+[A-Za-z0-9 .'-]+\s+"
         # Longer forms first so "court" is not shadowed by "ct" and "square" not
         # by "sq". The list previously stopped at boulevard, so a home address on
