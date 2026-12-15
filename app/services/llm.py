@@ -1125,7 +1125,29 @@ class LLMRegistry:
             timeout_seconds=self._settings.chat_timeout_seconds,
             num_predict=self._settings.chat_num_predict,
         )
+        # This entry stands for the model registry's own "ollama-default" provider. A profile
+        # whose registry started on another provider has none: saving the picker would write
+        # this entry out, and the registry would import it and move chat onto an Ollama the
+        # profile was never given. Its picker starts empty instead.
+        seeded = self._seeded_provider_id()
+        if seeded is not None and seeded != config.id:
+            return [], ""
         return [config], config.id
+
+    @staticmethod
+    def _seeded_provider_id() -> str | None:
+        """The provider this profile's model registry was seeded with, or None before then."""
+
+        import sqlite3
+
+        from app.services.llm_registry import store  # imported here: the registry imports this
+
+        try:
+            rows = store.list_rows("workspace_llm_providers", "provider", "priority, name")
+        except sqlite3.Error:
+            return None
+        return next((str(row["id"]) for row in rows
+                     if (row.get("metadata") or {}).get("source") == "environment"), None)
 
     def load(self) -> tuple[list[LLMConfig], str]:
         with _registry_lock:
