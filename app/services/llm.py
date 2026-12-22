@@ -304,6 +304,7 @@ class BaseLLMClient:
 _TOOL_SUPPORT_CACHE: dict[tuple[str, str], bool] = {}
 _VISION_SUPPORT_CACHE: dict[tuple[str, str], bool] = {}
 _THINKING_SUPPORT_CACHE: dict[tuple[str, str], bool] = {}
+_GGUF_CACHE: dict[tuple[str, str], bool] = {}
 _PROBE_FAILURES: dict[tuple[str, str, str], float] = {}
 #: How long a failed capability probe is trusted before it is asked again.
 PROBE_FAILURE_TTL_SECONDS = 30.0
@@ -391,6 +392,23 @@ def ollama_supports_thinking(base_url: str, model: str, timeout: int = 5) -> boo
         model,
         timeout,
         lambda payload: "thinking" in (payload.get("capabilities") or []),
+    )
+
+
+def ollama_model_is_gguf(base_url: str, model: str, timeout: int = 5) -> bool:
+    """Ask Ollama whether llama.cpp runs this model, which is so for a GGUF one.
+
+    Ollama has another engine for other formats and passes hosted models on. Those do not
+    all read a schema the way llama.cpp does (see ``keep_field_order``).
+    """
+
+    return _probe_capability(
+        "gguf",
+        _GGUF_CACHE,
+        base_url,
+        model,
+        timeout,
+        lambda payload: (payload.get("details") or {}).get("format") == "gguf",
     )
 
 
@@ -496,6 +514,54 @@ def inline_schema(schema: dict[str, Any]) -> dict[str, Any]:
         }
 
     return resolve(schema)
+
+
+#: Schema keywords holding a schema, or a list of them (``properties`` is handled by name).
+_SUBSCHEMAS = frozenset(
+    {"items", "prefixItems", "anyOf", "oneOf", "allOf", "additionalProperties"}
+)
+
+
+def keep_field_order(schema: Any) -> Any:
+    """A self-contained schema whose fields keep their order when its keys are sorted.
+
+    A schema becomes a grammar that lets fields be written only in the schema's order. Ollama
+    can sort a schema's keys on the way to llama.cpp, which reorders the fields under a prompt
+    that still names them in Neo's order. Whatever field ends up last then has nothing allowed
+    after it. A model with more to say cannot close that text and begin the next field, so it
+    goes on inside the text, often repeating itself until its output runs out.
+
+    Lists are never reordered, so an object is written as a list of one-field parts. llama.cpp
+    reads that as the same object and builds the very grammar the plain schema asks for. An
+    object that sorting would not change, or that this form cannot express, stays as it is.
+    """
+    if isinstance(schema, list):
+        return [keep_field_order(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    kept = {
+        key: keep_field_order(value) if key in _SUBSCHEMAS else value
+        for key, value in schema.items()
+    }
+    if not isinstance(schema.get("properties"), dict):
+        return kept
+    fields = {name: keep_field_order(field) for name, field in schema["properties"].items()}
+    kept["properties"] = fields
+    if (
+        list(fields) == sorted(fields)
+        or schema.get("additionalProperties", False) is not False
+        or not {"allOf", "anyOf", "oneOf"}.isdisjoint(schema)
+    ):
+        return kept
+    required = set(schema.get("required") or ())
+    parts: list[dict[str, Any]] = []
+    for name, field in fields.items():
+        part = {"type": "object", "properties": {name: field}}
+        # Every part of the list has to hold, so an optional field is one of its own choices.
+        parts.append({**part, "required": [name]} if name in required else {"anyOf": [part]})
+    for key in ("type", "properties", "required", "additionalProperties"):
+        kept.pop(key, None)
+    return {**kept, "allOf": parts}
 
 
 def _structured_level(base_url: str, model: str) -> int:
@@ -790,7 +856,10 @@ class OllamaClient(BaseLLMClient):
             if json_schema and level == 0:
                 # Constrained decoding: the server can only write JSON of this shape, which is
                 # what makes a 1-3B model's structured answers dependable.
-                body["format"] = inline_schema(json_schema)
+                schema = inline_schema(json_schema)
+                if ollama_model_is_gguf(self.base_url, self.model):
+                    schema = keep_field_order(schema)
+                body["format"] = schema
             elif json_schema and level == 1:
                 body["format"] = "json"
             try:
