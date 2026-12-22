@@ -201,7 +201,9 @@ class WiringChecks(Scratch):
 
         fast = make_run(FAST)
         self.assertEqual(fast.ceiling_seconds, 1800)
-        self.assertEqual(fast.deadline - fast.started, 1800)
+        # deadline is started + 1800 in floating point, so the difference can be one rounding
+        # step off 1800 (it depends on the clock reading, e.g. soon after boot).
+        self.assertAlmostEqual(fast.deadline - fast.started, 1800, places=3)
         slow = make_run(SLOW)
         self.assertGreater(slow.ceiling_seconds, 1800)
         self.assertAlmostEqual(slow.deadline - slow.started, slow.ceiling_seconds, places=3)
