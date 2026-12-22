@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING
 
 from app.services.current_time import today_for_prompt
 from app.services.disclosure import Label, join, label_of, public, to_json
-from app.services.llm import LLMMessage
+from app.services.llm import GenerationCancelled, LLMMessage
+from app.services.provider_runtime.scheduler import Preempted
 from app.services.search.long_input import decision_text, request_text
+from app.services.search.query_guard import QueryGuard
 from app.services.search.types import ResolvedSearchIntent, SearchIntentKind
 
 if TYPE_CHECKING:
@@ -17,6 +19,46 @@ if TYPE_CHECKING:
 
 _SPACE = re.compile(r"\s+")
 _LOG = logging.getLogger("neo.chat.routing")
+
+#: What a provider may say about how a reply ended, and the errors a model call is known to
+#: end in. Diagnostics repeat these words and no others: a gateway can put any text in a
+#: finish reason, and an error's text can quote the request it was about.
+_FINISH_REASONS = (
+    "stop", "length", "content_filter", "tool_calls", "function_call", "load", "unload",
+)
+_ERROR_NAMES = (
+    "AttributeError", "ConnectTimeout", "ConnectionError", "ConnectionRefusedError",
+    "ConnectionResetError", "ContextTooLargeError", "GenerationCancelled", "HTTPError",
+    "IncompleteResponse", "JSONDecodeError", "KeyError", "LookupError", "OSError", "Preempted",
+    "ProviderFailure", "ProviderUsagePersistenceError", "ReadTimeout", "RequestException",
+    "RuntimeError", "StreamStopped", "Timeout", "TimeoutError", "TypeError", "ValueError",
+)
+_UNLISTED = "other"
+
+
+def _listed(value: object, known: tuple[str, ...]) -> str:
+    """The entry of ``known`` that ``value`` equals, never ``value`` itself."""
+
+    if not isinstance(value, str):
+        return _UNLISTED
+    return next((word for word in known if word == value), _UNLISTED)
+
+
+def _may_ask_model(*texts: str | None) -> bool:
+    """Whether ``texts`` may be given to an auxiliary model, which may be a hosted one.
+
+    Only an explicit "not sensitive" from the detector counts. A likely credential, a text
+    that is not one, a check that failed or any other answer means the model is not asked.
+    """
+
+    try:
+        if any(text is not None and not isinstance(text, str) for text in texts):
+            return False
+        return QueryGuard(*texts).sensitive is False
+    except Exception:  # noqa: BLE001 - a check that failed is not a pass
+        return False
+
+
 #: Fixed by where a decision came from, not reported by a model: a small model's
 #: self-reported confidence is not calibrated and nothing consumed it. These keep
 #: the stored field meaningful as a coarse label, and they are not probabilities.
@@ -515,7 +557,7 @@ class SearchIntentResolver:
                 decision_source="structured",
             )
 
-        weather = self._weather_intent(cleaned, previous, llm)
+        weather = self._weather_intent(cleaned, previous, llm, original=original)
         if weather is not None:
             return weather.model_copy(
                 update={
@@ -709,6 +751,10 @@ class SearchIntentResolver:
         a provider error, unparseable output, or output cut off at its limit --
         is recorded in ``last_router`` and falls back to a direct answer; an
         explicit request never depends on this, because Stage A already took it.
+
+        The model may be a hosted one, so a message or conversation that holds a
+        likely credential, or that could not be checked, is not given to it: the
+        call is skipped and the direct answer stands.
         """
 
         input_label = label_of(query_label)
@@ -733,12 +779,21 @@ class SearchIntentResolver:
         enabled = tuple(
             route for route in ROUTER_ROUTES if route in set(routes) or route == "direct"
         )
+        # The whole message, before it is shortened: what is left out of the excerpt can be
+        # what says that something in it is a password.
+        if not _may_ask_model(query, context):
+            return base
         # Of a long message only what reads like the request, so that routing a pasted
         # document neither costs reading it twice nor is decided by the document's words.
         asked = decision_text(query)
+        excerpt = context.strip() if context else ""
+        # Then what is sent, the turns read together: "what is the door code?" and "it's
+        # 4471" are a credential between them, and neither is one alone.
+        if not _may_ask_model(asked, f"{excerpt}\n{asked}" if excerpt else None):
+            return base
         user_content = (
-            f"CONVERSATION EXCERPT:\n{context.strip()}\n\nLATEST MESSAGE: {asked}"
-            if context and context.strip()
+            f"CONVERSATION EXCERPT:\n{excerpt}\n\nLATEST MESSAGE: {asked}"
+            if excerpt
             else f"LATEST MESSAGE: {asked}"
         )
         messages = [
@@ -755,17 +810,24 @@ class SearchIntentResolver:
             if callable(with_metadata):
                 result = with_metadata(messages, temperature=0.0)
                 raw = str(getattr(result, "content", "") or "")
-                finish_reason = getattr(result, "finish_reason", None)
+                reported = getattr(result, "finish_reason", None)
+                if reported is not None:
+                    finish_reason = _listed(reported, _FINISH_REASONS)
             else:
                 raw = llm.chat(messages, temperature=0.0)
+        except (GenerationCancelled, Preempted):  # stopped, not failed: the caller's to handle
+            raise
         except Exception as exc:  # provider errors, timeouts
-            self.last_router = {
-                "status": "failed",
-                "cause": f"provider_error: {type(exc).__name__}",
-            }
-            _LOG.warning("router_failed cause=provider_error error=%s", exc)
+            error = _listed(type(exc).__name__, _ERROR_NAMES)
+            self.last_router = {"status": "failed", "cause": f"provider_error: {error}"}
+            _LOG.warning("router_failed cause=provider_error error=%s", error)
             return base
-        decision = _parse_route_decision(llm, raw, enabled)
+        try:
+            decision = _parse_route_decision(llm, raw, enabled)
+        except (GenerationCancelled, Preempted):
+            raise
+        except Exception:  # noqa: BLE001 - a reply that cannot be read is an unusable one
+            decision = None
         if decision is None:
             cause = "length" if finish_reason == "length" else "unparseable"
             self.last_router = {"status": "failed", "cause": cause, "finish_reason": finish_reason}
@@ -800,7 +862,7 @@ class SearchIntentResolver:
             )
         if route == "weather":
             weather = self._weather_intent(
-                cleaned, previous, llm, confirmed=True, place=place or None
+                cleaned, previous, llm, confirmed=True, place=place or None, original=query
             )
             if weather is not None:
                 return weather.model_copy(
@@ -844,11 +906,12 @@ class SearchIntentResolver:
     def _model_confirm_location(fragment: str, llm: LLMClient | None) -> str | None:
         """Ask the selected chat model whether ``fragment`` names a real place.
 
-        Mirrors ``_model_route``'s conservative-by-default contract: a missing
-        client, provider error, or an unparseable/ambiguous/wrongly-typed
-        reply all resolve to ``None`` (reject) -- never to a guessed location.
+        Mirrors ``route_with_model``'s conservative-by-default contract: a missing
+        client, a fragment that may hold a credential, a provider error, or an
+        unparseable/ambiguous/wrongly-typed reply all resolve to ``None`` (reject)
+        -- never to a guessed location.
         """
-        if llm is None or not fragment.strip():
+        if llm is None or not fragment.strip() or not _may_ask_model(fragment):
             return None
         try:
             raw = llm.chat(
@@ -858,10 +921,21 @@ class SearchIntentResolver:
                 ],
                 temperature=0.0,
             )
+        except (GenerationCancelled, Preempted):  # stopped, not failed: the caller's to handle
+            raise
+        except Exception as exc:  # provider errors, timeouts
+            _LOG.warning(
+                "location_check_failed cause=provider_error error=%s",
+                _listed(type(exc).__name__, _ERROR_NAMES),
+            )
+            return None
+        try:
             cleaned = llm.clean_response(raw) if hasattr(llm, "clean_response") else raw
             match = _WEATHER_LOCATION_JSON.search(cleaned)
             payload = json.loads(match.group(0) if match else cleaned.strip())
-        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+        except (GenerationCancelled, Preempted):
+            raise
+        except Exception:  # noqa: BLE001 - a reply that cannot be read names no place
             return None
         if not isinstance(payload, dict):
             return None
@@ -870,6 +944,16 @@ class SearchIntentResolver:
             return None
         location = location.strip()
         return location or None
+
+    def _confirm_place(
+        self, fragment: str, llm: LLMClient | None, *said: str | None
+    ) -> str | None:
+        """``_model_confirm_location``, unless ``said``, the message ``fragment`` was cut
+        from, may hold a credential: a piece of one does not look like one."""
+
+        if llm is None or not _may_ask_model(*said):
+            return None
+        return self._model_confirm_location(fragment, llm)
 
     def _is_personal_declaration(self, query: str) -> bool:
         match = _PERSONAL_DECLARATION.search(query)
@@ -970,13 +1054,15 @@ class SearchIntentResolver:
         *,
         confirmed: bool = False,
         place: str | None = None,
+        original: str | None = None,
     ) -> ResolvedSearchIntent | None:
         """Find the place and day for a weather request.
 
         ``confirmed`` means the router already decided this is a weather request,
         so the weather-word check is skipped and only parameters are extracted;
         ``place`` is the place the router read from the message, which needs no
-        second confirmation.
+        second confirmation. ``original`` is the message as it was written, where
+        ``query`` is a tidied copy; both are checked before a model sees a part.
         """
 
         prior_is_weather = previous is not None and previous.kind == SearchIntentKind.WEATHER
@@ -1024,7 +1110,7 @@ class SearchIntentResolver:
         # that city's weather instead of being recognised as unrelated.
         pattern2_rejected = False
         if matched_pattern_index == 1 and location:
-            confirmed = self._model_confirm_location(location, llm)
+            confirmed = self._confirm_place(location, llm, original, query)
             if confirmed is None:
                 pattern2_rejected = True
             location = confirmed
@@ -1058,7 +1144,7 @@ class SearchIntentResolver:
                     and not re.search(r"[.!?;:]", query)
                 )
                 if looks_like_place:
-                    location = self._model_confirm_location(fragment, llm)
+                    location = self._confirm_place(fragment, llm, original, query)
         if location is None and prior_is_weather and explicit and not pattern2_rejected:
             location = previous.location
         if not location and not explicit:
