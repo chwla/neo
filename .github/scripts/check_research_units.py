@@ -233,6 +233,7 @@ class StructuredOutput(unittest.TestCase):
 
         client = OllamaClient("m", "http://127.0.0.1:11434", 240, 100)
         with patch("app.services.llm.requests.post", return_value=self.Reply()) as post, \
+                patch("app.services.llm.ollama_model_is_gguf", return_value=True), \
                 patch.object(OllamaClient, "supports_thinking", return_value=False):
             client.chat_with_metadata([LLMMessage(role="user", content="hi")],
                                       json_schema=self.schema())
@@ -243,15 +244,21 @@ class StructuredOutput(unittest.TestCase):
     def test_rejected_format_is_retried_without_it(self):
         from app.services.llm import OllamaClient
 
-        replies = [self.Reply(status=400, text='{"error":"invalid format"}'), self.Reply()]
-        client = OllamaClient("m2", "http://127.0.0.1:11434", 240, 100)
-        with patch("app.services.llm.requests.post", side_effect=replies) as post, \
-                patch.object(OllamaClient, "supports_thinking", return_value=False):
-            result = client.chat_with_metadata([LLMMessage(role="user", content="hi")],
-                                               json_schema=self.schema())
-        self.assertEqual(result.content, '{"ok": true}')
-        # Asked again for plain JSON, which every Ollama that rejects a schema still accepts.
-        self.assertNotIsInstance(post.call_args_list[-1].kwargs["json"].get("format"), dict)
+        # A GGUF model is sent the schema in another form, and has to fall back just the same.
+        for gguf in (False, True):
+            with self.subTest(gguf=gguf):
+                replies = [self.Reply(status=400, text='{"error":"invalid format"}'), self.Reply()]
+                client = OllamaClient(f"m2-{gguf}", "http://127.0.0.1:11434", 240, 100)
+                with patch("app.services.llm.requests.post", side_effect=replies) as post, \
+                        patch("app.services.llm.ollama_model_is_gguf", return_value=gguf), \
+                        patch.object(OllamaClient, "supports_thinking", return_value=False):
+                    result = client.chat_with_metadata([LLMMessage(role="user", content="hi")],
+                                                       json_schema=self.schema())
+                self.assertEqual(result.content, '{"ok": true}')
+                self.assertIsInstance(post.call_args_list[0].kwargs["json"].get("format"), dict)
+                # Asked again for plain JSON, which every Ollama that rejects a schema still accepts.
+                self.assertNotIsInstance(
+                    post.call_args_list[-1].kwargs["json"].get("format"), dict)
 
     def test_openai_compatible_gets_response_format(self):
         from app.services.llm import OpenAICompatibleClient

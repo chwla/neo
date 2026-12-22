@@ -54,6 +54,8 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+from app.core.processes import ProcessTree
+
 logger = logging.getLogger(__name__)
 
 #: The SearXNG commit Neo is tested with. The Dockerfile's SEARXNG_COMMIT must match; a CI
@@ -320,13 +322,11 @@ def _installer_env() -> dict[str, str]:
             "UV_NO_PROGRESS": "1", "GIT_TERMINAL_PROMPT": "0", "PYTHONUNBUFFERED": "1"}
 
 
-def _stop_tree(process: subprocess.Popen) -> None:
-    """Stop an installer and whatever it started (its own process group, POSIX)."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],  # noqa: S603, S607
-                       capture_output=True, check=False, timeout=30)
+def _stop_tree(process: subprocess.Popen, tree: ProcessTree | None = None) -> None:
+    """Stop an installer and whatever it started (its process group, or ``tree`` on Windows)."""
+    if tree is not None:
         with contextlib.suppress(OSError):
-            process.kill()
+            tree.kill()
         process.wait()
         return
     # The group is the installer's own (start_new_session) and outlives it only while one of
@@ -344,17 +344,19 @@ def _stop_tree(process: subprocess.Popen) -> None:
 def _run(argv: list[str], *, timeout: float, keep_fd: int | None = None) -> tuple[int, list[str]]:
     """Run an installer: its exit code and last lines of output (bounded, not yet redacted)."""
     tail: deque[str] = deque(maxlen=TAIL_LINES)
-    options: dict = {}
+    options: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
+                     "stderr": subprocess.STDOUT, "env": _installer_env()}
+    tree = None
     if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000
+        # In a job object, which Windows ends with Neo however Neo exits, so an installer never
+        # goes on writing after the lock is free.
+        tree = ProcessTree(
+            argv, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000, **options)
+        process = tree.process
     else:
-        options["start_new_session"] = True
         if keep_fd is not None:
             options["pass_fds"] = (keep_fd,)
-    process = subprocess.Popen(  # noqa: S603 - fixed argv
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        env=_installer_env(), **options,
-    )
+        process = subprocess.Popen(argv, start_new_session=True, **options)  # noqa: S603
 
     def read() -> None:
         stream = process.stdout
@@ -368,12 +370,14 @@ def _run(argv: list[str], *, timeout: float, keep_fd: int | None = None) -> tupl
     try:
         code = process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _stop_tree(process)
+        _stop_tree(process, tree)
         raise InstallError("timeout") from None
     except BaseException:
-        _stop_tree(process)
+        _stop_tree(process, tree)
         raise
     finally:
+        if tree is not None:
+            tree.close()
         reader.join(STOP_GRACE_SECONDS)
         with contextlib.suppress(OSError):
             process.stdout.close()
@@ -443,15 +447,22 @@ def _install_lock() -> Iterator[int | None]:
     """One install at a time across Neo processes sharing the folder: the lock's descriptor.
 
     The installer is given the descriptor too, so the lock lasts as long as it runs, even
-    when Neo itself is killed.
+    when Neo itself is killed. On Windows there is no descriptor to give (None): the installer
+    ends with Neo there (see ``_run``), so Neo's own lock lasts long enough.
     """
+    path = source_dir().with_name(source_dir().name + ".install.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        yield None  # not exercised on Windows yet
+        from app.services.native_runtime.paths import LockTimeout, file_lock
+
+        try:
+            with file_lock(path, timeout=0):
+                yield None
+        except LockTimeout:
+            raise InstallError("busy") from None
         return
     import fcntl
 
-    path = source_dir().with_name(source_dir().name + ".install.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
