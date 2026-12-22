@@ -13,6 +13,7 @@ import requests
 from app.core.config import get_settings
 from app.db.memory_migrations import upgrade_memory
 from app.db.session import build_engine
+from app.services.llm_registry.engines import engine_traits
 from app.services.memory import keyring as memory_keyring
 from app.services.memory.adapters import (
     ChatMemoryAdapter,
@@ -370,6 +371,29 @@ def memory_crypto_for_profile(profile: dict) -> KeyringMemoryCrypto:
     return KeyringMemoryCrypto(ring=ring)
 
 
+def _capabilities_before_negotiation(
+    settings: MemorySettings, mode: OllamaRequestMode
+) -> OllamaCapabilities | None:
+    """What a request may ask for while the probe has not answered, or was never asked.
+
+    Only whether to turn thinking off, which Ollama says at once without running the model.
+    Left on, a reasoning model thinks through every extraction for a minute or more, and the
+    next message cancels it before anything is saved. ``None`` keeps the plain fallback.
+    """
+
+    from app.services.llm import ollama_supports_thinking
+
+    root = settings.extraction_endpoint.split("/api/", 1)[0].rstrip("/")
+    if not ollama_supports_thinking(root, settings.extraction_model, timeout=2):
+        return None
+    return OllamaCapabilities(
+        schema_format_supported=mode is OllamaRequestMode.SCHEMA,
+        json_format_supported=mode is OllamaRequestMode.JSON,
+        think_field_supported=True,
+        num_predict_option_supported=True,
+    )
+
+
 def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider:
     native = native_extraction_model(get_settings())
     if native is not None:
@@ -379,6 +403,8 @@ def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider
             response_timeout_seconds=settings.extraction_response_timeout_seconds,
         )
     request_mode, capabilities = _resolve_ollama_request_mode(settings)
+    if capabilities is None and engine_traits(settings.extraction_provider).load_per_request:
+        capabilities = _capabilities_before_negotiation(settings, request_mode)
     return build_extraction_model_provider(
         settings.extraction_provider,
         settings.extraction_endpoint,

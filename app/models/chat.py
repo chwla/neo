@@ -3,10 +3,12 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, func
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.db.base import Base
 from app.models.mixins import TimestampMixin
+from app.services.memory import copies
+from app.services.memory.copies import WithheldJSON, WithheldText
 
 
 class Chat(TimestampMixin, Base):
@@ -131,7 +133,12 @@ class Chat(TimestampMixin, Base):
 
 
 class ChatMessage(Base):
-    """Single persisted user, assistant, or system message in a chat."""
+    """Single persisted user, assistant, or system message in a chat.
+
+    ``content`` is the conversation, kept as it was said. The notes beside it (what was
+    searched for, how the turn was routed, what the model thought) are copies, and hold no
+    credential (``services.memory.copies``).
+    """
 
     __tablename__ = "chat_messages"
     __table_args__ = (
@@ -147,14 +154,14 @@ class ChatMessage(Base):
     completion_tokens: Mapped[int | None] = mapped_column(Integer)
     total_tokens: Mapped[int | None] = mapped_column(Integer)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
-    thinking: Mapped[str | None] = mapped_column(Text)
+    thinking: Mapped[str | None] = mapped_column(WithheldText)
     response_kind: Mapped[str | None] = mapped_column(String(40))
     provider_name: Mapped[str | None] = mapped_column(String(120))
     model_name: Mapped[str | None] = mapped_column(String(240))
     route_name: Mapped[str | None] = mapped_column(String(120))
     finish_reason: Mapped[str | None] = mapped_column(String(40))
     trace_id: Mapped[str | None] = mapped_column(String(80))
-    metadata_json: Mapped[str | None] = mapped_column(Text)
+    metadata_json: Mapped[str | None] = mapped_column(WithheldJSON)
     generation_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -164,9 +171,22 @@ class ChatMessage(Base):
 
     chat = relationship("Chat", back_populates="messages")
 
+    # As it will be stored, from the moment it is set: a later write compares with it.
+    @validates("thinking")
+    def _keep_thinking(self, _name, value):
+        return copies.text(value)
+
+    @validates("metadata_json")
+    def _keep_metadata(self, _name, value):
+        return copies.json_text(value)
+
 
 class ChatGeneration(Base):
-    """Durable, refresh-safe execution state for one chat response."""
+    """Durable, refresh-safe execution state for one chat response.
+
+    Its texts are copies of a conversation kept in ``chat_messages``, and hold no
+    credential (``services.memory.copies``).
+    """
 
     __tablename__ = "chat_generations"
     __table_args__ = (
@@ -177,7 +197,8 @@ class ChatGeneration(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     chat_id: Mapped[int] = mapped_column(ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
-    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    #: What was asked, for matching a retry. The model is sent the message itself.
+    prompt: Mapped[str] = mapped_column(WithheldText, nullable=False)
     llm_id: Mapped[str | None] = mapped_column(String(80))
     client_request_id: Mapped[str | None] = mapped_column(String(80))
     user_message_id: Mapped[int | None] = mapped_column(
@@ -185,13 +206,13 @@ class ChatGeneration(Base):
     )
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued")
     status_detail: Mapped[str | None] = mapped_column(String(120))
-    partial_response: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    thinking: Mapped[str | None] = mapped_column(Text)
-    reply: Mapped[str | None] = mapped_column(Text)
+    partial_response: Mapped[str] = mapped_column(WithheldText, nullable=False, default="")
+    thinking: Mapped[str | None] = mapped_column(WithheldText)
+    reply: Mapped[str | None] = mapped_column(WithheldText)
     assistant_message_id: Mapped[int | None] = mapped_column(
         ForeignKey("chat_messages.id", ondelete="SET NULL")
     )
-    error: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(WithheldText)
     timezone: Mapped[str | None] = mapped_column(String(80))
     locale: Mapped[str | None] = mapped_column(String(40))
     response_kind: Mapped[str | None] = mapped_column(String(40))
@@ -200,7 +221,7 @@ class ChatGeneration(Base):
     route_name: Mapped[str | None] = mapped_column(String(120))
     finish_reason: Mapped[str | None] = mapped_column(String(40))
     trace_id: Mapped[str | None] = mapped_column(String(80))
-    metadata_json: Mapped[str | None] = mapped_column(Text)
+    metadata_json: Mapped[str | None] = mapped_column(WithheldJSON)
     prompt_tokens: Mapped[int | None] = mapped_column(Integer)
     completion_tokens: Mapped[int | None] = mapped_column(Integer)
     total_tokens: Mapped[int | None] = mapped_column(Integer)
@@ -214,6 +235,14 @@ class ChatGeneration(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @validates("prompt", "partial_response", "thinking", "reply", "error")
+    def _keep_text(self, _name, value):
+        return copies.text(value)
+
+    @validates("metadata_json")
+    def _keep_metadata(self, _name, value):
+        return copies.json_text(value)
 
 
 class ChatEvent(Base):

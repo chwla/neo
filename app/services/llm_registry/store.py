@@ -12,9 +12,15 @@ def _connect() -> sqlite3.Connection:
     url = get_settings().database_url
     path = url.replace("sqlite:///", "", 1) if url.startswith("sqlite:///") else "neo_memory.db"
     conn = sqlite3.connect(path, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+    except sqlite3.Error:
+        # Reading ahead can get here just as the profile is deleted. Left open, the file
+        # cannot be removed on Windows.
+        conn.close()
+        raise
     conn.row_factory = sqlite3.Row
     return conn
 

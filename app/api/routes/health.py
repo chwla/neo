@@ -80,8 +80,11 @@ def _search_available(provider: str, searxng_url: str) -> bool:
         # The built-in instance runs inside this process, so there is nothing to
         # probe over the network -- only whether its source tree is in place.
         # Booting it here would make a liveness-adjacent check pay a five-second
-        # import, so this deliberately stays a file check.
-        return source_available()
+        # import, so this deliberately stays a file check (its packages are looked up, not
+        # imported: a tree whose packages failed to install cannot answer).
+        from app.services.search.searxng_install import packages_present
+
+        return source_available() and packages_present()
     if provider != "external_searxng":
         return True
 

@@ -344,9 +344,18 @@ def _warm_embedded_searxng() -> None:
     # scripts/setup_searxng.py, for a machine that should never download on its own.
     if searxng_install.needs_install():
         if settings.searxng_auto_install:
-            searxng_install.install_in_background()
+            searxng_install.install_in_background(automatic=True)
         return
-    threading.Thread(target=warm_up, name="searxng-warmup", daemon=True).start()
+
+    def migrate_then_warm() -> None:
+        # A tree an earlier Neo kept in the code folder moves to the per-user folder first
+        # (copied and checked; the old one serves until then). See searxng_location.
+        from app.services.search import searxng_location
+
+        searxng_location.migrate()
+        warm_up()
+
+    threading.Thread(target=migrate_then_warm, name="searxng-warmup", daemon=True).start()
 
 
 def _claim_data_and_recover() -> None:

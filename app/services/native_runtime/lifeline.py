@@ -136,17 +136,29 @@ def main(argv: list[str]) -> int:
               "-- ARGV...", file=sys.stderr)
         return 2
     options, command = parsed
+    # Listen before the engine exists. Left to the default, a stop that arrived while it was
+    # starting would end this process alone and leave the engine running, known to nobody;
+    # remembered here, it is carried out the moment the engine has started.
+    asked = threading.Event()
+    started: list[subprocess.Popen] = []
+
+    def forward(signum, _frame) -> None:
+        asked.set()
+        if started:
+            threading.Thread(target=_stop, args=(started[0],), daemon=True).start()
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    if asked.is_set():
+        return 128 + signal.SIGTERM
     child, report = _start(command, options.get("--confine"))
+    started.append(child)
     if "--status-file" in options:
         _write_atomically(options["--status-file"], json.dumps(report))
     with open(options["--pid-file"], "w", encoding="ascii") as handle:
         handle.write(str(child.pid))
-
-    def forward(signum, _frame) -> None:
+    if asked.is_set():
         threading.Thread(target=_stop, args=(child,), daemon=True).start()
-
-    signal.signal(signal.SIGTERM, forward)
-    signal.signal(signal.SIGINT, forward)
 
     def watch_parent() -> None:
         try:

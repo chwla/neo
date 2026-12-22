@@ -63,7 +63,9 @@ def _resolve(value: str) -> Path:
 
 
 def _source_dir() -> Path:
-    return _resolve(get_settings().searxng_source_dir)
+    from app.services.search import searxng_location
+
+    return searxng_location.source_dir()
 
 
 def _settings_path() -> Path:
@@ -135,16 +137,32 @@ def _boot() -> Any | None:
         source = _source_dir()
         settings_file = _settings_path()
 
-        if not source_available():
-            from app.services.search.searxng_install import state
+        from app.services.search import searxng_install
 
-            _BOOT_ERROR = (
-                "SearXNG is still being installed."
-                if state["status"] == "installing"
-                else f"SearXNG source not found at {source}. "
-                "Run scripts/setup_searxng.py, or select a different search provider."
-            )
+        status = searxng_install.state["status"]
+        if not source_available() or (
+            status in ("installing", "failed") and not searxng_install.packages_present()
+        ):
+            if status == "installing":
+                _BOOT_ERROR = "SearXNG is still being installed."
+            elif status == "failed":
+                _BOOT_ERROR = (
+                    f"SearXNG could not be installed: {searxng_install.state['error']} "
+                    "Run scripts/setup_searxng.py to retry, or select a different search provider."
+                )
+            else:
+                _BOOT_ERROR = (
+                    f"SearXNG source not found at {source}. "
+                    "Run scripts/setup_searxng.py, or select a different search provider."
+                )
             logger.info("Embedded SearXNG unavailable: %s", _BOOT_ERROR)
+            return None
+        from app.services.search import searxng_location
+
+        reason = searxng_location.check()
+        if reason:
+            _BOOT_ERROR = f"SearXNG's folder is not safe to use: {reason}."
+            logger.warning("Embedded SearXNG unavailable: %s", _BOOT_ERROR)
             return None
         if not settings_file.is_file():
             _BOOT_ERROR = f"SearXNG settings file not found at {settings_file}."

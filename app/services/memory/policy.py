@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 
+from app.services.memory import credentials
 from app.services.memory.contracts import (
     CandidateProposal,
     MemoryCommandBase,
@@ -234,6 +236,22 @@ def turn_may_contain_memory(text: str) -> bool:
 
 
 def classify_sensitivity(text: str) -> Sensitivity:
+    detected = keyword_sensitivity(text)
+    # A credential or a standing permission, however it is put (``credentials``): never
+    # kept, whatever was asked. Only ever tightens what the keyword rules found.
+    # JSON lines in the text (a canonical value beside its display text) are read as the
+    # values they hold, not as punctuation.
+    if detected is not Sensitivity.PROHIBITED and credentials.material_flagged(
+        text, keys=False, placeholder=False
+    ):
+        return Sensitivity.PROHIBITED
+    return detected
+
+
+def keyword_sensitivity(text: str) -> Sensitivity:
+    """The older keyword rules alone. For serialized material (the repository's JSON),
+    whose credentials ``credentials.material_flagged`` reads from the values themselves."""
+
     if any(pattern.search(text) for pattern in _PROHIBITED_PATTERNS):
         return Sensitivity.PROHIBITED
     if _contains_complete_card_number(text):
@@ -243,9 +261,48 @@ def classify_sensitivity(text: str) -> Sensitivity:
     return Sensitivity.NORMAL
 
 
+def legacy_hits_covered(text: str) -> bool:
+    """Whether every hit of the older keyword rules lies inside a span ``credentials`` will
+    withhold. Only then may a message go on, withheld, instead of being dropped whole: what
+    the older rules saw must be exactly what is taken out."""
+
+    folded = unicodedata.normalize("NFKC", text)
+    spans = credentials.find(folded)
+
+    def covered(start: int, end: int) -> bool:
+        return any(span.start < end and span.end > start for span in spans)
+
+    for pattern in _PROHIBITED_PATTERNS:
+        for match in pattern.finditer(folded):
+            if not covered(match.start(), match.end()):
+                return False
+    for match in re.finditer(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)", folded):
+        if _luhn_valid(match.group(0)) and not covered(match.start(), match.end()):
+            return False
+    return True
+
+
+def classify_withheld(text: str) -> Sensitivity:
+    """The sensitivity of text whose credentials and permissions are already withheld.
+
+    The older keyword rules would still see "password is [withheld]" and refuse the
+    message whole, losing the facts beside it; they are not asked again here, because
+    ``legacy_hits_covered`` held before the text was withheld.
+    """
+
+    rest = text.replace(credentials.PLACEHOLDER, " ")
+    if credentials.find(rest) or _contains_complete_card_number(rest):
+        return Sensitivity.PROHIBITED
+    if any(pattern.search(rest) for pattern in _SENSITIVE_PATTERNS):
+        return Sensitivity.SENSITIVE
+    return Sensitivity.NORMAL
+
+
 def candidate_persistence_decision(proposal: CandidateProposal) -> CandidatePolicyDecision:
     candidate_text = f"{proposal.display_text}\n{json.dumps(proposal.canonical_value)}"
-    detected = classify_sensitivity(candidate_text)
+    detected = keyword_sensitivity(candidate_text)
+    if credentials.material_flagged(proposal.display_text, proposal.canonical_value):
+        detected = Sensitivity.PROHIBITED
     order = {Sensitivity.NORMAL: 0, Sensitivity.SENSITIVE: 1, Sensitivity.PROHIBITED: 2}
     sensitivity = max((proposal.sensitivity, detected), key=order.__getitem__)
 

@@ -10,6 +10,7 @@ from dataclasses import replace
 from time import monotonic
 from uuid import UUID
 
+from app.services.memory import credentials
 from app.services.memory.adapters import (
     ChatMemoryAdapter,
     MemoryAdapterContext,
@@ -78,7 +79,9 @@ from app.services.memory.normalization import is_current_fact
 from app.services.memory.policy import (
     ExtractionTrigger,
     classify_sensitivity,
+    classify_withheld,
     extraction_timing_policy,
+    legacy_hits_covered,
 )
 from app.services.memory.preparser import deterministic_model_response, preparse
 from app.services.memory.recall import lexical_tokens
@@ -575,6 +578,36 @@ class MemoryExtractionCoordinator:
         transport: str = "sync",
         withdrawn: Callable[[], str | None] = lambda: None,
     ) -> ExtractionResult:
+        """Find and save what a message says, never a credential or a standing permission.
+
+        Before anything reads the message (rules, model, grounding, excerpts), what it says
+        of a credential or a permission is taken out (``credentials.beside``), and every
+        value in the conversation window is withheld (``credentials.withhold``), so the facts
+        beside them can still be kept and nothing downstream ever holds the value. The result
+        says which kinds were withheld (reason codes only, never the text).
+        """
+
+        prepared, withheld = _withhold_request(request)
+        result = self._process(
+            prepared, context, transport=transport, withdrawn=withdrawn, withheld=bool(withheld)
+        )
+        if not withheld:
+            return result
+        codes = tuple(f"{kind}_withheld" for kind in sorted(withheld))
+        diagnostic = result.diagnostic.model_copy(
+            update={"reason_codes": (*result.diagnostic.reason_codes, *codes)}
+        )
+        return result.model_copy(update={"diagnostic": diagnostic})
+
+    def _process(
+        self,
+        request: ExtractionRequest,
+        context: MemoryAdapterContext,
+        *,
+        transport: str = "sync",
+        withdrawn: Callable[[], str | None] = lambda: None,
+        withheld: bool = False,
+    ) -> ExtractionResult:
         """Find and save what a message says.
 
         ``withdrawn`` is asked right before anything is saved, as the model may have taken a
@@ -586,7 +619,11 @@ class MemoryExtractionCoordinator:
         gated = self._gate(request, context)
         if gated is not None:
             return gated
-        source_sensitivity = classify_sensitivity(request.user_message)
+        source_sensitivity = (
+            classify_withheld(request.user_message)
+            if withheld
+            else classify_sensitivity(request.user_message)
+        )
         if source_sensitivity is Sensitivity.PROHIBITED:
             prohibited = PreparseResult(
                 kind=PreparseKind.IGNORE,
@@ -1803,3 +1840,39 @@ class MemoryExtractionCoordinator:
             current_turn_override=override,
             diagnostic=diagnostic,
         )
+
+
+def _withhold_request(request: ExtractionRequest) -> tuple[ExtractionRequest, frozenset[str]]:
+    """The request with every credential value and permission clause withheld, and the kinds
+    withheld; the request unchanged when there is nothing to withhold, or when the older
+    keyword rules saw something the detector would not take out (then the message is
+    refused whole, as before: withholding only ever tightens)."""
+
+    said = [item.content for item in request.supporting_window]
+    earlier = [said[:index] for index in range(len(said) + 1)]
+    texts = [*said, request.user_message]
+    if not any(credentials.find_after(*pair) for pair in zip(earlier, texts, strict=True)):
+        return request, frozenset()
+    if not legacy_hits_covered(request.user_message):
+        return request, frozenset()
+    # Nothing but a credential or a permission: refused whole before any model, as before.
+    # One that only the messages before it make a credential ("use 9934 instead") is not
+    # refused by what it says itself, so its value is taken out here.
+    if credentials.find(request.user_message) and not credentials.says_something_else(
+        request.user_message, said
+    ):
+        return request, frozenset()
+    _message, kinds = credentials.withhold(request.user_message, said)
+    message = credentials.beside(request.user_message, said) or credentials.PLACEHOLDER
+    window = []
+    for before, item in zip(earlier, request.supporting_window, strict=False):
+        content, found = credentials.withhold(item.content, before)
+        kinds |= found
+        window.append({**item.model_dump(), "content": content or credentials.PLACEHOLDER})
+    data = request.model_dump()
+    data.update(
+        user_message=message,
+        supporting_window=window,
+        source_content_hash=ExtractionRequest.content_hash(message),
+    )
+    return ExtractionRequest.model_validate(data), kinds

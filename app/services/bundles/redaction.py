@@ -4,6 +4,8 @@ import re
 from pathlib import PurePath
 from typing import Any
 
+from app.services.memory import copies
+
 REDACTED = "[REDACTED]"
 SENSITIVE = re.compile(
     r"api[_-]?key|secret|token|authorization|cookie|password|credential|env", re.I
@@ -32,6 +34,9 @@ SECRET_VALUE = re.compile(
         )
     )
 )
+#: Fields that hold code or a program's output, not something a person wrote: a changed
+#: line would no longer apply, and "PIN = 1234" there is a constant.
+CODE = re.compile(r"patch|diff|code|output|stdout|stderr|command|path|hash|sha", re.I)
 _counter: dict[str, int] = {"values": 0}
 
 
@@ -47,6 +52,15 @@ def redact_text(value: str) -> str:
         return REDACTED
 
     return ABSOLUTE_PATH.sub(REDACTED, SECRET_VALUE.sub(replace, value))
+
+
+def redact_said(value: str) -> str:
+    """The same for something a person or a model wrote, where a password has no shape:
+    "the door code is 4471" goes out without the code."""
+
+    kept = str(copies.text(redact_text(value)))
+    _counter["values"] += kept.count(copies.PLACEHOLDER)
+    return kept.replace(copies.PLACEHOLDER, REDACTED)
 
 
 def redacted_value_count() -> int:
@@ -67,7 +81,7 @@ def redact(value: Any, key: str = "") -> Any:
     if isinstance(value, list):
         return [redact(item, key) for item in value]
     if isinstance(value, str):
-        return redact_text(value)
+        return redact_text(value) if CODE.search(key) else redact_said(value)
     return value
 
 

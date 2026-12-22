@@ -11,6 +11,7 @@ from app.models.chat import Chat, ChatGeneration, ChatMessage
 from app.models.enums import ProjectStatus
 from app.models.project import Project
 from app.services.disclosure.labels import Label, to_json
+from app.services.memory import copies
 
 #: Everything ``ChatUpdateRequest`` can change on a chat that has no messages
 #: yet, minus ``pinned`` and ``archived`` -- a chat carrying either is never
@@ -391,7 +392,8 @@ class AppStore:
         chat = self.get_chat(chat_id)
         if chat is None or chat.title != "New chat":
             return
-        title = " ".join(prompt.strip().split())
+        # A name for the list, not the message: a password in it would sit in the sidebar.
+        title = " ".join(copies.text(prompt).strip().split())
         chat.title = title[:54] + "..." if len(title) > 57 else title or "New chat"
 
     def list_archived_chats(self, limit: int = 200) -> list[Chat]:

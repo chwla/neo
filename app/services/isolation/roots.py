@@ -26,6 +26,9 @@ The classes come from docs/security/data-isolation.md §6:
 
 from __future__ import annotations
 
+import hashlib
+import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,6 +108,65 @@ def _home() -> Path:
     return Path.home()
 
 
+#: Folders macOS guards with its privacy controls (TCC), relative to the account's home.
+_PRIVACY_GUARDED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
+
+
+def _account_home() -> Path | None:
+    """The account's home as the system knows it; the privacy controls follow this one,
+    not ``$HOME``."""
+
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def privacy_guarded(path: Path) -> bool:
+    """Whether macOS's privacy controls guard ``path`` (Desktop, Documents, Downloads,
+    iCloud Drive, or another volume). Always False elsewhere."""
+
+    if sys.platform != "darwin":
+        return False
+    path = path.resolve()
+    if path.parts[:2] == ("/", "Volumes"):
+        return True
+    home = _account_home()
+    return home is not None and any(
+        path == home / name or path.is_relative_to(home / name) for name in _PRIVACY_GUARDED
+    )
+
+
+def marker_root_for(base: Path) -> Path:
+    """Where the run markers of the data root ``base`` live.
+
+    Inside the data root, unless the data root is in a folder macOS's privacy controls
+    guard. There, asking the sandbox whether a process may read a marker makes the system
+    consult those controls for every sandboxed process on the machine: about 170 of 838
+    processes took 1-19 ms each, so one membership sweep cost about 1.5 s instead of
+    about 0.03 s (measured 2026-12-19), and every isolated launch sweeps several times.
+    The markers then live in Neo's application-data folder, one subfolder per data root,
+    provided that folder is not guarded too. The markers are empty files; where they live
+    changes nothing about who may read or write them (see ``policy.py``).
+    """
+
+    inside = base / MARKER_DIRS[0]
+    if not privacy_guarded(base):
+        return inside
+    from app.services.native_runtime.paths import native_home
+
+    try:
+        app_data = native_home()
+    except Exception:  # noqa: BLE001 - no usable application-data folder: as before
+        return inside
+    if privacy_guarded(app_data) or app_data == base or app_data.is_relative_to(base):
+        return inside
+    digest = hashlib.sha256(str(base).encode("utf-8")).hexdigest()[:16]
+    return app_data / MARKER_DIRS[0] / digest
+
+
 def roots() -> Roots:
     base = data_root()
     reserved = {*SCOPED_DIRS, *EXEC_DIRS, *MARKER_DIRS, *PUBLIC_DIRS}
@@ -149,7 +211,7 @@ def roots() -> Roots:
         private=tuple(dict.fromkeys(private)),
         scoped=scoped,
         exec_root=base / EXEC_DIRS[0],
-        marker_root=base / MARKER_DIRS[0],
+        marker_root=marker_root_for(base),
         public=public,
     )
 
@@ -232,6 +294,8 @@ __all__ = [
     "EXEC_DIRS",
     "HOME_PRIVATE",
     "MARKER_DIRS",
+    "marker_root_for",
+    "privacy_guarded",
     "PUBLIC_DIRS",
     "SCOPED_DIRS",
     "Roots",

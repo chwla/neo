@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
 import time
 import uuid
+from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock, RLock, Thread
@@ -17,6 +19,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import object_session
 
 from app.api.deps import get_store
 from app.api.routes.accounts import session_for
@@ -44,6 +47,7 @@ from app.services.llm import (
     get_llm_client,
 )
 from app.services.llm_registry.providers import ProviderConfigurationError
+from app.services.memory import copies
 from app.services.memory.contracts import DetachMemorySourceCommand, TargetRevision
 from app.services.memory.factory import build_memory_runtime
 from app.services.memory_chat import answer_preferences, build_chat_memory_runtime
@@ -703,6 +707,96 @@ def _detach_sources_for_message(runtime, db, message_id: int, *, reason: str) ->
     return results
 
 
+#: How far each reply being written now has got. Its row leaves out any credential, and
+#: whoever asks for it while it is being written is told what it really says.
+_LIVE_REPLIES = copies.LiveCopies()
+_LIVE_TEXTS = ("partial_response", "thinking")
+#: Messages before this one whose credentials are kept out of what this turn stores.
+_CONVERSATION_LOOKBACK = 200
+
+
+def _message(generation: ChatGeneration, message_id: int | None) -> ChatMessage | None:
+    session = object_session(generation)
+    if session is None or message_id is None:
+        return None
+    message = session.get(ChatMessage, message_id)
+    return message if message is not None and message.chat_id == generation.chat_id else None
+
+
+def _asked(generation: ChatGeneration) -> str:
+    """What the person asked: the message itself. The generation's own copy holds no
+    credential, and an answer about a password needs the password that was typed."""
+
+    message = _message(generation, generation.user_message_id)
+    copy = (generation.prompt or "").strip()
+    if message is not None:
+        asked = (message.content or "").strip()
+        if not copy or copies.text(asked) == copy:
+            return asked
+    return generation.prompt or ""
+
+
+def _answered(generation: ChatGeneration) -> str:
+    """What the generation answered, from its message where there is one."""
+
+    message = _message(generation, generation.assistant_message_id)
+    return (message.content if message is not None else generation.reply) or ""
+
+
+def _told_by_messages(db, generation_id: str, answer_id: int | None) -> dict[str, object]:
+    """What the row of a turn that ends need not hold, for the write that ends it: its
+    messages say it, and what was said is not kept a second time. A reply that never became
+    a message (one that failed midway) stays: the row is the only place it is."""
+
+    values: dict[str, object] = {}
+    asked = (
+        select(ChatMessage.id)
+        .join(ChatGeneration, ChatGeneration.user_message_id == ChatMessage.id)
+        .where(ChatGeneration.id == generation_id)
+    )
+    if db.scalar(asked) is not None:
+        values["prompt"] = ""
+    if answer_id is not None:
+        values.update(reply="", partial_response="", thinking=None)
+    return values
+
+
+def _said_before(db, chat_id: int) -> list[str]:
+    """The conversation so far, newest first."""
+
+    return list(
+        db.scalars(
+            select(ChatMessage.content)
+            .where(ChatMessage.chat_id == chat_id)
+            .order_by(ChatMessage.id.desc())
+            .limit(_CONVERSATION_LOOKBACK)
+        )
+    )
+
+
+def _in_conversation(start, *texts: str):
+    """The stream ``start`` returns, run as part of the conversation ``texts`` came from.
+
+    A streamed response is advanced on whichever thread is free, each time in a context of
+    its own, so the conversation is kept here and entered again for every step.
+    """
+
+    context = copy_context()
+    conversation = contextlib.ExitStack()
+    context.run(conversation.enter_context, copies.during(*texts))
+    stream = context.run(start)
+    try:
+        while True:
+            try:
+                event = context.run(next, stream)
+            except StopIteration:
+                return
+            yield event
+    finally:
+        context.run(stream.close)
+        context.run(conversation.close)
+
+
 def _json_object(value: str | None) -> dict[str, object]:
     if not value:
         return {}
@@ -745,6 +839,16 @@ def _generation_read(generation: ChatGeneration) -> ChatGenerationRead:
         for field in ChatGenerationRead.model_fields
         if field not in {"metadata", "search_trace", "connector_trace"}
     }
+    answer = _message(generation, generation.assistant_message_id)
+    if answer is not None and (
+        not generation.reply or copies.PLACEHOLDER in generation.reply
+    ):
+        payload["reply"] = payload["partial_response"] = answer.content or ""
+        payload["thinking"] = generation.thinking or answer.thinking
+    for field in _LIVE_TEXTS:
+        said = _LIVE_REPLIES.original((generation.id, field))
+        if said and generation.status in ("running", "cancelled"):
+            payload[field] = said
     return ChatGenerationRead.model_validate(
         {
             **payload,
@@ -915,6 +1019,8 @@ def _update_leased_generation(
 ) -> bool:
     """Write worker state only while the caller still owns the lease."""
 
+    if values.get("status") in {"completed", "failed"}:
+        values |= _told_by_messages(db, generation_id, values.get("assistant_message_id"))
     result = db.execute(
         update(ChatGeneration)
         .where(
@@ -938,29 +1044,35 @@ def _persist_cancelled_partial(
 ) -> None:
     """Save a stopped response so the user keeps what had already been written."""
 
-    generation = db.get(ChatGeneration, generation_id)
+    generation = db.get(ChatGeneration, generation_id, populate_existing=True)
     if generation is None or generation.status != "cancelled":
         return
-    if generation.assistant_message_id or not partial_response.strip():
-        return
-    message = ChatMessage(
-        chat_id=generation.chat_id,
-        role="assistant",
-        content=partial_response,
-        thinking=thinking or None,
-        finish_reason="cancelled",
-        generation_id=generation.id,
-        provider_name=generation.provider_name,
-        model_name=generation.model_name,
-        metadata_json=json.dumps({
-            "source_label": to_json(Label.unknown("cancelled_partial_without_call_label"))
-        }),
+    # Stopped just after the whole answer was saved: that message is the answer.
+    answer_id = generation.assistant_message_id or db.scalar(
+        select(ChatMessage.id).where(ChatMessage.generation_id == generation_id)
     )
-    db.add(message)
-    db.flush()
-    generation.assistant_message_id = message.id
-    generation.reply = partial_response
-    generation.partial_response = partial_response
+    if answer_id is None:
+        if not partial_response.strip():
+            return
+        message = ChatMessage(
+            chat_id=generation.chat_id,
+            role="assistant",
+            content=partial_response,
+            thinking=thinking or None,
+            finish_reason="cancelled",
+            generation_id=generation.id,
+            provider_name=generation.provider_name,
+            model_name=generation.model_name,
+            metadata_json=json.dumps({
+                "source_label": to_json(Label.unknown("cancelled_partial_without_call_label"))
+            }),
+        )
+        db.add(message)
+        db.flush()
+        answer_id = message.id
+    generation.assistant_message_id = answer_id
+    for name, value in _told_by_messages(db, generation_id, answer_id).items():
+        setattr(generation, name, value)
     db.commit()
 
 
@@ -1038,6 +1150,7 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
         llm_id: str | None = None
         partial_response = ""
         thinking = ""
+        conversation = contextlib.ExitStack()
         stops = streaming.StopScope()
         stops_token = streaming.enter_scope(stops)
         with _GENERATION_THREADS_LOCK:
@@ -1047,6 +1160,10 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
             if generation is None:
                 return
             llm_id = generation.llm_id
+            prompt = _asked(generation)
+            # A password typed earlier in this chat stays out of what this turn stores,
+            # even where the reply repeats it without saying what it is.
+            conversation.enter_context(copies.during(prompt, *_said_before(db, generation.chat_id)))
             chat = db.get(Chat, generation.chat_id)
             # Deleted, not archived. Archiving is the user's decision and can
             # be made about a thread whose reply is still being written; failing
@@ -1089,10 +1206,10 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
             partial_response = ""
             thinking = ""
             emitter = _ChatEventEmitter(chat.id, generation_id)
-            emitter.event(agent_events.RUN_STARTED, {"objective": generation.prompt})
+            emitter.event(agent_events.RUN_STARTED, {"objective": prompt})
             stream = service.stream_message(
                 chat.id,
-                generation.prompt,
+                prompt,
                 existing_user_message_id=generation.user_message_id,
                 timezone=generation.timezone,
                 locale=generation.locale,
@@ -1107,15 +1224,21 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 values: dict[str, object] = {"heartbeat_at": datetime.now(UTC)}
                 if event["type"] == "chunk":
                     partial_response += str(event.get("content") or "")
-                    values["partial_response"] = partial_response
+                    values["partial_response"] = _LIVE_REPLIES.copy(
+                        (generation_id, "partial_response"), partial_response
+                    )
                     emitter.chunk(str(event.get("content") or ""))
                 elif event["type"] == "thinking":
                     thinking += str(event.get("content") or "")
-                    values["thinking"] = thinking
+                    values["thinking"] = _LIVE_REPLIES.copy(
+                        (generation_id, "thinking"), thinking
+                    )
                     emitter.event(agent_events.THINKING, {"content": event.get("content") or ""})
                 elif event["type"] == "replace":
                     partial_response = str(event.get("content") or "")
-                    values["partial_response"] = partial_response
+                    values["partial_response"] = _LIVE_REPLIES.copy(
+                        (generation_id, "partial_response"), partial_response
+                    )
                     emitter.event(agent_events.REPLACE, {"content": partial_response})
                 elif event["type"] == "status":
                     values["status_detail"] = str(event.get("content") or "")[:120] or None
@@ -1259,6 +1382,8 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 )
         finally:
             db.close()
+            conversation.close()
+            _LIVE_REPLIES.forget(*((generation_id, field) for field in _LIVE_TEXTS))
             streaming.exit_scope(stops_token)
             with _GENERATION_THREADS_LOCK:
                 _GENERATION_THREADS.pop(generation_id, None)
@@ -1653,6 +1778,7 @@ def _supersede_generations_for_messages(
             status="failed",
             status_detail="Superseded",
             error="The source user message was edited before this response completed.",
+            prompt="",
             completed_at=datetime.now(UTC),
         )
         .execution_options(synchronize_session=False)
@@ -1946,6 +2072,17 @@ def _generation_for_client_request(store: AppStore, client_request_id: str):
     )
 
 
+def _claims(generation: ChatGeneration, prompt: str) -> bool:
+    """Whether this request was made for ``prompt``."""
+
+    if _asked(generation).strip() == prompt:
+        return True
+    # A request that has no message yet has only its copy to go by.
+    return generation.user_message_id is None and (
+        (generation.prompt or "").strip() == copies.text(prompt).strip()
+    )
+
+
 def _require_matching_claim(
     generation: ChatGeneration, chat_id: int, prompt: str, client_request_id: str
 ) -> None:
@@ -1954,7 +2091,7 @@ def _require_matching_claim(
     Returning the first request's answer for a different prompt would be worse than
     failing, so this conflicts explicitly rather than replying with unrelated output.
     """
-    if generation.chat_id != chat_id or (generation.prompt or "").strip() != prompt:
+    if generation.chat_id != chat_id or not _claims(generation, prompt):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -2060,7 +2197,7 @@ def _replay_sync_send(
     return ChatSendResponse(
         chat=payload.chat,
         messages=payload.messages,
-        reply=generation.reply or "",
+        reply=_answered(generation),
         web_debug={},
     )
 
@@ -2104,7 +2241,9 @@ def _complete_sync_claim(
         generation.assistant_message_id = assistant_message.id
     generation.status = "completed"
     generation.status_detail = "Completed"
-    generation.reply = reply
+    generation.reply = "" if assistant_message is not None else reply
+    if user_message is not None:
+        generation.prompt = ""
     generation.completed_at = datetime.now(UTC)
     store.db.commit()
 
@@ -2156,28 +2295,29 @@ def send_chat_message(
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=request.effort or chat.effort,
     )
-    try:
-        reply = service.send_message(
-            chat_id,
-            request.prompt,
-            timezone=request.timezone,
-            locale=request.locale,
-        )
-    except Exception as exc:
+    with copies.during(request.prompt, *_said_before(store.db, chat_id)):
+        try:
+            reply = service.send_message(
+                chat_id,
+                request.prompt,
+                timezone=request.timezone,
+                locale=request.locale,
+            )
+        except Exception as exc:
+            if claim is not None:
+                # A failed send consumes no key, so the client may retry the same one.
+                _release_sync_claim(store, claim)
+            status_code, _status_detail, detail = _chat_failure(exc, request.llm_id)
+            raise HTTPException(status_code=status_code, detail=detail) from exc
         if claim is not None:
-            # A failed send consumes no key, so the client may retry the same one.
-            _release_sync_claim(store, claim)
-        status_code, _status_detail, detail = _chat_failure(exc, request.llm_id)
-        raise HTTPException(status_code=status_code, detail=detail) from exc
-    if claim is not None:
-        _complete_sync_claim(
-            store,
-            claim,
-            chat_id,
-            reply,
-            baseline_message_id,
-            request.client_request_id,
-        )
+            _complete_sync_claim(
+                store,
+                claim,
+                chat_id,
+                reply,
+                baseline_message_id,
+                request.client_request_id,
+            )
     payload = _thread_payload(store, chat_id)
     return ChatSendResponse(
         chat=payload.chat,
@@ -2607,6 +2747,8 @@ def cancel_chat_generation(
         generation.status = "cancelled"
         generation.status_detail = "Stopped"
         generation.completed_at = datetime.now(UTC)
+        for name, value in _told_by_messages(store.db, generation_id, None).items():
+            setattr(generation, name, value)
         store.db.commit()
         store.db.refresh(generation)
         # Its slot comes back now rather than when the worker lets go, which
@@ -2625,7 +2767,11 @@ def cancel_chat_generation(
         chat_events.append(
             chat_id,
             agent_events.RUN_CANCELLED,
-            {"reply": generation.partial_response or ""},
+            {
+                "reply": _LIVE_REPLIES.original((generation.id, "partial_response"))
+                or generation.partial_response
+                or ""
+            },
             generation_id=generation.id,
         )
         # Stopping a turn frees its slot, so whatever was waiting behind it should
@@ -2670,13 +2816,19 @@ def stream_chat_message(
         effort=request.effort or chat.effort,
     )
 
+    said_before = _said_before(store.db, chat_id)
+
     def events():
         try:
-            for event in service.stream_message(
-                chat_id,
+            for event in _in_conversation(
+                lambda: service.stream_message(
+                    chat_id,
+                    request.prompt,
+                    timezone=request.timezone,
+                    locale=request.locale,
+                ),
                 request.prompt,
-                timezone=request.timezone,
-                locale=request.locale,
+                *said_before,
             ):
                 yield json.dumps(event, default=str) + "\n"
         except Exception as exc:

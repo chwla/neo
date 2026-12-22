@@ -185,6 +185,7 @@ class ProviderRuntimeClient(BaseLLMClient):
             self.cloud[result.request_id] = cloud
         request = self.runtime.request(result.request_id) or {}
         thinking = (request.get("metadata") or {}).get("thinking")
+        self.runtime.release(result.request_id)
         self.last_metadata = {
             "provider_request_id": result.request_id,
             "route_name": result.route.get("route_name"),
@@ -253,6 +254,7 @@ class ProviderRuntimeClient(BaseLLMClient):
                 # pressed Stop, or the turn was cancelled. Stop the model as well,
                 # rather than let it keep generating a reply nobody will see.
                 self.runtime.cancel_stream(session["id"])
+            self.runtime.release(session["id"])
         scope = streaming.current_scope()
         if session["status"] == "cancelled" and scope is not None and scope.stopped:
             raise streaming.StreamStopped("the caller stopped this model call")

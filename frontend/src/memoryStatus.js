@@ -3,12 +3,16 @@ const NOTES = {
   updated: "Memory updated",
   removed: "Removed from memory",
   not_saved: "Not saved to memory",
+  not_saved_secret: "Not saved: Neo never keeps passwords, codes or standing permissions in memory",
+  saved_withheld: "Saved to memory, without the password, code or permission",
 };
 
 /** The note for a reply. Older replies only say what did not work: the rest is in Memory. */
 export function memoryNote(state, fresh) {
   const notice = state?.notice;
-  return fresh || notice === "not_saved" ? NOTES[notice] ?? "" : "";
+  return fresh || notice === "not_saved" || notice === "not_saved_secret"
+    ? NOTES[notice] ?? ""
+    : "";
 }
 
 export function waitsForMemory(state) {

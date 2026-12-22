@@ -163,8 +163,12 @@ class Instance:
     needs: deque = field(default_factory=lambda: deque(maxlen=64))
     #: macOS: where the engine finds GPU programs compiled ahead of time (``shader_cache``).
     shader_env: dict = field(default_factory=dict)
+    #: macOS: which of the build's folders of GPU programs this instance holds.
+    shader_slot: int | None = None
     #: Whether this instance's failure has already moved its model down the ladder.
     failure_noted: bool = False
+    #: POSIX: process group of the lifeline (its pid), which the engine it starts joins.
+    lifeline_group: int | None = None
 
     @property
     def base_url(self) -> str:
@@ -476,9 +480,24 @@ class Supervisor:
         instance.server = runtime.server
         instance.runtime_build, instance.verified = runtime.build, runtime.verified
         # Also for a model on the processor: the engine starts Metal whatever it will use.
-        instance.shader_env = shader_cache.ensure(
-            runtime.server, runtime.install_id, verified=runtime.verified
+        # A folder no other running or starting engine holds: a second engine on the same
+        # folder compiles everything again (``shader_cache``).
+        with self.lock:
+            held = {
+                other.shader_slot for other in self._instances.values()
+                if other is not instance and (other.alive or not other.settled.is_set())
+            }
+            # Held while it is filled, so a launch alongside picks the other one.
+            instance.shader_slot = next(
+                (slot for slot in range(shader_cache.SLOTS) if slot not in held), 0
+            )
+        env, used = shader_cache.ensure_with_slot(
+            runtime.server, runtime.install_id, verified=runtime.verified,
+            slot=instance.shader_slot,
         )
+        with self.lock:
+            # The folder it really uses (slot 0 when its own could not be filled), or none.
+            instance.shader_env, instance.shader_slot = env, used
         ensure_private_dir(instances_dir())
         ensure_private_dir(instance.folder)
         ensure_private_dir(instance.folder / "tmp")
@@ -558,6 +577,7 @@ class Supervisor:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=env, cwd=cwd, start_new_session=True, close_fds=True,
             )
+            instance.lifeline_group = instance.process.pid
             self._watch(instance, started)
             engine_pid = self._read_pid(instance, pid_file)
             if instance.protection.sandbox == "landlock":
@@ -670,19 +690,26 @@ class Supervisor:
         process = instance.process
         if process is None:
             return
-        code = process.wait()
-        instance.exit_code = code
-        expected = instance.state in {"stopping", "stopped"}
-        instance.state = "stopped" if expected else "failed"
-        if not expected:
-            _LOG.warning(
-                "native_instance_exit id=%s code=%s after=%.1fs", instance.id, code,
-                time.monotonic() - started,
-            )
-        if instance.tree is not None:
-            with contextlib.suppress(Exception):
-                instance.tree.close()
-        instance.exited_event.set()
+        try:
+            code = process.wait()
+            instance.exit_code = code
+            expected = instance.state in {"stopping", "stopped"}
+            instance.state = "stopped" if expected else "failed"
+            if not expected:
+                _LOG.warning(
+                    "native_instance_exit id=%s code=%s after=%.1fs", instance.id, code,
+                    time.monotonic() - started,
+                )
+            # The lifeline passes every stop on to the engine, but killed outright (SIGKILL)
+            # it cannot: the engine would run on with its model loaded, unknown to Neo,
+            # holding its GPU programs. Stop it here, by an identity known for certain.
+            self._stop_engine(instance)
+            if instance.tree is not None:
+                with contextlib.suppress(Exception):
+                    instance.tree.close()
+        finally:
+            # Whatever went wrong above, nobody waiting on this instance may hang.
+            instance.exited_event.set()
         # A crash after the launch settled leaves nobody else to tidy up; a failure
         # while loading is tidied (or retried) by the launch itself.
         if not expected and instance.settled.is_set():
@@ -757,7 +784,102 @@ class Supervisor:
                 process.kill()
 
     def _cleanup_files(self, instance: Instance) -> None:
+        gone = self._stop_engine(instance)
+        if gone is not True:
+            # The folder holds the only record reap_orphans can stop the engine by later:
+            # never removed while the engine may still run.
+            self._keep_record(instance)
+            _LOG.warning("native_instance_files_kept id=%s engine=%s", instance.id,
+                         "running" if gone is False else "unknown")
+            return
         remove_tree(instance.folder, ignore_errors=True)
+
+    # -- engines that outlive their lifeline (POSIX) ------------------------------
+
+    def _engine_identity(self, instance: Instance) -> tuple[str, dict | None]:
+        """Who this instance's engine is: ``("known", record)``, ``("none", None)`` when no
+        engine of it runs, or ``("unknown", None)`` when one may run but cannot be named.
+
+        Until Neo has recorded the engine, the lifeline's pid file names it; the pid is
+        trusted only while that process is in the lifeline's process group, which the
+        engine joins and whose id is not reused while any member lives.
+        """
+
+        lifeline = instance.process
+        group = instance.lifeline_group
+        if instance.engine is not None:
+            record = instance.engine.as_dict()
+            if group is None or procinfo.matches(record):
+                return "known", record
+            # Same pid and start, another executable: it has exec'd since it was recorded
+            # (sandbox-exec into the server, a wrapper script). Still ours while in the group.
+            found = procinfo.identity(instance.engine.pid)
+            if found is not None and found.start == instance.engine.start and _in_group(
+                found.pid, group
+            ):
+                return "known", found.as_dict()
+            return "known", record
+        if lifeline is None or group is None:
+            return "none", None
+        try:
+            pid = int((instance.folder / "engine.pid").read_text(encoding="ascii").strip())
+        except FileNotFoundError:
+            code = lifeline.poll()
+            # The pid file is written the moment the engine exists, and a stop asked for
+            # before then is carried out once it does (lifeline.py). So a lifeline that ended
+            # by itself, or by SIGTERM or SIGINT, without one started no engine; only one
+            # killed outright (or still running) may have.
+            if code is not None and (code >= 0 or -code in {signal.SIGTERM, signal.SIGINT}):
+                return "none", None
+            return "unknown", None
+        except (OSError, ValueError):
+            return "unknown", None
+        found = procinfo.identity(pid)
+        if found is None or not _in_group(pid, group):
+            return "none", None  # gone, or the pid now belongs to someone else
+        return "known", found.as_dict()
+
+    def _stop_engine(self, instance: Instance) -> bool | None:
+        """Stop this instance's engine if it still runs: True once none runs, False when one
+        still does, None when that cannot be told. Never signals an uncertain identity."""
+
+        if IS_WINDOWS:
+            return True  # the engine's job object ends with it
+        try:
+            state, record = self._engine_identity(instance)
+            if state != "known":
+                return None if state == "unknown" else True
+            if not procinfo.matches(record):
+                return True
+            _LOG.warning("native_engine_outlived_lifeline id=%s pid=%s", instance.id,
+                         record["pid"])
+            _kill_identity(record)
+            deadline = time.monotonic() + 2.0
+            while procinfo.matches(record):
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.05)
+            return True
+        except Exception:  # noqa: BLE001 - reported; the record is kept instead
+            _LOG.exception("native_engine_stop_failed id=%s", instance.id)
+            return None
+
+    def _keep_record(self, instance: Instance) -> None:
+        """Make sure the folder's record names the engine as fully as is known."""
+
+        with contextlib.suppress(Exception):
+            state, record = self._engine_identity(instance)
+            if state != "known" or not instance.folder.is_dir():
+                return
+            path = instance.folder / RECORD
+            current: dict = {}
+            with contextlib.suppress(OSError, ValueError):
+                current = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(current, dict):
+                current = {}
+            if current.get("engine") != record:
+                _write_record(instance.folder, {**current, "id": instance.id, "engine": record,
+                                                "port": instance.port, "kept": time.time()})
 
     # -- idle stop ----------------------------------------------------------------
 
@@ -832,6 +954,22 @@ def _denied_trees() -> tuple[Path, ...]:
     return tuple(dict.fromkeys(trees))
 
 
+def _in_group(pid: int, group: int) -> bool:
+    try:
+        return os.getpgid(pid) == group
+    except OSError:
+        return False
+
+
+def _still_running(record: dict, seconds: float = 2.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while procinfo.matches(record):
+        if time.monotonic() > deadline:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def reap_orphans() -> dict:
     """Stop engines a previous run of this Neo left behind, then clear their folders.
 
@@ -856,6 +994,11 @@ def reap_orphans() -> dict:
             if _kill_identity(engine):
                 result["stopped"] += 1
                 _LOG.warning("native_orphan_stopped pid=%s", engine.get("pid"))
+                if _still_running(engine):
+                    # Signalled and still there: keep its record for the next start.
+                    result["kept"] = result.get("kept", 0) + 1
+                    _LOG.warning("native_orphan_kept pid=%s", engine.get("pid"))
+                    continue
             else:
                 result["left_alone"] += 1
         remove_tree(folder, ignore_errors=True)

@@ -252,6 +252,8 @@ class RunLease:
                 "owner_start_usec": owner.start_usec,
                 "workspace": self.workspace,
                 "thread_state": self.thread_state,
+                "marker_denied": str(self.markers.denied),
+                "marker_allowed": str(self.markers.allowed),
                 "members": [
                     {"pid": item.pid, "start_sec": item.start_sec, "start_usec": item.start_usec}
                     for item in identities
@@ -291,6 +293,29 @@ class RunLease:
             os.close(directory_fd)
 
 
+def _recorded_markers(data_root: Path, run_id: str, payload: dict) -> RunMarkers:
+    """The markers a run record names, or the data root's own for an older record.
+
+    A record names its markers since they may live outside the data root
+    (``roots.marker_root_for``). A named marker is accepted only where this data root's
+    markers can be: its own folder, or the one ``marker_root_for`` gives it.
+    """
+
+    from app.services.isolation.roots import marker_root_for
+
+    legacy = data_root / "run-markers"
+    denied, allowed = payload.get("marker_denied"), payload.get("marker_allowed")
+    if denied is None and allowed is None:
+        return RunMarkers(legacy / f"{run_id}-d", legacy / f"{run_id}-a")
+    places = {legacy.resolve(), marker_root_for(data_root).resolve()}
+    named = (Path(str(denied)), Path(str(allowed)))
+    expected = (f"{run_id}-d", f"{run_id}-a")
+    for path, name in zip(named, expected, strict=True):
+        if path.name != name or path.parent.resolve() not in places:
+            raise SupervisionUnavailable(f"invalid isolation markers recorded for {run_id}")
+    return RunMarkers(*named)
+
+
 def recover_interrupted(data_root: Path) -> int:
     """Kill orphaned sandbox members before their workspaces can be reused."""
 
@@ -316,10 +341,7 @@ def recover_interrupted(data_root: Path) -> int:
             owner.start_usec,
         ) == (payload.get("owner_start_sec"), payload.get("owner_start_usec")):
             continue
-        markers = RunMarkers(
-            data_root / "run-markers" / f"{run_id}-d",
-            data_root / "run-markers" / f"{run_id}-a",
-        )
+        markers = _recorded_markers(data_root, run_id, payload)
         if not markers.denied.exists() or not markers.allowed.exists():
             raise SupervisionUnavailable(f"isolation markers missing for {run_id}")
         self_test(markers)

@@ -170,12 +170,20 @@ def recall_memory(arguments: dict, _context: ToolContext) -> str:
     items = (result or {}).get("results") or []
     if not items:
         return "(nothing relevant in memory)"
+    from app.services.memory.credentials import find
+
     lines = [
         f"- [{item.get('memory_type', 'memory')}] {item.get('title', '')}:"
         f" {item.get('snippet', '')}"
         for item in items
     ]
-    return "\n".join(lines)[:_LIMIT]
+    # A note kept before credentials were refused never reaches the agent's context.
+    kept = [line for line in lines if not find(line)]
+    if len(kept) < len(lines):
+        kept.append("(some remembered details were withheld)")
+    if not kept:
+        return "(nothing relevant in memory)"
+    return "\n".join(kept)[:_LIMIT]
 
 
 TOOLS = [

@@ -5,6 +5,7 @@ import sqlite3
 
 from app.services.context_memory import store
 from app.services.context_memory.redaction import redact
+from app.services.memory.credentials import withhold_value
 
 
 def _db() -> sqlite3.Connection:
@@ -115,14 +116,14 @@ def extract(scope_type: str, scope_id: str, include_events: bool = True) -> dict
                 pass
         events = store.list_events(scope_type, scope_id) if include_events else []
         return redact(
-            {
+            withhold_value({
                 "record_found": bool(record),
                 "lines": lines,
                 "files": files,
                 "tests": tests,
                 "checkpoints": checkpoints,
                 "events": events,
-            }
+            })
         )
     finally:
         conn.close()

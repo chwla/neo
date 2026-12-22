@@ -26,7 +26,8 @@ from app.models.memory import (
     MemoryUsageEvent,
 )
 from app.services.memory.contracts import MemoryLifecycleState, Sensitivity
-from app.services.memory.policy import classify_sensitivity
+from app.services.memory.credentials import material_flagged
+from app.services.memory.policy import keyword_sensitivity
 from app.services.memory.taxonomy import MemoryType
 
 _UUID_TEXT_PATTERN = re.compile(
@@ -163,7 +164,16 @@ class MemoryRepository:
         )
         material = _UUID_TEXT_PATTERN.sub("<uuid>", material)
         material = _DIGEST_TEXT_PATTERN.sub("<digest>", material)
-        if material and classify_sensitivity(material) is Sensitivity.PROHIBITED:
+        if material and keyword_sensitivity(material) is Sensitivity.PROHIBITED:
+            raise MemoryProhibitedContentError("prohibited_content_not_persisted")
+        # The same values read as what they hold (keys as words, JSON parsed): a credential
+        # or standing permission never reaches a durable write, whichever path brought it.
+        if material_flagged(
+            *(value for value in values if value is not None),
+            keys=False,
+            placeholder=False,
+            masks=((_UUID_TEXT_PATTERN, "<uuid>"), (_DIGEST_TEXT_PATTERN, "<digest>")),
+        ):
             raise MemoryProhibitedContentError("prohibited_content_not_persisted")
 
     @staticmethod

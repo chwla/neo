@@ -14,6 +14,7 @@ from uuid import UUID
 
 from app.models.memory import MemoryRecord
 from app.repositories.memory import MemoryRepository
+from app.services.memory import copies, credentials
 from app.services.memory.contracts import Sensitivity
 from app.services.memory.index_contracts import (
     DerivedMetricCode,
@@ -164,6 +165,14 @@ class CanonicalRecallService:
 
     def recall(self, query: RecallQuery) -> RecallResult:
         started = monotonic()
+        # A password, code or standing permission in what was just said is never searched
+        # for, embedded or logged: recall reads the rest of the message. That holds for one
+        # said earlier in the conversation too.
+        if query.text:
+            text = str(copies.text(credentials.for_search(query.text)))
+            text = text.replace(credentials.PLACEHOLDER, " ").strip()
+            if text != query.text.strip():
+                query = query.model_copy(update={"text": text})
         context = query.context
         gate = self._gate(context)
         if gate is not None:
@@ -582,6 +591,11 @@ class CanonicalRecallService:
             else:
                 display = (record.display_text or "").strip()
                 if not display:
+                    continue
+                # Kept before Neo refused credentials and standing permissions: never
+                # recalled into any prompt or tool, counted with the other withheld ones.
+                if credentials.find(display):
+                    filtered += 1
                     continue
             views.append(
                 CanonicalMemoryView(

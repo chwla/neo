@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import get_settings
+from app.services.memory import copies
 
 
 def _db_path() -> str:
@@ -83,6 +84,13 @@ def wait_for_events(seen: int, timeout: float) -> int:
         return _EVENT_COUNTER
 
 
+#: The log is also how a reply reaches the browser. What an event said and its row does not
+#: hold, for the readers in this process: far more than a page that is reopened replays.
+_SAID = copies.Originals(12_000)
+#: What an event says of the conversation, as opposed to how the turn is going.
+_TEXT_KEYS = ("content", "objective", "reply", "thinking")
+
+
 def _announce_event() -> None:
     global _EVENT_COUNTER
     with _NEW_EVENTS:
@@ -101,16 +109,27 @@ def append(
 ) -> int:
     """Append one event and return its sequence number.
 
+    What a reply says is kept by its message (and, while it is written, by its generation
+    row); here it only passes through, so the row does not hold it. A password typed into a
+    chat cannot stay behind in the log, recognised or not. An agent run has no such row:
+    its events are stored without the credentials found in them (``memory.copies``).
+
     A failure here must never take a turn down with it: the log is how the
     browser watches a run, not where the run's own state lives.  The generation
     row and the session row remain the durable record, so a lost event costs a
     reader one refresh rather than the work itself.
     """
 
+    said = payload or {}
+    if generation_id and not agent_session_id:
+        kept = _without_text(said)
+    else:
+        kept = copies.data(said)
     try:
         conn = _connect()
     except sqlite3.Error:
         return 0
+    created_at = _now_iso()
     try:
         cursor = conn.execute(
             "INSERT INTO chat_events"
@@ -123,17 +142,28 @@ def append(
                 agent_session_id,
                 message_id,
                 event_type,
-                json.dumps(payload or {}, default=str),
-                _now_iso(),
+                json.dumps(kept, default=str),
+                created_at,
             ),
         )
+        seq = int(cursor.lastrowid or 0)
+        if kept != said:
+            # Before the commit: a reader never finds the event without what it said.
+            _SAID.note((seq, created_at), json.loads(json.dumps(said, default=str)))
         conn.commit()
         _announce_event()
-        return int(cursor.lastrowid or 0)
+        return seq
     except sqlite3.Error:
         return 0
     finally:
         conn.close()
+
+
+def _without_text(payload: dict) -> dict:
+    return copies.data({
+        key: "" if key in _TEXT_KEYS and isinstance(value, str) else value
+        for key, value in payload.items()
+    })
 
 
 def _project(row: sqlite3.Row) -> dict:
@@ -156,7 +186,7 @@ def _project(row: sqlite3.Row) -> dict:
         "message_id": row["message_id"],
         "generation_id": row["generation_id"],
         "agent_session_id": row["agent_session_id"],
-        **_loads(row["payload_json"], {}),
+        **(_SAID.get((row["seq"], row["created_at"])) or _loads(row["payload_json"], {})),
     }
 
 

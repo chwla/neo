@@ -29,6 +29,7 @@ from app.services.llm_registry.engines import (
     runs_on_this_machine,
 )
 from app.services.llm_registry.providers import build_client
+from app.services.memory.outbound import for_remote
 from app.services.provider_runtime import memory_budget, pace, scheduler, store
 from app.services.provider_runtime.budget import (
     DEFAULT_CONTEXT_WINDOW,
@@ -114,6 +115,8 @@ def _sampling(metadata: dict[str, Any]) -> dict[str, float]:
     return {"temperature": min(2.0, max(0.0, float(value)))}
 
 
+#: What a request's reader is told of an answer while it is being written.
+_STREAMED = ("partial_response", "thinking")
 #: Usage fields a provider may report for one request.
 _USAGE_KEYS = (
     "prompt_tokens",
@@ -405,7 +408,19 @@ class ProviderRuntimeService:
         return store.list_health()
 
     def request(self, request_id: str) -> dict | None:
-        return store.get_request(request_id)
+        """The request as its caller sees it: with the answer so far, which its row does
+        not hold."""
+        request = store.get_request(request_id)
+        for key in _STREAMED:
+            said = store.live.get((request_id, key))
+            if request is not None and said:
+                request["metadata"] = {**(request.get("metadata") or {}), key: said}
+        return request
+
+    def release(self, request_id: str) -> None:
+        """Its reader has the whole answer; nothing keeps it any longer."""
+        for key in _STREAMED:
+            store.live.forget((request_id, key))
 
     def requests(self, limit: int = 100) -> list[dict]:
         return store.list_requests(limit)
@@ -656,6 +671,9 @@ class ProviderRuntimeService:
                 served["cloud"] = (
                     f"{model.get('display_name') or model['model_name']} ({provider['name']})"
                 )
+            # Memory sent to a model elsewhere is checked once more: no sensitive memory and
+            # nothing holding a password, code or standing permission leaves this computer.
+            sent = messages if runs_on_this_machine(provider, model) else for_remote(messages)
             # What has already reached the person in this attempt; read in the handler below.
             partial = ""
             num_ctx = needed_ctx = 0
@@ -700,7 +718,7 @@ class ProviderRuntimeService:
                     finish_reason: str | None = None
                     store.update_request(request["id"], status="streaming", metadata=safe_metadata)
                     for event in client.chat_stream(
-                        messages, **_stream_options(client, max_tokens, metadata, cancelled)
+                        sent, **_stream_options(client, max_tokens, metadata, cancelled)
                     ):
                         if cancelled and cancelled.is_set():
                             return finish_cancelled(partial)
@@ -728,7 +746,7 @@ class ProviderRuntimeService:
                     )
                 else:
                     result = _chat(
-                        client, messages, max_tokens, tools, metadata, json_schema, call_stop
+                        client, sent, max_tokens, tools, metadata, json_schema, call_stop
                     )
                     result_content = result.content
                     tool_calls = result.tool_calls
@@ -823,7 +841,7 @@ class ProviderRuntimeService:
                             disable_thinking=self.disable_thinking,
                         )
                         result = _chat(
-                            client, messages, max_tokens, tools, metadata, json_schema, call_stop
+                            client, sent, max_tokens, tools, metadata, json_schema, call_stop
                         )
                         _observe(provider, model, _result_usage(result))
                         return self._finish(
@@ -883,17 +901,11 @@ class ProviderRuntimeService:
         )
 
     def _partial(self, request_id: str, partial: str) -> None:
-        current = store.get_request(request_id) or {}
-        metadata = current.get("metadata") or {}
-        metadata["partial_response"] = safe_stream_text(partial)
-        store.update_request(request_id, metadata=metadata)
+        store.live.note((request_id, "partial_response"), safe_stream_text(partial))
         notify(request_id)
 
     def _thinking(self, request_id: str, thinking: str) -> None:
-        current = store.get_request(request_id) or {}
-        metadata = current.get("metadata") or {}
-        metadata["thinking"] = safe_stream_text(thinking)
-        store.update_request(request_id, metadata=metadata)
+        store.live.note((request_id, "thinking"), safe_stream_text(thinking))
         notify(request_id)
 
     def _finish(
@@ -920,13 +932,13 @@ class ProviderRuntimeService:
         forget_loaded_models()
         metadata = (store.get_request(request_id) or {}).get("metadata") or {}
         if partial is not None:
-            metadata["partial_response"] = partial
+            store.live.note((request_id, "partial_response"), partial)
         if detail:
             # The provider's own words, kept for whoever debugs the failure. ``message``
             # is the only field a caller may show, so this never travels with it.
             metadata["error_detail"] = detail
         if thinking:
-            metadata["thinking"] = safe_stream_text(thinking)
+            store.live.note((request_id, "thinking"), safe_stream_text(thinking))
         if finish_reason:
             metadata["finish_reason"] = finish_reason
         if route.get("cloud"):

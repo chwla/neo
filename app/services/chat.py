@@ -1249,7 +1249,7 @@ class NeoChatService:
             "user",
             prompt,
             metadata={
-                "search_intent": search_intent.model_dump(mode="json"),
+                "search_intent": search_intent.notes(),
                 # Recorded on the turn so a reloaded transcript still shows the
                 # images the user attached, rather than a message that reads as
                 # if they had sent nothing.
@@ -1428,7 +1428,7 @@ class NeoChatService:
             self.db.commit()
             self.last_web_debug = {
                 "web_search_needed": False,
-                "structured_intent": search_intent.model_dump(mode="json"),
+                "structured_intent": search_intent.notes(),
             }
             return reply
         if gallery is None and search_intent.kind in {
@@ -1461,7 +1461,7 @@ class NeoChatService:
                 route_name="memory",
                 finish_reason="stop",
                 duration_ms=self._turn_duration_ms(),
-                metadata={"search_intent": search_intent.model_dump(mode="json")},
+                metadata={"search_intent": search_intent.notes()},
             )
             self.db.commit()
             self.last_web_debug = self._web_debug(
@@ -1487,7 +1487,7 @@ class NeoChatService:
                 finish_reason="evidence_unavailable",
                 duration_ms=self._turn_duration_ms(),
                 metadata={
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                     "web_debug": self.last_web_debug,
                 },
             )
@@ -1513,7 +1513,7 @@ class NeoChatService:
                 finish_reason="stop",
                 duration_ms=self._turn_duration_ms(),
                 metadata={
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                     "web_debug": self.last_web_debug,
                 },
             )
@@ -1666,7 +1666,7 @@ class NeoChatService:
             finish_reason=finish_reason,
             trace_id=trace_id,
             metadata={
-                "search_intent": search_intent.model_dump(mode="json"),
+                "search_intent": search_intent.notes(),
                 "memory_extraction": memory_extraction,
                 "web_debug": self._web_debug(
                     web_context,
@@ -1832,7 +1832,7 @@ class NeoChatService:
                 "user",
                 prompt,
                 metadata={
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                     **({"image_ids": self._pending_image_ids} if self._pending_image_ids else {}),
                 },
             )
@@ -1855,7 +1855,7 @@ class NeoChatService:
                     source_metadata = {}
                 if not isinstance(source_metadata, dict):
                     source_metadata = {}
-                source_metadata["search_intent"] = search_intent.model_dump(mode="json")
+                source_metadata["search_intent"] = search_intent.notes()
                 if generation_id is not None:
                     source_metadata["generation_id"] = generation_id
                 source_message.metadata_json = json.dumps(source_metadata, sort_keys=True)
@@ -2140,7 +2140,7 @@ class NeoChatService:
             self.db.refresh(assistant)
             self.last_web_debug = {
                 "web_search_needed": False,
-                "structured_intent": search_intent.model_dump(mode="json"),
+                "structured_intent": search_intent.notes(),
             }
             yield {"type": "chunk", "content": reply}
             yield {
@@ -2182,7 +2182,7 @@ class NeoChatService:
                 "finish_reason": "stop",
                 "duration_ms": 0,
                 "metadata": {
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                 },
             }
             assistant = persist_assistant(
@@ -2224,7 +2224,7 @@ class NeoChatService:
                 "finish_reason": "evidence_unavailable",
                 "duration_ms": int((time.perf_counter() - web_started) * 1000),
                 "metadata": {
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                     "web_debug": self.last_web_debug,
                     "timings": self._timings_snapshot(search_intent),
                 },
@@ -2266,7 +2266,7 @@ class NeoChatService:
                 "finish_reason": "stop",
                 "duration_ms": int((time.perf_counter() - web_started) * 1000),
                 "metadata": {
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                     "web_debug": self.last_web_debug,
                     "timings": self._timings_snapshot(search_intent),
                 },
@@ -2377,7 +2377,7 @@ class NeoChatService:
                 "finish_reason": "provider_error",
                 "duration_ms": int((time.perf_counter() - web_started) * 1000),
                 "metadata": {
-                    "search_intent": search_intent.model_dump(mode="json"),
+                    "search_intent": search_intent.notes(),
                     "fallback": True,
                     "web_debug": self.last_web_debug,
                 },
@@ -2577,7 +2577,7 @@ class NeoChatService:
             finish_reason=final_metadata.get("finish_reason"),
             trace_id=final_metadata.get("provider_request_id"),
             metadata={
-                "search_intent": search_intent.model_dump(mode="json"),
+                "search_intent": search_intent.notes(),
                 "memory_extraction": memory_extraction,
                 "web_debug": self._web_debug(
                     web_context,
@@ -3417,6 +3417,14 @@ class NeoChatService:
             forgotten = sum(outcome in _MEMORY_FORGET_OUTCOMES for outcome in outcomes) + getattr(
                 self, "_foreground_forgotten", 0
             )
+            diagnostic = getattr(result, "diagnostic", None)
+            codes = tuple(getattr(diagnostic, "reason_codes", ()) or ())
+            # Refused whole: only credentials and permissions are prohibited outright.
+            withheld = any(
+                str(code).endswith("_withheld")
+                or code == "prohibited_source_rejected_before_model"
+                for code in codes
+            )
             if new and not any(item in {"created", "restored"} for item in outcomes):
                 notice = "updated"
             elif new or saved and wants_saving:
@@ -3425,6 +3433,14 @@ class NeoChatService:
                 notice = "removed"
             else:
                 notice = "not_saved" if wants_saving else None
+            # Honest about what memory left out: a password, code or standing permission is
+            # never kept, even when asked; say so rather than "saved" or a bare "not saved".
+            if withheld and notice == "not_saved":
+                notice = "not_saved_secret"
+            elif withheld and notice in {"saved", "updated"}:
+                notice = "saved_withheld"
+            elif withheld and notice is None and wants_saving:
+                notice = "not_saved_secret"
             metadata["memory_extraction"] = {
                 "status": "completed",
                 **({"notice": notice} if notice else {}),
@@ -3725,7 +3741,7 @@ class NeoChatService:
             metadata = {}
         if not isinstance(metadata, dict):
             metadata = {}
-        metadata["search_intent"] = intent.model_dump(mode="json")
+        metadata["search_intent"] = intent.notes()
         message.metadata_json = json.dumps(metadata, sort_keys=True)
         self.db.commit()
 
@@ -3913,7 +3929,9 @@ class NeoChatService:
             if message.metadata_json:
                 try:
                     payload = json.loads(message.metadata_json)
-                    return ResolvedSearchIntent.model_validate(payload["search_intent"])
+                    return ResolvedSearchIntent.from_notes(
+                        payload["search_intent"], message.content
+                    )
                 except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                     pass
             # Backward compatibility for the most recent turn created before
@@ -3943,7 +3961,7 @@ class NeoChatService:
                 "route_name": "connector",
                 "finish_reason": "unsupported",
                 "duration_ms": int((time.perf_counter() - started) * 1000),
-                "metadata": {"search_intent": intent.model_dump(mode="json")},
+                "metadata": {"search_intent": intent.notes()},
             }
         if intent.kind == SearchIntentKind.WEATHER and not intent.location:
             # The one parameter a weather lookup cannot do without: ask for it
@@ -3954,7 +3972,7 @@ class NeoChatService:
                 "route_name": "weather",
                 "finish_reason": "needs_parameter",
                 "duration_ms": int((time.perf_counter() - started) * 1000),
-                "metadata": {"search_intent": intent.model_dump(mode="json")},
+                "metadata": {"search_intent": intent.notes()},
             }
         if intent.kind == SearchIntentKind.LOCAL_DATETIME:
             result = local_datetime_answer(
@@ -3974,7 +3992,7 @@ class NeoChatService:
                     "timezone": result.timezone,
                     "locale": result.locale,
                     "used_web": False,
-                    "search_intent": intent.model_dump(mode="json"),
+                    "search_intent": intent.notes(),
                 },
             }
 
@@ -4003,7 +4021,7 @@ class NeoChatService:
                     "metadata": {
                         "source_label": quote.source_label_json,
                         "quote": quote.model_dump(mode="json"),
-                        "search_intent": intent.model_dump(mode="json"),
+                        "search_intent": intent.notes(),
                     },
                 }
 
@@ -4058,7 +4076,7 @@ class NeoChatService:
                     "metadata": {
                         "source_label": report.source_label_json,
                         "weather": report.model_dump(mode="json"),
-                        "search_intent": intent.model_dump(mode="json"),
+                        "search_intent": intent.notes(),
                     },
                 }
         except LiveDataError as exc:
@@ -4074,7 +4092,7 @@ class NeoChatService:
                 "finish_reason": "provider_error",
                 "duration_ms": int((time.perf_counter() - started) * 1000),
                 "metadata": {
-                    "search_intent": intent.model_dump(mode="json"),
+                    "search_intent": intent.notes(),
                     "error": str(exc),
                 },
             }

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -45,6 +45,22 @@ class ResolvedSearchIntent(BaseModel):
     #: "weather", "currency", "time", "release_date", "greeting" or "follow_up".
     #: Recorded for diagnostics and benchmarks; ``kind`` still drives dispatch.
     route: str | None = None
+
+    def notes(self) -> dict[str, Any]:
+        """What the messages of a turn keep of this. The question is not repeated: it is
+        the message itself, and what was asked of the web is there only where it differs."""
+
+        kept = self.model_dump(mode="json")
+        asked = kept.pop("original_query")
+        if " ".join(self.resolved_query.split()) == " ".join(asked.split()):
+            del kept["resolved_query"]
+        return kept
+
+    @classmethod
+    def from_notes(cls, kept: dict[str, Any], asked: str) -> ResolvedSearchIntent:
+        """The same back, given the message they belong to."""
+
+        return cls.model_validate({"original_query": asked, "resolved_query": asked, **kept})
 
     @property
     def needs_external_data(self) -> bool:

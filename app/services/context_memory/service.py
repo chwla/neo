@@ -5,6 +5,7 @@ from app.services.context_memory.redaction import redact
 from app.services.context_memory.summarizer import summarize
 from app.services.context_memory.token_budget import compression
 from app.services.context_memory.types import CompactRequest, ContextEventCreate
+from app.services.memory.credentials import withhold_value
 
 VALID_SCOPES = {"chat", "agent_run", "coding_run", "task", "project", "repo_workspace", "workspace"}
 
@@ -22,7 +23,7 @@ class ContextMemoryService:
             scope_type,
             scope_id,
             request.event_type,
-            redact(request.content),
+            redact(withhold_value(request.content)),
             request.event_ref_id,
             request.importance,
         )

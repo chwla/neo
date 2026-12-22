@@ -205,20 +205,29 @@ class QuickLatencyChecks(unittest.TestCase):
         events.close()
         client.runtime.cancel_stream.assert_called_once_with("stop")
 
-    def test_partial_wakes_reader_only_after_persistence(self):
+    def test_partial_wakes_reader_only_once_it_can_be_read(self):
         runtime = ProviderRuntimeService(initialize=False)
-        actions = []
+        service = "app.services.provider_runtime.service"
+        read = []
         with (
-            patch("app.services.provider_runtime.service.store") as store,
+            patch(f"{service}.store.get_request", side_effect=lambda _: {"metadata": {}}),
+            patch(f"{service}.store.update_request") as written,
             patch(
-                "app.services.provider_runtime.service.notify",
-                side_effect=lambda _: actions.append("wake"),
+                f"{service}.notify",
+                side_effect=lambda identifier: read.append(runtime.request(identifier)["metadata"]),
             ),
         ):
-            store.get_request.return_value = {"metadata": {}}
-            store.update_request.side_effect = lambda *a, **k: actions.append("persist")
             runtime._partial("request", "hello")
-        self.assertEqual(actions, ["persist", "wake"])
+            runtime._thinking("request", "hm")
+            runtime.release("request")
+            after = runtime.request("request")["metadata"]
+        self.assertEqual(
+            read,
+            [{"partial_response": "hello"}, {"partial_response": "hello", "thinking": "hm"}],
+        )
+        # What was said is for its reader only: the log of model calls never holds it.
+        written.assert_not_called()
+        self.assertEqual(after, {})
 
 
 if __name__ == "__main__":

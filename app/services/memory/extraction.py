@@ -1579,6 +1579,23 @@ def probe_ollama_provider(
         base_payload,
         timeout_seconds=warmup_timeout_seconds,
     )
+    if not warmup_success and failure_code == "empty_model_content":
+        # A reasoning model served by Ollama thinks first unless told not to, and can spend
+        # the whole probe budget doing so: the reply then carries no content at all, the probe
+        # is inconclusive, and extraction stays on its fallback, which never turns thinking off.
+        # Ask once more with thinking off. If that answers, every later probe carries the same
+        # field, and so does every extraction request (``think_field_supported``). An Ollama
+        # that rejects the field keeps the original result.
+        thinking_off = {**base_payload, "think": False}
+        retried, _retry_code, _retry_message, retry_latency = _probe_chat(
+            provider,
+            thinking_off,
+            timeout_seconds=warmup_timeout_seconds,
+        )
+        warmup_latency += retry_latency
+        if retried:
+            base_payload = thinking_off
+            warmup_success, failure_code, failure_message = True, None, None
     if not warmup_success:
         return OllamaProbeResult(
             provider_reachable=True,

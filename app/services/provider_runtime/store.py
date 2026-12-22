@@ -10,6 +10,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import get_settings
+from app.services.memory import copies
+
+#: The answers being streamed now, for their readers in this process. A request's row says
+#: how the call went, never what was answered: that belongs to whoever asked.
+live = copies.Originals(256)
 
 
 def now() -> str:
@@ -73,9 +78,9 @@ def create_request(value: dict) -> dict:
         "fallback_chain_json": json.dumps(value.get("fallback_chain") or []),
         "latency_ms": value.get("latency_ms"),
         "error_category": value.get("error_category"),
-        "error_message": value.get("error_message"),
+        "error_message": copies.text(value.get("error_message")),
         "redaction_summary_json": json.dumps(value.get("redaction_summary") or {}),
-        "metadata_json": json.dumps(value.get("metadata") or {}),
+        "metadata_json": json.dumps(copies.data(value.get("metadata") or {})),
         "created_at": now(),
         "completed_at": value.get("completed_at"),
     }
@@ -105,6 +110,10 @@ def get_request(request_id: str) -> dict | None:
 
 def update_request(request_id: str, **fields: Any) -> dict | None:
     json_fields = {"provider_usage", "fallback_chain", "redaction_summary", "metadata"}
+    if "metadata" in fields:
+        fields["metadata"] = copies.data(fields["metadata"])
+    if "error_message" in fields:
+        fields["error_message"] = copies.text(fields["error_message"])
     values = {
         f"{k}_json" if k in json_fields else k: json.dumps(v) if k in json_fields else v
         for k, v in fields.items()
