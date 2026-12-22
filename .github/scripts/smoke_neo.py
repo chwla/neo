@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+
+
+class LocalServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer also asks DNS for the address's name, which can take over half a minute on
+        # GitHub's Macs and which nothing here uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class OllamaStub(BaseHTTPRequestHandler):
@@ -313,7 +322,7 @@ def smoke(directory: Path, model_port: int) -> None:
 if __name__ == "__main__":
     # macOS defaults to /var, a system location Neo intentionally will not attach.
     with tempfile.TemporaryDirectory(prefix="neo-smoke-", dir=Path.cwd()) as scratch:
-        with ThreadingHTTPServer(("127.0.0.1", 0), OllamaStub) as model:
+        with LocalServer(("127.0.0.1", 0), OllamaStub) as model:
             thread = threading.Thread(target=model.serve_forever, daemon=True)
             thread.start()
             try:

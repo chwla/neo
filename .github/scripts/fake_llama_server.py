@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import signal
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -156,8 +157,15 @@ def main(argv: list[str]) -> int:
                 event({"choices": [], "usage": usage, "timings": timings})
             event("[DONE]")
 
-    server = ThreadingHTTPServer((_arg(argv, "--host", "127.0.0.1"),
-                                  int(_arg(argv, "--port", "8080"))), Handler)
+    class Server(ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            # HTTPServer also asks DNS for the address's name, which nothing here uses and
+            # which can take longer than an engine may take to start (GitHub's Macs).
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = Server((_arg(argv, "--host", "127.0.0.1"), int(_arg(argv, "--port", "8080"))),
+                    Handler)
     print(f"srv  server_on_li: listening on port {server.server_port}", file=sys.stderr,
           flush=True)
 
