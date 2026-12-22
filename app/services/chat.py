@@ -3819,16 +3819,14 @@ class NeoChatService:
     def _web_query_for(self, prompt: str, intent: ResolvedSearchIntent) -> tuple[str, str | None]:
         """The text to search and the planning hint, for a turn that searches.
 
-        A router decision and an explicit command search only this turn's user
-        text. Stored history has no outbound search grant.
+        Every turn searches only its own user text, without a hint. The router saw
+        stored history and may encode it in its suggested query, and stored history
+        has no outbound search grant. An explicit command's resolved query only
+        repeats or rewords the message, and the search gate refuses any search that
+        carries a hint, so giving it would block every explicit web search.
         """
 
-        if intent.decision_source == "model":
-            # The router saw stored history and may encode it in its suggested
-            # query. Search from this turn's user text alone until the stored
-            # sources have an exact outbound approval.
-            return prompt, None
-        return prompt, intent.resolved_query
+        return prompt, None
 
     def _answer_reasons(self, intent: ResolvedSearchIntent | None) -> bool:
         """High reasons on every substantive answer; a greeting needs none."""
