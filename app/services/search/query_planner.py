@@ -28,6 +28,7 @@ from app.services.current_time import today_for_prompt
 from app.services.disclosure import Label, content_hash, label_of, public, to_json
 from app.services.llm import LLMMessage
 from app.services.search.long_input import decision_text, is_long, likely_request
+from app.services.search.query_guard import QueryGuard
 
 if TYPE_CHECKING:
     from app.services.llm import LLMClient
@@ -402,6 +403,7 @@ class QueryPlanner:
         hint: str | None = None,
         user_text: str | None = None,
         source_label: Label | None = None,
+        guard: QueryGuard | None = None,
     ) -> SearchPlan:
         """Plan ``query``.
 
@@ -411,6 +413,8 @@ class QueryPlanner:
         ``user_text`` is the user's own message when ``query`` is a rewrite of it
         (the router's standalone query): the planner sees both, so a name or
         phrase the rewrite dropped is not lost.
+        ``guard`` is the caller's, made from these same texts, so that they are not
+        read twice; without one they are checked here.
         """
         # subject_terms is deliberately left empty on the fallback path: it is a
         # narrow claim ("these 1-3 nouns are the topic") that only the model is in
@@ -421,6 +425,10 @@ class QueryPlanner:
             source="fallback",
         )
         if llm is None or not query.strip():
+            return fallback
+        # The model may be a hosted one. The searches in ``core`` stop before this; the
+        # check is repeated here so that no other caller can hand it a credential.
+        if (guard or QueryGuard(query, hint, user_text)).sensitive:
             return fallback
 
         source_label = label_of(source_label)
@@ -598,8 +606,9 @@ def plan_query(
     hint: str | None = None,
     user_text: str | None = None,
     source_label: Label | None = None,
+    guard: QueryGuard | None = None,
 ) -> SearchPlan:
     """Plan ``query`` using the process-wide planner (and its cache)."""
     return _PLANNER.plan(
-        query, llm=llm, hint=hint, user_text=user_text, source_label=source_label,
+        query, llm=llm, hint=hint, user_text=user_text, source_label=source_label, guard=guard,
     )

@@ -28,7 +28,17 @@ from app.services.search.content import (
     untrusted_context_message,
 )
 from app.services.search.intent import CHANGE_QUESTION, resolve_search_intent
-from app.services.search.providers import ProviderRegistry, WebSearchProvider
+from app.services.search.providers import (
+    ProviderRegistry,
+    WebSearchProvider,
+    blocked_response,
+)
+from app.services.search.query_guard import (
+    PRIVACY_BLOCK,
+    PRIVACY_BLOCK_MESSAGE,
+    WITHHELD,
+    QueryGuard,
+)
 from app.services.search.query_planner import (
     SearchPlan,
     fallback_provider_query,
@@ -132,19 +142,30 @@ class WebSearchService:
         if hint:
             source = join(source, Label.unknown("unlabelled_search_hint"))
         if self._uses_custom_dependencies:
+            guard = QueryGuard(query, hint)
             if not self.settings.web_search_enabled:
                 return WebSearchResponse(
-                    query=query,
+                    query=guard.shown(query),
                     provider="disabled",
                     error="Web search is disabled in this runtime.",
                 )
-            plan = plan_query(query, llm=self.llm, hint=hint, source_label=source)
-            rewritten_query = plan.provider_query
             limit = min(max_results or self.settings.web_search_max_results, 10)
             provider = self.provider
+            plan = (
+                None
+                if guard.sensitive
+                else plan_query(query, llm=self.llm, hint=hint, source_label=source, guard=guard)
+            )
+            # Checked here too: an injected provider need not be a WebSearchProvider.
+            if plan is None or guard.refuses(plan.provider_query):
+                blocked = blocked_response(provider.name)
+                blocked.source_label_json = to_json(source)
+                return blocked
+            rewritten_query = plan.provider_query
             if isinstance(provider, WebSearchProvider):
                 provider = copy.copy(provider)
                 provider.source_label = source
+                provider.query_guard = guard
             try:
                 response = provider.search(
                     rewritten_query, limit, _plan_time_filter(plan, query, None)
@@ -191,13 +212,22 @@ class WebSearchService:
         result = self._build_context_inner(
             value, hint=hint, options=options, user_text=user_text, source_label=source,
         )
-        return result.model_copy(update={"source_label_json": to_json(source)})
+        update: dict[str, object] = {"source_label_json": to_json(source)}
+        search = result.search
+        if search is not None and search.blocked:
+            update["query"] = WITHHELD
+        elif search is not None and search.query == WITHHELD:
+            # Search is off, so the turn is still answered. Empty makes chat use the user's
+            # own message, where a placeholder would be read as what was looked up.
+            update["query"] = ""
+        return result.model_copy(update=update)
 
     def build_context(self, query: str, *, hint: str | None = None) -> WebContext:
         value = query.value if isinstance(query, Labeled) else query
         decision = self.should_search(value)
         if not decision.needed:
-            return WebContext(query=value, needed=False, warning=decision.reason)
+            shown = QueryGuard(value, hint).shown(value)
+            return WebContext(query=shown, needed=False, warning=decision.reason)
         return self.build_context_forced(query, hint=hint)
 
     def _build_context_inner(
@@ -211,7 +241,7 @@ class WebSearchService:
     ) -> WebContext:
         if self._uses_custom_dependencies:
             return self._build_context_with_dependencies(
-                query, hint=hint, source_label=source_label,
+                query, hint=hint, user_text=user_text, source_label=source_label,
             )
 
         # time_filter is deliberately left unset: the planner decides the window,
@@ -235,7 +265,8 @@ class WebSearchService:
             user_text=user_text,
         )
         search = WebSearchResponse(
-            query=query,
+            # The result's copy, which is withheld where the text was refused.
+            query=result.query,
             provider=result.provider_used,
             results=result.raw_results,
             error=result.errors[0] if result.errors else None,
@@ -249,6 +280,7 @@ class WebSearchService:
                 for item in result.debug.get("provider_attempts", [])
                 if isinstance(item, dict)
             ],
+            blocked=result.blocked,
         )
         answer_mode = result.answer_mode or _answer_mode(query)
         warning = None
@@ -288,15 +320,24 @@ class WebSearchService:
         return provider_query(query, llm=self.llm, hint=hint)
 
     def _build_context_with_dependencies(
-        self, query: str, *, hint: str | None = None, source_label: Label | None = None,
+        self, query: str, *, hint: str | None = None, user_text: str | None = None,
+        source_label: Label | None = None,
     ) -> WebContext:
-        search = self.search(
-            Labeled(query, label_of(source_label)), self.settings.web_search_max_results, hint=hint,
-        )
+        guard = QueryGuard(query, user_text, hint)
+        if self.settings.web_search_enabled and guard.sensitive:
+            # ``search`` is not told the user's own message, so it is judged here.
+            search = blocked_response(self.provider.name)
+        else:
+            search = self.search(
+                Labeled(query, label_of(source_label)), self.settings.web_search_max_results,
+                hint=hint,
+            )
         if search.error or not search.results:
             return WebContext(query=query, needed=True, search=search, warning=search.error)
 
-        plan = plan_query(query, llm=self.llm, hint=hint, source_label=source_label)
+        plan = plan_query(
+            query, llm=self.llm, hint=hint, source_label=source_label, guard=guard,
+        )
         answer_mode = _plan_answer_mode(plan, query)
         profile = build_relevance_profile(
             query,
@@ -391,21 +432,51 @@ def _comprehensive_web_search(
     max_pages = min(
         opts.max_pages if opts.max_pages is not None else settings.web_fetch_max_pages, 5
     )
+    own_words = user_text if user_text and user_text.strip() != query.strip() else None
+    guard = QueryGuard(query, own_words, hint)
     # Checked before planning: a disabled search must not pay for a model call,
     # and "disabled" is the default configuration.
     if not settings.web_search_enabled:
         return ComprehensiveSearchResult(
-            query=query,
+            query=guard.shown(query),
             provider_used="disabled",
-            rewritten_query=fallback_provider_query(query),
+            rewritten_query=guard.shown(fallback_provider_query(query)),
             answer_mode=_answer_mode(query),
             errors=["Web search is disabled in this runtime."],
         )
 
-    own_words = user_text if user_text and user_text.strip() != query.strip() else None
     plan_started = time.perf_counter()
-    plan = plan_query(query, llm=llm, hint=hint, user_text=own_words, source_label=source_label)
+    # The planner may be a hosted model and is given all three texts, so a credential in any
+    # of them ends the search here, before it is asked.
+    plan = (
+        None
+        if guard.sensitive
+        else plan_query(
+            query, llm=llm, hint=hint, user_text=own_words, source_label=source_label,
+            guard=guard,
+        )
+    )
     plan_ms = int((time.perf_counter() - plan_started) * 1000)
+    # Every provider below checks each query it is given. Asked once here as well, because a
+    # refused query is refused by all of them: that is one answer, not a chain of failures.
+    if plan is None or guard.refuses(plan.provider_query):
+        return ComprehensiveSearchResult(
+            query=WITHHELD,
+            provider_used="none",
+            rewritten_query=WITHHELD,
+            errors=[PRIVACY_BLOCK_MESSAGE],
+            debug={
+                "provider_attempts": [
+                    {
+                        "provider": "none",
+                        "status": "privacy_blocked",
+                        "duration_ms": 0,
+                        "rejection_reason": "likely_credential_in_query",
+                    }
+                ]
+            },
+            blocked=PRIVACY_BLOCK,
+        )
     rewritten_query = plan.provider_query
     answer_mode = _plan_answer_mode(plan, query)
     time_filter = _plan_time_filter(plan, query, opts.time_filter)
@@ -431,7 +502,8 @@ def _comprehensive_web_search(
     last_raw_results: list[SearchResult] = []
     last_ranked_results: list[SearchResult] = []
     providers = _skip_unreachable(
-        list(ProviderRegistry(source_label=source_label).chain()), provider_attempts,
+        list(ProviderRegistry(source_label=source_label, query_guard=guard).chain()),
+        provider_attempts,
     )
     retry_scheduled = False
     attempt_counts: dict[str, int] = {}
@@ -529,7 +601,7 @@ def _comprehensive_web_search(
                 raw_results.extend(retry.results if retry is not None else [])
             queries.append(
                 {
-                    "query": retry_query,
+                    "query": guard.shown(retry_query),
                     "low_yield": True,
                     "results": len(retry.results) if retry is not None else 0,
                     "relevant": len(retry_relevant),
@@ -563,7 +635,7 @@ def _comprehensive_web_search(
                 raw_results.extend(second.results if second is not None else [])
             queries.append(
                 {
-                    "query": plan.secondary_query,
+                    "query": guard.shown(plan.secondary_query),
                     "results": len(second.results) if second is not None else 0,
                     "relevant": len(second_relevant),
                     "added": len(added),
@@ -574,7 +646,7 @@ def _comprehensive_web_search(
                 }
             )
         elif plan.secondary_query:
-            queries.append({"query": plan.secondary_query, "skipped": why})
+            queries.append({"query": guard.shown(plan.secondary_query), "skipped": why})
         ranked_results = relevant[:max_results]
         last_ranked_results = ranked_results
         if not ranked_results:
@@ -1077,6 +1149,9 @@ def _readable_copy(
     except Exception as exc:  # a failed extra search leaves the evidence as it was
         record.update({"result": "search_failed", "error": str(exc)[:200]})
         return record, [], []
+    if response is not None and response.blocked:
+        record.update({"result": "privacy_blocked", "query": WITHHELD})
+        return record, [], []
     blocked_site = host_group(urlparse(best.url).hostname or "")
     tried = {str(item["url"]) for item in outcomes}
     fresh = [
@@ -1180,17 +1255,25 @@ def _run_provider_chain(
     source_label: Label | None = None,
 ) -> WebSearchResponse:
     settings = get_settings()
-    registry = ProviderRegistry(source_label=source_label)
-    rewritten_query = provider_query(query, llm=llm, hint=hint, source_label=source_label)
+    guard = QueryGuard(query, hint)
+    registry = ProviderRegistry(source_label=source_label, query_guard=guard)
     limit = min(options.max_results or settings.web_search_max_results, 10)
     attempted: dict[str, str] = {}
     provider_attempts: list[dict[str, object]] = []
+    # Both before planning, which may call a hosted model.
     if not settings.web_search_enabled:
         return WebSearchResponse(
-            query=query,
+            query=guard.shown(query),
             provider="disabled",
             error="Web search is disabled in this runtime.",
         )
+    if guard.sensitive:
+        return blocked_response("none")
+    rewritten_query = plan_query(
+        query, llm=llm, hint=hint, source_label=source_label, guard=guard,
+    ).provider_query
+    if guard.refuses(rewritten_query):
+        return blocked_response("none")
     for provider in registry.chain():
         provider_started = time.perf_counter()
         response = provider.search(rewritten_query, limit, options.time_filter)

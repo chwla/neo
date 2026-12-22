@@ -1610,6 +1610,8 @@ class NeoChatService:
                     reply = _EMPTY_ANSWER_REPLY
                 if recovery.get("result") == "search_failed":
                     reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
+                elif recovery.get("result") == "search_blocked":
+                    reply = f"{reply.rstrip()}\n\n{_SEARCH_BLOCKED_REPLY}"
                 recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
                 self._timings["recovery"] = recovery
             reply = self._with_image_note(reply)
@@ -2487,7 +2489,9 @@ class NeoChatService:
                     recovery["result"] = "direct"
                     recovery_messages = None
                 elif self._web_failure_reply(recovered_context) is not None:
-                    recovery["result"] = "search_failed"
+                    recovery["result"] = (
+                        "search_blocked" if _search_blocked(recovered_context) else "search_failed"
+                    )
                     recovery_messages = None
                 else:
                     recovery_messages = self.build_messages(
@@ -2541,6 +2545,8 @@ class NeoChatService:
                 reply = _EMPTY_ANSWER_REPLY
             if recovery.get("result") == "search_failed":
                 reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
+            elif recovery.get("result") == "search_blocked":
+                reply = f"{reply.rstrip()}\n\n{_SEARCH_BLOCKED_REPLY}"
             recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
             self._timings["recovery"] = recovery
             self._routing_diagnostic(
@@ -4351,6 +4357,8 @@ class NeoChatService:
             return None
         if web_context.citations:
             return None
+        if _search_blocked(web_context):
+            return _SEARCH_BLOCKED_REPLY
         if "disabled" in (web_context.warning or "").lower():
             return "I can't check that online right now because web search is turned off."
         return "I searched the web, but couldn't find enough reliable information to answer that."
@@ -4362,6 +4370,7 @@ class NeoChatService:
             web_context is not None
             and web_context.needed
             and self.settings.web_search_enabled
+            and not _search_blocked(web_context)
             and "disabled" not in (web_context.warning or "").lower()
         ):
             return "web_search"
@@ -4757,7 +4766,8 @@ class NeoChatService:
                     "recovery": {"action": "search", "result": "direct"},
                 }
             if self._web_failure_reply(web_context) is not None:
-                return {"reply": None, "recovery": {"action": "search", "result": "search_failed"}}
+                failed = "search_blocked" if _search_blocked(web_context) else "search_failed"
+                return {"reply": None, "recovery": {"action": "search", "result": failed}}
             recovery_messages = self.build_messages(
                 prompt,
                 history,
@@ -4908,7 +4918,8 @@ class NeoChatService:
             if search is not None
             else self.web_search.provider.name,
             "web_provider_query": search.provider_query if search is not None else None,
-            "web_search_called": search is not None,
+            "web_search_called": search is not None and not search.blocked,
+            "web_search_blocked": search.blocked if search is not None else None,
             "web_decision_warning": web_context.warning if web_context is not None else None,
             "web_results_count": len(search.results) if search is not None else 0,
             "web_provider_attempts": search.provider_attempts if search is not None else [],
@@ -5175,10 +5186,11 @@ class NeoChatService:
         A single current fact -- a figure, a date, a version -- cannot be answered
         honestly without sources, so it keeps the plain "could not find" reply.
         Anything else is answered from general knowledge, after saying that
-        current information could not be verified.
+        current information could not be verified. A search refused for its text is
+        said to be that, not answered around.
         """
 
-        return web_context.answer_mode != "fact_lookup"
+        return web_context.answer_mode != "fact_lookup" and not _search_blocked(web_context)
 
     def _generate_complete(
         self,
@@ -5267,6 +5279,13 @@ _WEATHER_PLACE_QUESTION = "Which place should I check the weather for?"
 #: Added when a reply said it lacked information and the search for it found
 #: nothing usable, so the user knows a search was tried.
 _SEARCH_FOUND_NOTHING_NOTE = "I also searched the web for this, but found no usable sources."
+
+#: The reply when a search was refused because its text looked like it held a credential.
+_SEARCH_BLOCKED_REPLY = (
+    "I didn't search the web for this, because the search text looked like it contained a "
+    "password or other credential. Nothing was sent to a search provider. Please ask again "
+    "without it."
+)
 
 #: How long an answer waits for the description of a picture its model cannot see.
 _PICTURE_WAIT_SECONDS = 120.0
@@ -5549,6 +5568,14 @@ _UNMATCHED_SOURCES_NOTE = (
     "I couldn't tie each point above to one specific source, so these are all the pages "
     "I read for it:"
 )
+
+
+def _search_blocked(web_context: WebContext | None) -> bool:
+    """Whether the search was refused for its text, before anything was sent."""
+
+    return bool(
+        web_context is not None and web_context.search is not None and web_context.search.blocked
+    )
 
 
 def _without_usable_evidence(web_context: WebContext) -> WebContext:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import re
 from abc import ABC, abstractmethod
@@ -23,6 +24,12 @@ from app.services.disclosure.egress import EgressTimeoutError, EgressTransportEr
 from app.services.disclosure.egress import request as http_request
 from app.services.disclosure.gate import GrantStore
 from app.services.disclosure.service_credentials import CredentialScopeError, ServiceCredential
+from app.services.search.query_guard import (
+    PRIVACY_BLOCK,
+    PRIVACY_BLOCK_MESSAGE,
+    WITHHELD,
+    QueryGuard,
+)
 from app.services.search.types import SearchResult, WebSearchResponse
 
 PROVIDER_INFO = {
@@ -53,13 +60,48 @@ TAVILY_ORIGIN = "https://api.tavily.com"
 SERPER_ORIGIN = "https://google.serper.dev"
 
 
+def blocked_response(provider: str) -> WebSearchResponse:
+    """What a search that was refused for its text returns. It repeats none of that text."""
+
+    return WebSearchResponse(
+        query=WITHHELD,
+        provider=provider,
+        error=PRIVACY_BLOCK_MESSAGE,
+        provider_query=WITHHELD,
+        blocked=PRIVACY_BLOCK,
+    )
+
+
+def _guarded(search):
+    """``search``, entered only with a query that ``query_guard`` lets through."""
+
+    @functools.wraps(search)
+    def guarded(self, query, *args, **kwargs):
+        if (self.query_guard or QueryGuard()).refuses(query):
+            return blocked_response(self.name)
+        return search(self, query, *args, **kwargs)
+
+    return guarded
+
+
 class WebSearchProvider(ABC):
     name: str
     source_label: Label = Label.unknown("unlabelled_search")
+    #: What this search was made from, when the caller knows it. Without one the query is
+    #: still checked, on its own.
+    query_guard: QueryGuard | None = None
     #: Grants for one approved agent tool call, and nothing else. ``None`` on every
     #: provider the registry hands out by default; set only by the approved-call
     #: path, on a provider instance that does not outlive that call.
     grants: GrantStore | None = None
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        # Every provider's ``search`` is wrapped where the class is made, so the check is on
+        # each dispatch (first tries, retries, fallbacks, direct callers) and a provider
+        # added later cannot leave it out.
+        super().__init_subclass__(**kwargs)
+        if "search" in cls.__dict__:
+            cls.search = _guarded(cls.__dict__["search"])
 
     def _http(
         self,
@@ -700,16 +742,22 @@ class DisabledSearchProvider(WebSearchProvider):
 
 class ProviderRegistry:
     def __init__(
-        self, source_label: Label | None = None, *, grants: GrantStore | None = None
+        self,
+        source_label: Label | None = None,
+        *,
+        grants: GrantStore | None = None,
+        query_guard: QueryGuard | None = None,
     ) -> None:
         self.settings = get_settings()
         self.source_label = label_of(source_label)
         self.grants = grants
+        self.query_guard = query_guard
 
     def provider(self, name: str) -> WebSearchProvider:
         provider = self._provider(name)
         provider.source_label = self.source_label
         provider.grants = self.grants
+        provider.query_guard = self.query_guard
         return provider
 
     def _provider(self, name: str) -> WebSearchProvider:

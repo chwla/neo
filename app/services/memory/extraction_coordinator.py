@@ -56,6 +56,7 @@ from app.services.memory.extraction_contracts import (
     ModelExtractionInput,
     ModelProposalSummary,
     NormalizedExtractionCandidate,
+    PreparsedSpan,
     PreparseKind,
     PreparseResult,
 )
@@ -663,6 +664,9 @@ class MemoryExtractionCoordinator:
             response = self._requested(request, response)
             if response is not None:
                 model_error = None
+        # Every proposal there is, whoever made it, and nothing compared, copied or saved yet.
+        guard = _CountersignGuard(request)
+        response, parsed, withheld_reasons = guard.screen(response, parsed)
         if source_sensitivity is Sensitivity.SENSITIVE:
             model_summary = model_summary.model_copy(update={"raw_output_hash": None})
         if model_error is not None or response is None:
@@ -675,6 +679,7 @@ class MemoryExtractionCoordinator:
                 model_error=model_error or "proposal_generation_failed",
                 model_meta=model_meta,
                 sensitivity=source_sensitivity,
+                guard=guard,
             )
             if review is not None:
                 return review
@@ -739,8 +744,22 @@ class MemoryExtractionCoordinator:
                     )
                 )
                 reason_codes.append(candidate.reason)
+                continue
+            # Again, as it would be saved: a short quote may have become its whole sentence.
+            refused = guard.refuses_candidate(candidate.candidate)
+            if refused is not None:
+                withheld_reasons.append(refused)
             else:
                 _add_distinct(built, candidate.candidate)
+        for refused in withheld_reasons:
+            decisions.append(
+                ExtractionCandidateDecision(action=CandidateAction.REJECT, reason=refused)
+            )
+            reason_codes.append(refused)
+        if withheld_reasons:
+            # Hashes of output that holds what was withheld go too, as for a sensitive turn.
+            model_summary = model_summary.model_copy(update={"raw_output_hash": None})
+            model_meta = {**model_meta, "response_content_hash": None}
 
         effective_sensitivity = source_sensitivity
         if any(item.proposal.sensitivity is Sensitivity.SENSITIVE for item in built):
@@ -1315,6 +1334,7 @@ class MemoryExtractionCoordinator:
         model_error: str,
         model_meta: dict[str, object],
         sensitivity: Sensitivity,
+        guard: _CountersignGuard,
     ) -> ExtractionResult | None:
         if parsed.kind is not PreparseKind.AMBIGUOUS or not parsed.assertions:
             return None
@@ -1331,7 +1351,7 @@ class MemoryExtractionCoordinator:
             grounded = ground_assertion(request, proposal)
             grounding.append(grounded)
             built = build_candidate(request, proposal, grounded, ())
-            if built.candidate is None:
+            if built.candidate is None or guard.refuses_candidate(built.candidate) is not None:
                 continue
             category_unresolved = parsed.reason == "category_reference_unresolved"
             domain_unresolved = source_hint.domain_hint is None or category_unresolved
@@ -1840,6 +1860,127 @@ class MemoryExtractionCoordinator:
             current_turn_override=override,
             diagnostic=diagnostic,
         )
+
+
+#: Why a candidate was left out. Fixed words: what was left out is never part of them.
+_CREDENTIAL_WITHHELD = "credential_candidate_withheld"
+_CREDENTIAL_CHECK_FAILED = "credential_check_failed"
+
+
+class _CountersignGuard:
+    """Leaves out candidates that say a countersign, which ``credentials.find`` does not know.
+
+    A model returns the bare value ("velvet heron"), which says nothing by itself, so each
+    candidate is compared with what the conversation calls a countersign. Where that cannot be
+    told, because reading the conversation or comparing the candidate failed, the candidate is
+    left out too. The error is dropped: its text may quote what it failed on.
+    """
+
+    def __init__(self, request: ExtractionRequest) -> None:
+        self._said = (*(item.content for item in request.supporting_window), request.user_message)
+        self._known: frozenset[str] | None
+        try:
+            self._known = credentials.countersigns(self._said)
+        except Exception:
+            self._known = None
+
+    def _refuses(self, texts: tuple, labels: tuple = ()) -> str | None:
+        if self._known is None:
+            return _CREDENTIAL_CHECK_FAILED
+        try:
+            held = credentials.holds_countersign(self._known, self._said, texts, labels)
+        except Exception:
+            return _CREDENTIAL_CHECK_FAILED
+        return _CREDENTIAL_WITHHELD if held else None
+
+    def refuses_candidate(self, candidate: NormalizedExtractionCandidate) -> str | None:
+        """Why a built candidate may not be saved, or None."""
+
+        proposal = candidate.proposal
+        return self._refuses(
+            (
+                proposal.display_text,
+                proposal.canonical_value,
+                *(item.text for item in proposal.evidence),
+                *proposal.target_hints.old_value_phrases,
+                *candidate.old_value_hints,
+            ),
+            (
+                proposal.subject_key,
+                proposal.domain_key,
+                proposal.slot_key,
+                candidate.correction_group,
+            ),
+        )
+
+    def _allows_span(self, item: PreparsedSpan) -> bool:
+        return (
+            self._refuses(
+                (
+                    item.normalized_value,
+                    item.quoted_text,
+                    *(span.quoted_text for span in item.additional_source_spans),
+                ),
+                (item.domain_hint, item.slot_hint, item.correction_group),
+            )
+            is None
+        )
+
+    def screen(
+        self, response: ModelProposalResponse | None, parsed: PreparseResult
+    ) -> tuple[ModelProposalResponse | None, PreparseResult, list[str]]:
+        """``response`` and ``parsed`` without what may not be saved, and a reason for each
+        assertion that was left out of ``response``.
+
+        A retraction goes with the only assertion it belongs to, as under the candidate cap:
+        alone, it would end the saved memory it was meant to correct. Any other retraction
+        stays, so a countersign that was saved before can still be forgotten.
+        """
+
+        reasons: list[str] = []
+        if response is not None:
+            kept, dropped = [], set()
+            for item in response.assertions:
+                reason = self._refuses(
+                    (
+                        item.typed_value,
+                        item.display_hint,
+                        *(span.quoted_text for span in item.source_spans),
+                    ),
+                    (item.domain_hint, item.slot_hint, item.correction_group, item.proposal_id),
+                )
+                if reason is None:
+                    kept.append(item)
+                else:
+                    reasons.append(reason)
+                    dropped.add(item.correction_group)
+            if reasons:
+                alone = dropped - {None} - {item.correction_group for item in kept}
+                response = response.model_copy(
+                    update={
+                        "assertions": tuple(kept),
+                        "retractions": tuple(
+                            item
+                            for item in response.retractions
+                            if item.correction_group not in alone
+                        ),
+                    }
+                )
+        # Also handed on in the result, and saved for review when the model fails.
+        assertions = tuple(item for item in parsed.assertions if self._allows_span(item))
+        retractions = tuple(item for item in parsed.retractions if self._allows_span(item))
+        if (len(assertions), len(retractions)) != (
+            len(parsed.assertions),
+            len(parsed.retractions),
+        ):
+            parsed = parsed.model_copy(
+                update={
+                    "assertions": assertions,
+                    "retractions": retractions,
+                    "sensitive_content_redacted": True,
+                }
+            )
+        return response, parsed, reasons
 
 
 def _withhold_request(request: ExtractionRequest) -> tuple[ExtractionRequest, frozenset[str]]:

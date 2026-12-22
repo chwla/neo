@@ -67,6 +67,9 @@ def _approved_search(query: str, label, grants: GrantStore) -> str:
     errors: list[str] = []
     for provider in ProviderRegistry(source_label=label, grants=grants).chain():
         response = provider.search(query, 8)
+        if response.blocked:
+            # Refused for its text, which every other provider would refuse as well.
+            return str(response.error)
         if response.results:
             lines = [
                 f"- {item.title}\n  {item.url}\n  {item.snippet}".rstrip()

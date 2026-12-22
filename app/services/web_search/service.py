@@ -13,6 +13,7 @@ from app.services.disclosure import (
     to_json,
 )
 from app.services.search import WebSearchService
+from app.services.search.query_guard import QueryGuard
 from app.services.web_search import store
 from app.services.web_search.planner import plan
 from app.services.web_search.redaction import safe
@@ -26,18 +27,21 @@ class ReliableWebSearchService:
         self.search = search or WebSearchService()
 
     def plan(self, query: str, mode: str = "research", freshness_required: bool = False) -> dict:
-        return plan(query, mode, freshness_required)
+        return plan(QueryGuard(query).shown(query), mode, freshness_required)
 
     def run(self, request, *, source_label: Label | None = None) -> dict:
         source_label = label_of(source_label)
-        search_plan = self.plan(request.query, request.mode, request.freshness_required)
+        # The run is saved and listed, so it holds a query with a credential in it only as
+        # withheld. Its hashes go too (the label's basis is one): a short value can be guessed
+        # from them. Without them a refresh counts as unlabelled, and the gate decides on it.
+        recorded = QueryGuard(request.query).shown(request.query)
+        search_plan = plan(recorded, request.mode, request.freshness_required)
         response = self.search.search(Labeled(request.query, source_label), request.max_sources)
-        run = store.create_run(
-            request.query, request.mode, search_plan, {
-                "provider": response.provider, "query_hash": content_hash(request.query),
-                "source_label_json": to_json(source_label),
-            }
-        )
+        provider = {"provider": response.provider}
+        if recorded == request.query:
+            provider["query_hash"] = content_hash(request.query)
+            provider["source_label_json"] = to_json(source_label)
+        run = store.create_run(recorded, request.mode, search_plan, provider)
         if response.error or response.provider == "disabled":
             final = store.update_run(
                 run["id"],

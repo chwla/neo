@@ -2779,3 +2779,79 @@ def says_something_else(text: str, earlier: Sequence[str] = ()) -> bool:
             if brk:
                 cursor = brk.end()
     return False
+
+
+# ------------------------------------------------------------------ a countersign
+
+#: The word an alarm company or a guard asks for, to know who is there. Not one of
+#: ``_CREDENTIAL_NOUNS``: those also decide what may be looked up (``for_search``), and this is
+#: only about what memory may keep. "I countersign invoices" is work, so it counts as a noun
+#: only: after a word that says whose or which one, or right before what it is.
+_COUNTERSIGN_RE = re.compile(
+    r"(?<![\w])(?P<whose>(?:my|our|your|his|her|their|the|this|that|an?|new|old)\s+"
+    r"(?:(?!(?:i|we|you|he|she|they|who|and|or|to|can|must|should|will)\s)[\w'’-]+\s+){0,3})"
+    r"counter[\s-]?sign(?=\s*(?:[^\w\s]|\d|$)|\s+(?:is|was|has|used|changed|became|will|would"
+    r"|should|for|with|at|of|on|in|from|to|i|we|he|she|they)(?![\w]))"
+    r"|(?<![\w])(?<!\bi\s)(?<!\bwe\s)(?<!\byou\s)(?<!\bthey\s)(?<!\bto\s)counter[\s-]?sign"
+    r"(?=\s*[:=]|\s+(?:is|was)(?![\w]))",
+    _FLAGS,
+)
+
+
+def _spoken(value) -> str:
+    """The words in ``value`` of any shape, keys and numbers too: "Velvet_Heron" is
+    "velvet heron"."""
+
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return " ".join(f"{_spoken(key)} {_spoken(item)}" for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return " ".join(_spoken(item) for item in value)
+    return " ".join(re.findall(r"[^\W_]+", _fold(str(value)).casefold()))
+
+
+def countersigns(said: Sequence[str]) -> frozenset[str]:
+    """The countersigns told in ``said`` (oldest first): kept in memory only, to check
+    candidates.
+
+    They are read as a password would be, by the rules above and in a copy of the text, so
+    ``find`` and everything that rests on it stay as they are.
+    """
+
+    told = [_fold(text) for text in said]
+    read = [
+        _COUNTERSIGN_RE.sub(lambda match: f"{match['whose'] or ''}password", text) for text in told
+    ]
+    if read == told:
+        return frozenset()
+    found = (
+        _spoken(value.replace(PLACEHOLDER, " "))
+        for at, text in enumerate(read)
+        for value in values(text, read[:at])
+    )
+    return frozenset(words for words in found if words)
+
+
+def holds_countersign(
+    known: frozenset[str], said: Sequence[str], texts: Sequence, labels: Sequence = ()
+) -> bool:
+    """Whether something to be saved says one of the ``known`` countersigns.
+
+    ``texts`` repeat what was said in ``said``, so a piece of a countersign counts there too,
+    unless those words are also said elsewhere. ``labels`` (a slot, a domain) count only when
+    they hold a whole one.
+    """
+
+    if not known:
+        return False
+    kept = [f" {_spoken(item)} " for item in (*texts, *labels)]
+    if any(f" {value} " in item for value in known for item in kept):
+        return True
+    rest = f" {' | '.join(_spoken(text) for text in said)} "
+    for value in known:
+        rest = rest.replace(f" {value} ", " | ")
+    return any(
+        item.strip() and item not in rest and any(item in f" {value} " for value in known)
+        for item in kept[: len(texts)]
+    )

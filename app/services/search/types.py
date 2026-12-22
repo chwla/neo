@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.services.search.query_guard import QueryGuard
 from app.services.source_citations import SourceCitation
 
 
@@ -48,11 +49,14 @@ class ResolvedSearchIntent(BaseModel):
 
     def notes(self) -> dict[str, Any]:
         """What the messages of a turn keep of this. The question is not repeated: it is
-        the message itself, and what was asked of the web is there only where it differs."""
+        the message itself, and what was asked of the web is there only where it differs
+        and holds no likely credential."""
 
         kept = self.model_dump(mode="json")
         asked = kept.pop("original_query")
-        if " ".join(self.resolved_query.split()) == " ".join(asked.split()):
+        if " ".join(self.resolved_query.split()) == " ".join(
+            asked.split()
+        ) or QueryGuard().refuses(self.resolved_query):
             del kept["resolved_query"]
         return kept
 
@@ -94,6 +98,9 @@ class WebSearchResponse(BaseModel):
     provider_query: str | None = None
     attempted_providers: dict[str, str] = Field(default_factory=dict)
     provider_attempts: list[dict[str, object]] = Field(default_factory=list)
+    #: Set when the search was refused before anything was sent (``query_guard``), which is
+    #: neither an empty result nor a provider failure.
+    blocked: Literal["privacy"] | None = None
 
 
 class PageBlock(BaseModel):
@@ -264,3 +271,5 @@ class ComprehensiveSearchResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     debug: dict[str, object] = Field(default_factory=dict)
+    #: As ``WebSearchResponse.blocked``.
+    blocked: Literal["privacy"] | None = None
