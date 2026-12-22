@@ -424,12 +424,10 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("WEB_CACHE_ENABLED", "NEO_WEB_CACHE_ENABLED"),
     )
-    #: Identifies Neo, in a form that sites which refuse non-browser agents still serve.
+    #: Says it is Neo and nothing else. It used to claim to be Chrome as well, and Wikipedia
+    #: refused that as a disguised robot in most research runs, while serving the plain name.
     research_fetch_user_agent: str = Field(
-        default=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0 Safari/537.36 Neo/1.0"
-        ),
+        default="Neo/1.0 local personal assistant (+https://localhost)",
         validation_alias=AliasChoices(
             "RESEARCH_FETCH_USER_AGENT", "NEO_RESEARCH_FETCH_USER_AGENT"
         ),

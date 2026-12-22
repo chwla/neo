@@ -515,6 +515,25 @@ class RealWorldRegressions(unittest.TestCase):
         self.assertEqual(core[0], "How do Modern Warfare and Black Ops differ in call of duty?")
         self.assertIn("how stealthy is Modern Warfare compared to Black Ops?", core)
 
+    def test_a_question_naming_two_things_is_not_a_comparison(self):
+        # Live runs: "How do Ice and Water compare?" was searched first and reported first.
+        from app.services.research.planner import _anchored
+
+        for query, planned, *names in (
+            ("Why does ice float on water?", "What makes ice less dense than water?",
+             "Ice", "Water"),
+            ("How do vaccines give long-lasting protection?",
+             "Which immune cells keep long-lasting protection after vaccines?",
+             "Vaccines", "Long-lasting protection"),
+            ("Which is better, Modern Warfare or Black Ops?",
+             "How stealthy is Modern Warfare compared to Black Ops?",
+             "Modern Warfare", "Black Ops"),
+        ):
+            with self.subTest(query):
+                plan = _anchored(self.planned(query, planned, names), query, DepthMode.QUICK)
+                core = [t.text for t in plan.top_targets() if t.tier == Tier.CORE]
+                self.assertEqual(core, [query, planned])
+
     def test_excerpt_findings_leave_out_opinions_and_instructions(self):
         # The live Call of Duty run reported "... Personally, I prefer Black Ops' story." and
         # "... Do not compare 33 with 30." as parts of findings.
@@ -714,6 +733,17 @@ class RealWorldRegressions(unittest.TestCase):
         self.assertTrue(outcome.claims, outcome.trace.verification)
         self.assertIn("1889", f.claim_texts(outcome))
         self.assertEqual(f.claim_problems(outcome), [])
+
+
+class ReadingPages(unittest.TestCase):
+    def test_neo_reads_pages_under_its_own_name(self):
+        # Wikipedia refused the name that claimed to be Chrome in 17 of 18 live runs.
+        from app.core.config import Settings
+
+        for field in ("research_fetch_user_agent", "web_search_user_agent"):
+            name = Settings.model_fields[field].default
+            self.assertTrue(name.startswith("Neo/"), name)
+            self.assertNotRegex(name, r"Mozilla|Chrome|Safari|AppleWebKit|Windows")
 
 
 class Limits(unittest.TestCase):

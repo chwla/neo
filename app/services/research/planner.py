@@ -553,7 +553,7 @@ def _anchored(plan: ResearchPlan, query: str, depth: DepthMode) -> ResearchPlan:
     names = set()
     for entity in plan.understanding.entities:
         names |= token_set(" ".join(entity.names()))
-    _, scope = _subjects_of(query)
+    compared, scope = _subjects_of(query)
     asked = token_set(query) - names - _BARE_WORDS - token_set(scope)
     cap = POLICIES[depth].planning.core
     core = [t for t in plan.top_targets() if t.tier == Tier.CORE]
@@ -594,9 +594,11 @@ def _anchored(plan: ResearchPlan, query: str, depth: DepthMode) -> ResearchPlan:
     target_id = _fresh_id("", "q", 1, {t.id for t in plan.targets})
     form = anchor.form if len(subjects) > 1 else TargetForm.SINGLE
     names_by_id = {e.id: e.name for e in plan.understanding.entities}
+    # Naming two things is not asking to compare them: "why does ice float on water?" was
+    # searched as "How do Ice and Water compare?".
     text = (
         _comparison_text([names_by_id[s] for s in subjects], query, scope)
-        if len(subjects) >= 2
+        if compared and len(subjects) >= 2
         else anchor.text
     )
     target = EvidenceTarget(
