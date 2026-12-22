@@ -10,6 +10,10 @@ without an engine download or a model. The "model" file (``-m``) is JSON:
      "probe_connect": null,                # connect to this loopback port,
      "probe_unix": null}                   # and to this Unix socket, from inside the engine
 
+``/apply-template``, ``/tokenize``, ``/completion`` and, with ``--slot-save-path``,
+``/slots/0?action=save|restore`` work on words: what was read last can be saved to a file and
+taken back, and ``cache_n`` counts the words of a prompt that were already read.
+
 ``--version`` and ``--list-devices`` answer like the pinned build. Every path except
 ``/health`` needs ``Authorization: Bearer <key>``, the key read from ``--api-key-file``.
 """
@@ -17,12 +21,14 @@ without an engine download or a model. The "model" file (``-m``) is JSON:
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import socketserver
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "version: 1.1.1-dev (build 12977, commit 1579b0254)\nbuilt with fake for test"
@@ -89,6 +95,11 @@ def main(argv: list[str]) -> int:
             key = handle.read().strip()
     started = time.monotonic()
     load = float(spec.get("load_seconds") or 0)
+    read: dict = {"tokens": []}
+
+    def tokens(messages: list) -> list[int]:
+        text = " ".join(f"<{m.get('role')}> {m.get('content')}" for m in messages)
+        return [zlib.crc32(word.encode()) for word in text.split()]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args) -> None:
@@ -121,18 +132,53 @@ def main(argv: list[str]) -> int:
             else:
                 self._send(404, {"error": {"code": 404, "message": "not found"}})
 
+        def _slot(self, action: str, name: str) -> None:
+            try:
+                path = os.path.join(_arg(argv, "--slot-save-path") or "", name)
+                if action == "save":
+                    with open(path, "w", encoding="utf-8") as handle:
+                        json.dump(read, handle)
+                    self._send(200, {"n_saved": len(read["tokens"])})
+                else:
+                    with open(path, encoding="utf-8") as handle:
+                        read.update(json.load(handle))
+                    self._send(200, {"n_restored": len(read["tokens"])})
+            except (OSError, ValueError) as exc:
+                self._send(400, {"error": {"code": 400, "message": str(exc)}})
+
         def do_POST(self) -> None:  # noqa: N802
             if not self._authorised():
+                return
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if self.path == "/apply-template":
+                self._send(200, {"prompt": " ".join(
+                    f"<{m.get('role')}> {m.get('content')}" for m in body["messages"])})
+                return
+            if self.path == "/tokenize":
+                self._send(200, {"tokens": [
+                    zlib.crc32(word.encode()) for word in body["content"].split()]})
+                return
+            if self.path == "/completion":
+                read["tokens"] = body["prompt"]
+                self._send(200, {"content": "", "timings": {
+                    "cache_n": 0, "prompt_n": len(body["prompt"]), "prompt_ms": 4.0}})
+                return
+            if self.path.startswith("/slots/0?action="):
+                self._slot(self.path.partition("=")[2], body["filename"])
                 return
             if self.path != "/v1/chat/completions":
                 self._send(404, {"error": {"code": 404, "message": "not found"}})
                 return
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            asked, cached = tokens(body["messages"]), 0
+            while cached < min(len(asked), len(read["tokens"])) and (
+                    asked[cached] == read["tokens"][cached]):
+                cached += 1
+            read["tokens"] = asked
             reply = spec.get("reply") or "Hello from the fake engine."
             pieces = [word + " " for word in reply.split(" ")[:-1]] + [reply.split(" ")[-1]]
             usage = {"prompt_tokens": 8, "completion_tokens": len(pieces),
                      "total_tokens": 8 + len(pieces)}
-            timings = {"cache_n": 0, "prompt_n": 8, "prompt_ms": 4.0,
+            timings = {"cache_n": cached, "prompt_n": 8, "prompt_ms": 4.0,
                        "predicted_n": len(pieces), "predicted_ms": len(pieces) * 10.0}
             if not body.get("stream"):
                 self._send(200, {"choices": [{"index": 0, "finish_reason": "stop",

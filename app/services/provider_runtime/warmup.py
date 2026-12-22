@@ -67,6 +67,9 @@ class WarmItem:
     output_tokens: int = 0
     #: Whether the messages carry anything about the user.
     private: bool = False
+    #: Whether they are only Neo's own instructions: no conversation, and no rule or
+    #: preference the user wrote. Neo's engine may keep these for its next launch.
+    general: bool = False
     #: Whether the real request lets the model reason (it changes the template).
     reasoning: bool = False
     priority: int = scheduler.PRIORITY_PREPARE_TURN
@@ -250,7 +253,9 @@ def _run_plan(plan: _Plan) -> None:
                     if not callable(prime):
                         _note({"status": "unsupported", "purpose": item.purpose})
                         return
-                    usage = prime(list(item.messages), cancel=token)
+                    # Neo's own engine can keep a new chat's start for its next launch.
+                    kept = {"keep": True} if managed and item.general else {}
+                    usage = prime(list(item.messages), cancel=token, **kept)
         except scheduler.Preempted:
             _note({"status": "preempted", "purpose": item.purpose})
             return

@@ -139,6 +139,9 @@ class Settings(BaseSettings):
     #: programs once into the system's cache, with no model and no network, so that
     #: confined launches can read them instead of compiling for seconds each time.
     native_metal_cache_fill: bool = Field(default=True)
+    #: Neo's engine: keep what it has read of a new chat's instructions in a file, so it
+    #: need not read them again after a restart. Nothing about the user is in it.
+    native_saved_prompt: bool = Field(default=True)
     chat_num_predict: int = Field(default=2048)
     chat_history_turns: int = Field(default=8, ge=1, le=24)
     #: The history a prompt replays starts on a multiple of this many messages

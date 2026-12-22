@@ -52,7 +52,9 @@ class LaunchConfig:
         return [p for p in (self.model, *self.parts, self.mmproj) if p is not None]
 
 
-def server_args(config: LaunchConfig, *, port: int, key_file: Path) -> list[str]:
+def server_args(
+    config: LaunchConfig, *, port: int, key_file: Path, prompts: Path | None = None
+) -> list[str]:
     args = [
         "-m", str(config.model),
         "--host", HOST,
@@ -84,4 +86,6 @@ def server_args(config: LaunchConfig, *, port: int, key_file: Path) -> list[str]
         args += ["--mmproj", str(config.mmproj)]
     if config.embeddings:
         args += ["--embeddings"]
+    if prompts is not None:
+        args += ["--slot-save-path", str(prompts)]  # ``saved_prompt``
     return args

@@ -7,6 +7,8 @@
   files are kept, each recorded by hash.
 - The supervisor and Neo's client, against a fake server (fake_llama_server.py): an
   instance starts, answers a chat and a streamed chat, and stops.
+- What Neo saves of a new chat's instructions: a confined engine loads it at its next start,
+  and the file handling works on every system.
 - The sandbox on this runner's operating system: what Neo says it gets, and probes run
   inside the confined engine (Linux Landlock, macOS Seatbelt) or a low-integrity program
   (Windows) that show it is enforced. The protection is printed for the run's record.
@@ -292,6 +294,124 @@ class SupervisorAndClientAgainstAFakeServer(unittest.TestCase):
         self.assertEqual(running[0]["state"], "ready")
         supervisor.supervisor().stop_all()
         self.assertEqual(supervisor.supervisor().status(), [])
+
+
+# --------------------------------------------------------------------------- saved instructions
+
+
+def _register(name: str, **spec) -> None:
+    from app.services.local_models import store
+
+    with store.staging() as staged:
+        path = model_file(staged / f"{name}.json", **spec)
+        store.register(staged, {
+            "id": name, "name": name, "mmproj": None, "source": "imported",
+            "verified_source": False, "architecture": "llama", "kind": "chat",
+            "context_length": 8192, "kv_bytes_per_token": None, "has_chat_template": True,
+            "capabilities": {"source": "detected", "tools": "untested",
+                             "json_schema": True, "vision": False},
+            "file": store.file_record(path, store.sha256_of(path)),
+        })
+
+
+@unittest.skipIf(WINDOWS, "platform: the Windows launch is checked in Windows device sessions")
+class SavedInstructionsInAConfinedEngine(unittest.TestCase):
+    def test_the_next_start_has_already_read_a_new_chats_instructions(self):
+        from app.services.llm import LLMMessage
+        from app.services.native_runtime import saved_prompt, supervisor
+        from app.services.native_runtime.client import NativeClient
+
+        work = Path(tempfile.mkdtemp(prefix="saved-", dir=ROOT))
+        server = fake_runtime(work / "runtime")
+        rules = LLMMessage(role="system", content="You are Neo. Answer plainly.")
+        asked = [rules, LLMMessage(role="user", content="Say hello.")]
+        with settings(native_home=work / "home", native_runtime_path=server,
+                      native_sandbox="true", native_runtime_enabled="true"):
+            _register("saved-fake")
+            try:
+                NativeClient("saved-fake", timeout=30, num_predict=64).prime([rules], keep=True)
+                self.assertEqual(len(list(saved_prompt.store().glob("*.bin"))), 1)
+                supervisor.supervisor().stop_all()
+                again = NativeClient("saved-fake", timeout=30, num_predict=64)
+                cached = again.chat_with_metadata(asked).cached_tokens or 0
+            finally:
+                supervisor.supervisor().stop_all()
+        # "<system>" and the words of the instructions, which only the first engine read.
+        self.assertGreaterEqual(cached, 5)
+
+
+class SavedInstructionsFiles(unittest.TestCase):
+    """The file handling alone, on every system: a small server stands in for the engine."""
+
+    def setUp(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from types import SimpleNamespace
+
+        from app.services.native_runtime import saved_prompt
+        from app.services.native_runtime.launch import LaunchConfig
+
+        self.saved_prompt = saved_prompt
+        self.work = Path(tempfile.mkdtemp(prefix="files-", dir=ROOT))
+        self.enterContext(patch.object(saved_prompt, "store", lambda: self.work / "store"))
+        self.enterContext(patch.object(saved_prompt, "MIN_FREE_BYTES", 0))
+        self.enterContext(patch.object(saved_prompt, "MAX_FILE_BYTES", 1024))
+        test = self
+
+        class Engine(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                path = saved_prompt.folder(test.instance) / saved_prompt.FILE
+                if self.path.endswith("save"):
+                    path.write_bytes(b"state")
+                    reply = {"n_saved": 3}
+                else:
+                    reply = {"n_restored": 3 if path.read_bytes() == b"state" else 0}
+                data = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        class Server(ThreadingHTTPServer):
+            def server_bind(self) -> None:  # no DNS lookup of the address's name
+                import socketserver
+
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
+
+        server = Server(("127.0.0.1", 0), Engine)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        model = model_file(self.work / "model.json")
+
+        def launched(number: int) -> SimpleNamespace:
+            folder = self.work / f"instance-{number}"
+            (folder / "tmp" / "prompts").mkdir(parents=True)
+            return SimpleNamespace(
+                id=str(number), config=LaunchConfig(model=model, ctx=2048), folder=folder,
+                port=server.server_port, key="key", runtime_build="b1", saved_prompt=None,
+                prompt_kept=False)
+
+        self.launched = launched
+        self.instance = launched(1)
+
+    def test_a_saved_start_is_loaded_again_and_a_damaged_one_is_dropped(self):
+        self.assertTrue(self.saved_prompt.keep(self.instance, [1, 2, 3]))
+        store = self.work / "store"
+        self.assertEqual(sorted(p.suffix for p in store.iterdir()), [".bin", ".json"])
+        for number in (2, 3):  # loading leaves it in place for the launch after
+            self.instance = self.launched(number)
+            self.saved_prompt.load(self.instance)
+            self.assertEqual(self.instance.saved_prompt, self.saved_prompt.digest([1, 2, 3]))
+        next(store.glob("*.bin")).write_bytes(b"damaged")
+        self.instance = self.launched(4)
+        self.saved_prompt.load(self.instance)
+        self.assertIsNone(self.instance.saved_prompt)
+        self.assertEqual(list(store.iterdir()), [])
 
 
 # --------------------------------------------------------------------------- sandbox

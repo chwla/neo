@@ -46,7 +46,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.core.paths import IS_WINDOWS, fsync_file, install_root, remove_tree, rename_durably
-from app.services.native_runtime import integrity, procinfo, sandbox, shader_cache
+from app.services.native_runtime import (
+    integrity,
+    procinfo,
+    sandbox,
+    saved_prompt,
+    shader_cache,
+)
 from app.services.native_runtime.installer import active_runtime, clean_env
 from app.services.native_runtime.launch import HOST, LaunchConfig, server_args
 from app.services.native_runtime.paths import ensure_private_dir, instances_dir, native_home
@@ -165,6 +171,10 @@ class Instance:
     shader_env: dict = field(default_factory=dict)
     #: macOS: which of the build's folders of GPU programs this instance holds.
     shader_slot: int | None = None
+    #: What this engine's saved start of a new chat holds (``saved_prompt``), if anything.
+    saved_prompt: str | None = None
+    #: Whether this launch has already saved one.
+    prompt_kept: bool = False
     #: Whether this instance's failure has already moved its model down the ladder.
     failure_noted: bool = False
     #: POSIX: process group of the lifeline (its pid), which the engine it starts joins.
@@ -501,10 +511,14 @@ class Supervisor:
         ensure_private_dir(instances_dir())
         ensure_private_dir(instance.folder)
         ensure_private_dir(instance.folder / "tmp")
+        if saved_prompt.enabled(instance.config):
+            ensure_private_dir(saved_prompt.folder(instance))
         if IS_WINDOWS and sandbox.protection().sandbox == "low-integrity":
             try:
                 # Its one writable folder: everything else stays above its level.
                 integrity.label_low(instance.folder / "tmp")
+                if saved_prompt.enabled(instance.config):
+                    integrity.label_low(saved_prompt.folder(instance))
             except OSError as exc:
                 _LOG.warning("native_low_label_failed error=%s", exc)
 
@@ -545,7 +559,10 @@ class Supervisor:
         raise last_error
 
     def _spawn(self, instance: Instance, server: Path, key_file: Path) -> None:
-        argv = [str(server), *server_args(instance.config, port=instance.port, key_file=key_file)]
+        prompts = saved_prompt.folder(instance) if saved_prompt.enabled(instance.config) else None
+        argv = [str(server), *server_args(
+            instance.config, port=instance.port, key_file=key_file, prompts=prompts,
+        )]
         confinement = sandbox.Confinement(
             readable_files=(*instance.config.readable_files(), key_file),
             runtime_dir=server.parent,
@@ -735,6 +752,7 @@ class Supervisor:
             status = _health(instance.port)
             if status == 200:
                 self._confirm_identity(instance)
+                saved_prompt.load(instance)
                 instance.ready_seconds = round(time.monotonic() - started, 3)
                 with self.lock:
                     self._check_abort(instance)

@@ -34,7 +34,7 @@ from app.services.llm import (
     before_a_question,
 )
 from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
-from app.services.native_runtime import residency
+from app.services.native_runtime import residency, saved_prompt
 from app.services.native_runtime.supervisor import EngineError, Instance
 
 DEFAULT_NEEDED_CONTEXT = 8192
@@ -343,9 +343,43 @@ class NativeClient(OpenAICompatibleClient):
                 "load_ms": self._load_ms(instance) or 0, "context_length": instance.config.ctx
             }
 
+    def _start_of(self, instance: Instance, body: dict[str, Any]) -> list[int] | None:
+        """The tokens every conversation with ``body``'s instructions starts with.
+
+        What two different questions have in common, less the last token, which a question
+        starting with a line break could change. None when the engine does not say.
+        """
+
+        def ask(path: str, sent: dict[str, Any]) -> dict[str, Any]:
+            reply = _SESSION_LOCAL.post(
+                f"http://127.0.0.1:{instance.port}{path}", json=sent, timeout=20,
+                headers={"Authorization": f"Bearer {instance.key}"},
+            )
+            reply.raise_for_status()
+            return reply.json()
+
+        try:
+            read = []
+            for question in ("Hello", "7"):
+                asked = [*body["messages"][:-1], {"role": "user", "content": question}]
+                text = ask("/apply-template", {**body, "messages": asked})["prompt"]
+                read.append(ask("/tokenize", {
+                    "content": text, "add_special": True, "parse_special": True})["tokens"])
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            return None
+        same = 0
+        for one, other in zip(*read, strict=False):
+            if one != other:
+                break
+            same += 1
+        return read[0][: same - 1] if same > 1 else None
+
     def prime(self, messages: list[LLMMessage], *, cancel: Any = None,
-              timeout: float | None = None) -> dict[str, Any]:
+              timeout: float | None = None, keep: bool = False) -> dict[str, Any]:
         """Evaluate ``messages`` into the prompt cache and discard the one-token reply.
+
+        ``keep`` also saves what was read for the engine's next launch (``saved_prompt``):
+        only for a new chat's instructions, with nothing about the user in them.
 
         ``cancel`` is a ``scheduler.CancelToken``: shutting its socket down stops the
         evaluation mid-prompt (measured on the pinned build: the engine is free again
@@ -358,6 +392,14 @@ class NativeClient(OpenAICompatibleClient):
         with self._running() as instance:
             asked = before_a_question(messages)
             body = {**self._payload(asked, 0.0, 1, stream=False), "max_tokens": 1}
+            path, start = "/v1/chat/completions", None
+            if keep and asked is not messages and saved_prompt.enabled(instance.config):
+                start = self._start_of(instance, body)
+            if start:
+                # Exactly the shared start: a model with recurrent layers cannot go back
+                # from a stand-in question to what came before it.
+                path, body = "/completion", {
+                    "prompt": start, "n_predict": 0, "cache_prompt": True}
             load_ms = self._load_ms(instance)
             connection = http.client.HTTPConnection("127.0.0.1", instance.port,
                                                     timeout=timeout or self.timeout)
@@ -368,7 +410,7 @@ class NativeClient(OpenAICompatibleClient):
                     cancel.attach(sock)
                     cancel.raise_if_cancelled()
                 connection.request(
-                    "POST", "/v1/chat/completions", body=json.dumps(body).encode("utf-8"),
+                    "POST", path, body=json.dumps(body).encode("utf-8"),
                     headers={"Content-Type": "application/json",
                              "Authorization": f"Bearer {instance.key}"},
                 )
@@ -384,11 +426,15 @@ class NativeClient(OpenAICompatibleClient):
                 if cancel is not None and sock is not None:
                     cancel.detach(sock)
                 connection.close()
+            if start and not (cancel is not None and cancel.cancelled):
+                saved_prompt.keep(instance, start)
         if cancel is not None and cancel.cancelled:
             raise Preempted("prompt preparation was preempted")
         from app.services.llm import _timing_metrics
 
         usage = payload.get("usage") or {}
+        if start:
+            usage = {"prompt_tokens": len(start), "completion_tokens": 0}
         return {
             "prompt_tokens": usage.get("prompt_tokens"),
             "completion_tokens": usage.get("completion_tokens"),

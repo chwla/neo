@@ -559,6 +559,8 @@ def chat_preparation_items(
             ),
             output_tokens=output,
             private=bool(window or rules),
+            # ``rules`` always holds Neo's own; the user's come from a profile they wrote.
+            general=not window and not rule_result.get("applied_profiles"),
             reasoning=reasoning,
             priority=scheduler.PRIORITY_PREPARE_TURN,
         ),
