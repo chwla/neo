@@ -31,6 +31,7 @@ from app.services.llm import (
     LLMChatResult,
     LLMMessage,
     OpenAICompatibleClient,
+    before_a_question,
 )
 from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 from app.services.native_runtime import residency
@@ -355,7 +356,8 @@ class NativeClient(OpenAICompatibleClient):
 
         sock = None
         with self._running() as instance:
-            body = {**self._payload(messages, 0.0, 1, stream=False), "max_tokens": 1}
+            asked = before_a_question(messages)
+            body = {**self._payload(asked, 0.0, 1, stream=False), "max_tokens": 1}
             load_ms = self._load_ms(instance)
             connection = http.client.HTTPConnection("127.0.0.1", instance.port,
                                                     timeout=timeout or self.timeout)

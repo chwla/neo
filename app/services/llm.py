@@ -46,6 +46,20 @@ class LLMMessage(BaseModel):
     source_label: Label = Field(default_factory=lambda: Label.unknown("unlabelled_llm_message"))
 
 
+def before_a_question(messages: list[LLMMessage]) -> list[LLMMessage]:
+    """``messages`` as a model can read them ahead when nobody has asked anything yet.
+
+    A new chat's next prompt starts with the system prompt, and that start is all there is
+    to read ahead. Several models' chat templates refuse a conversation without a user
+    message (Qwen's: "No user query found in messages"), so nothing was read at all. The
+    stand-in question comes after everything the real prompt shares with this one.
+    """
+
+    if not messages or any(message.role == "user" for message in messages):
+        return messages
+    return [*messages, LLMMessage(role="user", content=".")]
+
+
 def call_label(messages: list[LLMMessage]) -> Label:
     """Provenance of exactly the messages passed to one model invocation."""
 
@@ -786,7 +800,7 @@ class OllamaClient(BaseLLMClient):
 
         from app.services.provider_runtime.scheduler import Preempted
 
-        body = self._body(messages, 0.0, 1, stream=False)
+        body = self._body(before_a_question(messages), 0.0, 1, stream=False)
         parsed = urlsplit(self.base_url)
         connection_type = (
             http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection

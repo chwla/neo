@@ -21,6 +21,10 @@ engine started on the same folder does not use it and compiles (about 8 s on an 
 0.5 s), and a copy of the folder is not accepted either. So there are ``SLOTS`` folders, each
 filled in place the same way; the supervisor gives each running engine one that no other
 running engine uses. Neo runs at most a chat engine and a memory engine at once.
+
+macOS also ties the compiled programs to where the engine is: after Neo's data folder is moved
+or renamed, the engine may no longer find them. So the marker records the engine's path, and an
+engine at another path has the folder filled and tested again.
 """
 
 from __future__ import annotations
@@ -239,7 +243,7 @@ def _ensure_slot(server: Path, install_id: str, slot: int) -> bool:
     """Whether the slot's folder is filled and works, filling it if need be. Under _LOCK
     and the shared lock."""
 
-    basis = _basis(install_id)
+    basis = {**_basis(install_id), "engine": str(server)}
     key = _key(install_id, slot)
     marker = _read_marker()
     current = all(marker.get(name) == value for name, value in basis.items())
