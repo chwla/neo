@@ -16,6 +16,7 @@ import logging
 import os
 import signal
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from app.core.paths import IS_WINDOWS
@@ -28,13 +29,29 @@ _CREATE_SUSPENDED = 0x4
 class ProcessTree:
     """``subprocess.Popen`` for ``argv``, plus a way to end it with its descendants."""
 
-    def __init__(self, argv: list[str], **popen_kwargs: Any) -> None:
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        before_resume: Callable[[subprocess.Popen], None] | None = None,
+        **popen_kwargs: Any,
+    ) -> None:
+        """``before_resume`` (Windows) runs while the program is suspended, before any of
+        its code has: a failure there ends the program and is raised."""
+
         self._job = None
         if not IS_WINDOWS:
             self.process = subprocess.Popen(argv, start_new_session=True, **popen_kwargs)
             return
         flags = popen_kwargs.pop("creationflags", 0) | _CREATE_SUSPENDED
         self.process = subprocess.Popen(argv, creationflags=flags, **popen_kwargs)
+        try:
+            if before_resume is not None:
+                before_resume(self.process)
+        except BaseException:
+            self.process.kill()
+            self.process.wait()
+            raise
         try:
             self._job = _windows_job_for(self.process)
         finally:

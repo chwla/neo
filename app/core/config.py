@@ -128,7 +128,8 @@ class Settings(BaseSettings):
     #: one. Reported as unverified everywhere it shows.
     native_runtime_path: str = Field(default="")
     #: Confine the engine with the platform's sandbox where Neo has one (macOS:
-    #: Seatbelt). Turning it off is shown as reduced protection, never hidden.
+    #: Seatbelt; Linux: Landlock; Windows: low integrity). Turning it off is shown as
+    #: reduced protection, never hidden.
     native_sandbox: bool = Field(default=True)
     #: Where the engine runs models: ``auto`` (Apple Silicon and separate graphics
     #: cards: the GPU; built-in graphics: the processor unless the speed check found

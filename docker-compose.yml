@@ -47,6 +47,10 @@ services:
       # so keep keyless direct providers behind it rather than failing the turn.
       # The chain also covers a boot failure of the built-in instance itself.
       NEO_WEB_SEARCH_FALLBACK_PROVIDERS: duckduckgo,bing_html
+      # The built-in engine runs models inside this container, on the processor,
+      # without Ollama. Off unless you set NEO_NATIVE_RUNTIME_ENABLED=true in .env;
+      # the engine and its models are kept in the neo-data volume.
+      NEO_NATIVE_RUNTIME_ENABLED: ${NEO_NATIVE_RUNTIME_ENABLED:-false}
       # Folders may be opened for direct editing only from here down. Attach them
       # by their path *inside* the container -- /workspace/my-project, not the
       # host path it is mounted from. Separate multiple roots with ":" here,

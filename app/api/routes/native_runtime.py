@@ -221,6 +221,22 @@ def rollback() -> dict:
     return {"install_id": current.get("install_id"), "previous": current.get("previous")}
 
 
+#: The licences of the engine Neo downloads, kept beside Neo's own LICENSE and NOTICE.
+NOTICES = Path(__file__).resolve().parents[3] / "THIRD_PARTY_NOTICES.md"
+
+
+@router.get("/notices")
+def notices() -> dict:
+    """The engine's third-party licences, for Settings. Readable with the engine off."""
+
+    try:
+        return {"text": NOTICES.read_text(encoding="utf-8")}
+    except OSError as exc:
+        raise HTTPException(
+            status_code=404, detail="The licences are in THIRD_PARTY_NOTICES.md in Neo's folder."
+        ) from exc
+
+
 @router.post("/speed-check")
 def start_speed_check(request: SpeedCheckRequest) -> dict:
     """Measure a model on this computer's processor and GPU; poll GET /speed-check."""

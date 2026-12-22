@@ -134,7 +134,7 @@ export const ADVANCED_PAGES = [
       ["models", "Models and providers",
         "Add a model server or an API, choose which model does each job, and set fallbacks.", null],
       ["engine", "Built-in engine",
-        "Where it runs models, how long they stay loaded, its version and protection.", "engine"],
+        "Where it runs models, how long they stay loaded, its version, protection and licences.", "engine"],
     ],
   },
   {

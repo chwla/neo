@@ -6,3 +6,7 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 This license applies to the entire codebase, including every version and commit
 of Neo published in this repository before this notice was added. Anyone may use,
 modify and distribute any version of Neo under the terms of the Apache License 2.0.
+
+Neo can download a third-party engine (llama.cpp) when its built-in engine is turned
+on. That software and its components keep their own licences, listed in
+THIRD_PARTY_NOTICES.md.

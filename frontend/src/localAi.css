@@ -154,6 +154,7 @@
 .la-engine summary { color: var(--neo-fg-7); font-size: 13px; cursor: pointer; }
 .la-engine-events { margin: 8px 0 0; padding: 0; list-style: none; }
 .la-engine-events time { display: inline-block; min-width: 5em; color: var(--neo-fg-8); font-variant-numeric: tabular-nums; }
+.la-engine-notices { max-height: 320px; margin: 8px 0 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--neo-line); border-radius: 6px; color: var(--neo-fg-7); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* -- dialogs ------------------------------------------------------------------------------ */
 .neo-dialog.la-dialog p, .neo-dialog.la-dialog li { color: var(--neo-body); font-size: 13px; line-height: 1.6; }

@@ -20,11 +20,12 @@ response, how data is stored, and how each major subsystem works. For installati
 12. [Agent Mode](#agent-mode)
 13. [Workspaces, repositories and tooling](#workspaces-repositories-and-tooling)
 14. [Isolation and external agents](#isolation-and-external-agents)
-15. [Connectors and connected accounts](#connectors-and-connected-accounts)
-16. [Other subsystems](#other-subsystems)
-17. [CLI and TUI](#cli-and-tui)
-18. [Operations](#operations)
-19. [Conventions for contributors](#conventions-for-contributors)
+15. [Built-in engine](#built-in-engine)
+16. [Connectors and connected accounts](#connectors-and-connected-accounts)
+17. [Other subsystems](#other-subsystems)
+18. [CLI and TUI](#cli-and-tui)
+19. [Operations](#operations)
+20. [Conventions for contributors](#conventions-for-contributors)
 
 ---
 
@@ -447,6 +448,60 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   delivery and checkpoints behave the same everywhere.
 - `services/disclosure/` labels data provenance and gates outbound disclosure.
   A private disclosure runs in a separate full copy and its changes need exact-diff review.
+
+## Built-in engine
+
+`services/native_runtime/` runs llama.cpp's `llama-server` as the `native` provider. It sits
+behind `native_runtime_enabled` (off by default). While it is off nothing in it starts; Neo's
+startup only reaps instance records a crashed Neo left, and reads that folder only if it
+exists.
+
+- **Pin and install** (`manifest.py`, `data/runtime_manifest.json`, `installer.py`, `host.py`).
+  One upstream build, pinned per package by size and sha256. An install downloads into
+  staging and checks the fingerprint. It extracts only `llama-server`, the libraries it loads
+  and licence files, refusing absolute paths, `..` and links that leave the folder, and makes
+  them private. It runs `--version` and `--list-devices` in a clean environment (sandboxed on
+  macOS) and records a hash per file in `install.json`. Then it renames the folder into
+  `runtime/llama.cpp/<build>-<package>/` and compare-and-swaps `current.json`, keeping the
+  previous build for rollback. `host.preflight` says what a computer lacks;
+  `scripts/setup_native_runtime.py` does the same from the command line or from a file.
+- **Supervision** (`supervisor.py`, `launch.py`, `lifeline.py`). Each instance gets a free
+  loopback port, a fresh key file, a clean environment and `--offline`. On POSIX a lifeline
+  (`lifeline.py`, run with `python -I`) is the engine's parent and stops it when Neo's end of
+  its stdin pipe closes, however Neo exits. On Windows a job object
+  (`core/processes.ProcessTree`) ends the tree with Neo. Records under
+  `<data>/runtime/instances/` let the next start reap what a crash left (`reap_orphans`).
+- **Residency** (`residency.py`): one instance per model, foreground work first; background
+  work uses what is loaded and never evicts.
+- **Sandbox** (`sandbox.py`, `landlock.py`, `integrity.py`). `protection()` is what a launch
+  is expected to get. Each instance records what it actually obtained, and the status route
+  returns both, so the interface can say when a model runs with less.
+  - macOS: a Seatbelt profile wraps the command. The engine reads no file in the home folder
+    or Neo's data except its model, writes only its own temporary folder, and makes no
+    outbound connection. `shader_cache.py` lets the verified binary compile its Metal
+    programs once into Neo's own cache folder, so confined launches only read them.
+  - Linux: the supervisor writes the rules (`confine.json`) and the lifeline applies them to
+    the engine alone, between fork and exec. Landlock allows reading the model and the
+    system's folders, running from the runtime folder and writing the temporary folder. From
+    ABI 4 it allows binding only its own port and no connections; from ABI 6 it also scopes
+    abstract sockets and signals. A seccomp filter refuses `socket(AF_UNIX)` and
+    `io_uring_setup`, because Landlock cannot stop a connection to a Unix socket file. What
+    applied is written to `sandbox.json`. A kernel that refuses gets an unconfined engine and
+    a report that says why. `landlock.py` is standard-library only; the lifeline loads it by
+    path.
+  - Windows: the engine starts suspended. Its token is lowered to low integrity and read
+    back (`integrity.lower`), its temporary folder is labelled low (`label_low`), and it is
+    resumed inside the job object. If lowering fails, it starts at the normal level,
+    reported as basic with the reason.
+- **Client** (`client.py`): `NativeClient` is the OpenAI-compatible client, bound to an
+  instance for one call, stoppable while the engine still reads the prompt.
+- **Routes** (`api/routes/native_runtime.py`): status (readable with the engine off), setup,
+  install (streamed progress), rollback, preferences, models, downloads, import, speed check,
+  and the engine's licences (`THIRD_PARTY_NOTICES.md`).
+
+The public CI check `.github/scripts/check_native_runtime.py` covers install verification, the
+supervisor and client against a fake server, and the sandbox on each operating system, with
+no model. The full suite, including real engines, is in the private test repository.
 
 ## Connectors and connected accounts
 

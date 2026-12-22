@@ -61,6 +61,8 @@ jobs:
         run: python -m unittest discover -s .github/scripts -p check_workspace_safety.py -v
       - name: Verify the CLI sign-in, the agent loop and platform-sensitive answers
         run: python -m unittest discover -s .github/scripts -p check_platform.py -v
+      - name: Verify the built-in engine installs, answers and is confined, without a model
+        run: python -m unittest discover -s .github/scripts -p check_native_runtime.py -v
       - name: Start Neo and verify the Tools API
         run: python .github/scripts/smoke_neo.py
 
@@ -110,6 +112,16 @@ jobs:
             -d '{"username":"ci","password":"ci-password"}' http://127.0.0.1:18000/api/account-profiles
           curl -s -b jar http://127.0.0.1:18000/api/health/ready | tee ready.json
           grep -q '"connector_key":{"ok":true' ready.json
+      - name: The built-in engine could install here, and what protects it in a container
+        run: |
+          docker exec neo-ci python -c "
+          from app.services.native_runtime import host, installer, sandbox
+          package = installer.choose_package()
+          problems = host.preflight(package)
+          print('package:', package.name, 'problems:', problems)
+          print('protection:', sandbox.protection())
+          assert not problems, problems
+          "
       - name: The connector key survives a restart, private
         run: |
           before="$(docker exec neo-ci sha256sum /app/data/secrets/connector-master-key)"

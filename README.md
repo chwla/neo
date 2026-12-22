@@ -37,6 +37,11 @@ Google account.
   Code with PKCE and atomic token rotation, with tokens sealed per profile with AES-GCM and
   never returned by read APIs. External or workspace writes need explicit approval, and
   connecting an account requires a signed-in profile; guest sessions cannot.
+- An optional built-in engine (llama.cpp's `llama-server`, off by default; validated on Apple
+  Silicon, a preview elsewhere) that runs local models without Ollama. Neo downloads one
+  pinned, fingerprint-checked build, suggests models that fit the computer, and runs each in
+  the operating system's sandbox where it has one. See
+  [docs/setup.md](docs/setup.md#built-in-engine-preview).
 
 ## Architecture
 
@@ -239,6 +244,10 @@ and `docker compose up` are equivalent. To use a SearXNG you run yourself, set
 On Docker Desktop, `host.docker.internal` is normally available without the explicit
 `--add-host` option.
 
+Ollama on the host is optional once the built-in engine is on (`-e NEO_NATIVE_RUNTIME_ENABLED=true`,
+or the same line in `.env` for Compose). It runs models inside the container on the processor,
+and keeps the engine and its models in the data volume (`NEO_NATIVE_HOME=/app/data/native`).
+
 Persistent state is under `/app/data`; do not run the container without a volume if the
 profile must survive replacement. The image runs as the unprivileged `neo` user.
 
@@ -322,15 +331,38 @@ row that says "supported" has that capability working the same way on every plat
 | Commands and test runs sandboxed | Seatbelt | **no**: each run needs your approval | **no**: each run needs your approval | **no**: each run needs your approval |
 | External coding CLIs (Claude Code, Codex, …) | supported | **refused** (no validated sandbox) | **refused** (no validated sandbox) | **refused** |
 | External CLI sign-in through a terminal | supported | supported | **no** (no pseudo-terminal) | n/a |
+| Built-in engine (opt-in) | Apple Silicon: Metal or processor (validated, below); Intel: processor (preview) | preview: x86-64 processor or Vulkan; arm64 processor | preview: x86-64 processor or Vulkan | preview: processor only |
+| Built-in engine protection | Seatbelt: full | Landlock: full on Linux 6.7+, partial on 5.13 to 6.6, basic without it | low integrity: partial (it can read your files) | Landlock where Docker allows it |
 | Browsers | Chrome, Edge 111+ / Firefox 121+ / Safari 16.2+ (iOS 16.2+): the floor in `browserslist` (`frontend/package.json`) |
 
 A Linux or Windows sandbox for commands, tests and external CLIs is not in this release; the
 per-run approval, with the exposure spelled out on the card, is the rule until it is.
 
+The built-in engine is off unless `NEO_NATIVE_RUNTIME_ENABLED` is on. It is validated on the
+configuration it has been run on: a MacBook with an M5 and 32 GB on macOS 26.7, with the pinned
+build (llama.cpp `b12977`, `macos-arm64`) running models on Metal and on the processor, under
+Seatbelt at full protection. Other Apple Silicon Macs are expected to behave the same but have
+not been run. Everything else is a preview:
+
+- **Linux:** checked in containers without a model. On arm64 (Docker Desktop, Linux 6.12),
+  Landlock and the socket filter were applied and every probe from inside the engine was
+  denied. On x86-64 emulated on Apple Silicon, Landlock was unavailable and the protection
+  was reported as Basic. No model has been run on Linux, and no physical x86-64 machine or
+  Vulkan device has been checked.
+- **Windows:** low integrity is covered by tests only. No model, Vulkan device or antivirus
+  product has been checked on Windows hardware.
+- **Intel Macs and Docker:** not run with a model.
+
+Where each build has been run and checked is recorded per package in
+`app/services/native_runtime/data/runtime_manifest.json` (`validated`). Settings → Advanced →
+Built-in engine shows the protection an engine actually got, and why when it is less.
+
 Every push runs `.github/workflows/ci.yml`: lint, the workspace-containment and data-safety
 checks, the agent-loop and CLI checks, and a startup smoke on macOS, Linux and Windows
 (Python 3.12, 3.13 and 3.14), the frontend production build on all three, and the Docker
-image smoke test. The scripts are in `.github/scripts/`.
+image smoke test. The built-in engine is checked there without a model: install verification
+against a fixture archive, the supervisor and client against a fake server, and its sandbox
+enforced on each operating system. The scripts are in `.github/scripts/`.
 
 ## Validation
 
@@ -377,3 +409,6 @@ Neo is licensed under the [Apache License 2.0](LICENSE). Copyright 2026 Soham Ch
 
 This license applies to the entire codebase, including every version and commit of Neo
 published in this repository before this notice was added.
+
+The built-in engine Neo downloads (llama.cpp) is third-party software under its own
+licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

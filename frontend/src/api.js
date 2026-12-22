@@ -813,6 +813,7 @@ export const api = {
     request("/native-runtime/install", { method: "POST", body: JSON.stringify({ path }) }),
   engineStatus: () => request("/native-runtime"),
   engineRollback: () => request("/native-runtime/rollback", { method: "POST" }),
+  engineNotices: () => request("/native-runtime/notices"),
   saveEngineOption: (change) =>
     request("/native-runtime/preferences", { method: "PUT", body: JSON.stringify(change) }),
   setModelFolder: (path) =>

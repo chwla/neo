@@ -295,6 +295,7 @@ These recur across the codebase; follow them in new code.
 | Memory health / retrieval / context | `MemoryRetrieval.jsx`, `ContextMemory.jsx`, `WorkspaceOrchestration.jsx`, `Continuity.jsx`, `Bundles.jsx` | matching routes |
 | Preferences | `AppearanceSettings`, `BackgroundSettings`, `KeyboardSettings`, `VoiceSettings`, `SidebarItemsSettings`, `AccountSettings` | `/appearance`, `/keybindings`, `/voice`, `/sidebar-nav` |
 | Web search | `WebSearch.jsx` | `/web-search` |
+| Built-in engine: setup, settings, protection, licences | `LocalSetup.jsx`, `LocalAiCard.jsx`, `EngineSettings.jsx`, `localAi.js` + `useLocalAi.js` (store), `localAiParts.jsx`, `localAi.css` | `/native-runtime` |
 
 ## Tests and benchmarks
 

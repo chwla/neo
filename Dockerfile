@@ -40,7 +40,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NEO_DEFAULT_MODEL=qwen3-coder:30b \
     NEO_SEARXNG_SOURCE_DIR=/opt/searxng \
     NEO_SEARXNG_SETTINGS_PATH=/opt/searxng/settings.yml \
+    NEO_NATIVE_HOME=/app/data/native \
     OLLAMA_BASE_URL=http://host.docker.internal:11434
+
+# The built-in engine (llama.cpp) is off unless NEO_NATIVE_RUNTIME_ENABLED=true. Its
+# home is on the data volume, so the engine and the models downloaded for it survive
+# a container replacement; the default, under the user's home folder, would not, and
+# is not writable when the container runs as NEO_UID. In a container it runs on the
+# processor: Docker passes no GPU through here.
 
 # Voice input is off by default. faster-whisper drags in ctranslate2, onnxruntime,
 # tokenizers and PyAV -- a few hundred megabytes -- which is far too much to impose on
@@ -50,12 +57,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 ARG WITH_VOICE=0
 
 WORKDIR /app
+# libgomp (OpenMP) is what the built-in engine's Linux build and CTranslate2 (voice
+# input) both link against; the slim base image does not carry it, and without it the
+# engine refuses to install. It is a few hundred kilobytes.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 # LICENSE and NOTICE travel with the image: Apache-2.0 asks that a redistribution
-# carry both. requirements.txt is the lock exported for pip (see its header).
-COPY pyproject.toml README.md LICENSE NOTICE requirements.txt ./
+# carry both, and THIRD_PARTY_NOTICES.md lists the licences of the engine Neo can
+# download. requirements.txt is the lock exported for pip (see its header).
+COPY pyproject.toml README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md requirements.txt ./
 COPY app/ ./app/
 # Group 0 with group-write is what lets the container run as an arbitrary uid.
 # Linux bind mounts keep the host's ownership, so a Linux user has to run the
@@ -64,14 +75,6 @@ COPY app/ ./app/
 # they are no longer running as.
 # ARG has to be restated after WORKDIR to be visible to this RUN.
 ARG WITH_VOICE
-# libgomp is what CTranslate2 links against for its thread pool; the slim base image
-# does not carry it, and without it `import ctranslate2` fails at first use rather
-# than at build time.
-RUN if [ "$WITH_VOICE" = "1" ]; then \
-        apt-get update \
-        && apt-get install -y --no-install-recommends libgomp1 \
-        && rm -rf /var/lib/apt/lists/*; \
-    fi
 # The pinned runtime set first, so the image runs the versions that were tested
 # and audited rather than whatever satisfies pyproject's lower bounds on build day.
 # The voice extra is not in the export and still resolves on top of it.

@@ -7,7 +7,10 @@ launch:
   one (the developer override is reported as unverified instead);
 * gets a fresh 256-bit key in an owner-only file under this Neo's data root, a free
   loopback port, a clean environment and its own temporary folder;
-* runs confined by the platform sandbox where there is one (``sandbox.py``);
+* runs confined by the platform sandbox where there is one (``sandbox.py``), and
+  records the protection it really got: Seatbelt wraps the command, the lifeline applies
+  Landlock and reports it, and on Windows the engine's token is lowered while it is
+  still suspended and read back;
 * is tied to Neo's life: on POSIX through the lifeline (``lifeline.py``), which stops
   the engine when Neo's end of a pipe closes, however Neo exits; on Windows through a
   job object the system closes with Neo.
@@ -43,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.core.paths import IS_WINDOWS, fsync_file, install_root, remove_tree, rename_durably
-from app.services.native_runtime import procinfo, sandbox, shader_cache
+from app.services.native_runtime import integrity, procinfo, sandbox, shader_cache
 from app.services.native_runtime.installer import active_runtime, clean_env
 from app.services.native_runtime.launch import HOST, LaunchConfig, server_args
 from app.services.native_runtime.paths import ensure_private_dir, instances_dir, native_home
@@ -53,6 +56,9 @@ _LOG = logging.getLogger(__name__)
 LIFELINE = Path(__file__).with_name("lifeline.py")
 RECORD = "instance.json"
 KEY_FILE = "key"
+#: The Landlock rules the lifeline applies, and its report of what it applied.
+RULES_FILE = "confine.json"
+SANDBOX_REPORT = "sandbox.json"
 #: Ports never used, whatever the system offers: other services Neo knows about.
 _RESERVED_PORTS = frozenset({8000, 8080, 6333, 11434})
 _PORT_ATTEMPTS = 5
@@ -229,6 +235,12 @@ def _write_key(path: Path, key: str) -> None:
         from app.core.paths import restrict_to_owner
 
         restrict_to_owner(path)
+
+
+def _write_private(path: Path, text: str) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 def _write_record(folder: Path, data: dict) -> None:
@@ -470,6 +482,12 @@ class Supervisor:
         ensure_private_dir(instances_dir())
         ensure_private_dir(instance.folder)
         ensure_private_dir(instance.folder / "tmp")
+        if IS_WINDOWS and sandbox.protection().sandbox == "low-integrity":
+            try:
+                # Its one writable folder: everything else stays above its level.
+                integrity.label_low(instance.folder / "tmp")
+            except OSError as exc:
+                _LOG.warning("native_low_label_failed error=%s", exc)
 
     def _launch(self, instance: Instance) -> None:
         server = instance.server
@@ -514,6 +532,7 @@ class Supervisor:
             runtime_dir=server.parent,
             writable_dir=instance.folder / "tmp",
             denied_trees=_denied_trees(),
+            port=instance.port,
         )
         argv, instance.protection = sandbox.wrap(argv, confinement)
         env = {**clean_env(instance.folder / "tmp"), **instance.shader_env}
@@ -521,28 +540,34 @@ class Supervisor:
         instance.locked_before = procinfo.locked_memory()
         started = time.monotonic()
         if IS_WINDOWS:
-            from app.core.processes import ProcessTree
-
-            tree = ProcessTree(
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                env=env, cwd=cwd, creationflags=0x08000000,  # CREATE_NO_WINDOW
-            )
-            instance.tree = tree
-            instance.process = tree.process
-            engine_pid = tree.process.pid
+            engine_pid = self._spawn_windows(instance, argv, env, cwd)
+            self._watch(instance, started)
         else:
             pid_file = instance.folder / "engine.pid"
-            with contextlib.suppress(FileNotFoundError):
-                pid_file.unlink()
+            report_file = instance.folder / SANDBOX_REPORT
+            for stale in (pid_file, report_file):
+                with contextlib.suppress(FileNotFoundError):
+                    stale.unlink()
+            lifeline = [sys.executable, "-I", str(LIFELINE), "--pid-file", str(pid_file)]
+            if instance.protection.sandbox == "landlock":
+                rules_file = instance.folder / RULES_FILE
+                _write_private(rules_file, json.dumps(sandbox.landlock_rules(confinement)))
+                lifeline += ["--confine", str(rules_file), "--status-file", str(report_file)]
             instance.process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-                [sys.executable, "-I", str(LIFELINE), "--pid-file", str(pid_file), "--", *argv],
+                [*lifeline, "--", *argv],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=env, cwd=cwd, start_new_session=True, close_fds=True,
             )
             self._watch(instance, started)
             engine_pid = self._read_pid(instance, pid_file)
-        if IS_WINDOWS:
-            self._watch(instance, started)
+            if instance.protection.sandbox == "landlock":
+                report = None
+                with contextlib.suppress(OSError, ValueError):
+                    report = json.loads(report_file.read_text(encoding="utf-8"))
+                instance.protection = sandbox.from_report(report)
+        if instance.protection.level == "basic" and sandbox.protection().sandbox:
+            _LOG.warning("native_sandbox_not_applied id=%s reason=%s", instance.id,
+                         instance.protection.reason)
         engine = procinfo.identity(engine_pid)
         if engine is not None:
             # The start time survives sandbox-exec's exec; the executable becomes the server.
@@ -556,6 +581,38 @@ class Supervisor:
             "created": time.time(),
         })
         instance.started_at = time.time()
+
+    def _spawn_windows(self, instance: Instance, argv: list[str], env: dict, cwd: str) -> int:
+        """Start the engine in its job object, at low integrity when that is expected.
+
+        Its token is lowered while it is suspended, before any of its code runs. Should
+        Windows refuse, it starts again with the baseline protections, and says why.
+        """
+
+        from app.core.processes import ProcessTree
+
+        def start(before_resume=None) -> ProcessTree:
+            return ProcessTree(
+                argv, before_resume=before_resume, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd,
+                creationflags=0x08000000,  # CREATE_NO_WINDOW
+            )
+
+        expected = instance.protection
+        if expected.sandbox == "low-integrity":
+            try:
+                tree = start(integrity.lower)
+                instance.protection = sandbox.windows_obtained(tree.process.pid)
+            except OSError as exc:
+                tree = start()
+                instance.protection = sandbox.Protection(
+                    "basic", None, reason=f"the engine could not be started at low integrity: {exc}"
+                )
+        else:
+            tree = start()
+        instance.tree = tree
+        instance.process = tree.process
+        return tree.process.pid
 
     def _watch(self, instance: Instance, started: float) -> None:
         threading.Thread(target=self._read_output, args=(instance,), daemon=True,

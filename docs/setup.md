@@ -30,7 +30,7 @@ table lists every difference.
 
 ## Choose a model
 
-Neo talks to a model over HTTP. Two options:
+Neo talks to a model over HTTP. Three options:
 
 **Ollama (default).** Install Ollama, start it, and pull a chat model:
 
@@ -48,6 +48,10 @@ Optional extras Neo will use when present:
 | `qwen2.5vl:7b` | Describing gallery images | `NEO_VISION_MODEL` |
 
 Without an embedding model, recall falls back to keyword search; chat still works.
+
+**Neo's built-in engine.** Runs models without Ollama; off unless
+`NEO_NATIVE_RUNTIME_ENABLED=true`. Validated on Apple Silicon, a preview elsewhere. See
+[Built-in engine](#built-in-engine-preview).
 
 **OpenAI-compatible endpoint.** Set `NEO_OPENAI_COMPAT_BASE_URL`, `NEO_OPENAI_COMPAT_MODEL`,
 and put the key in the environment variable named by `NEO_OPENAI_COMPAT_API_KEY_REF`
@@ -299,14 +303,95 @@ Standard. With a GPU or a hosted API, a few minutes.
   It runs through the normal job pipeline (the run appears in Research history) and prints
   status, timings, findings and whether every citation resolves.
 
+### Built-in engine (preview)
+
+Neo can run local models itself, without Ollama, through llama.cpp's `llama-server`. It is
+off unless you turn it on, in `.env` or the environment Neo starts with:
+
+```bash
+NEO_NATIVE_RUNTIME_ENABLED=true
+```
+
+Then restart Neo. With it on:
+
+- Neo offers models that fit the computer. Choosing one downloads the engine (12 to 39 MB:
+  one pinned llama.cpp build, whose fingerprint Neo checks before using it), the model, and
+  a small model for memory search. A model with its own licence terms shows them first.
+- **Neo built-in** appears in the model picker beside your other providers.
+- Ollama keeps working as before. Your Ollama models, chats and settings are not changed or
+  moved. Turning the engine off again (remove the line, restart) leaves Neo as it was; the
+  engine and any models it downloaded stay on disk until you delete them.
+- **Settings → Advanced → Built-in engine** shows its version, where it runs models (graphics
+  or processor), how long an unused model stays loaded, an optional speed check, its
+  protection, and the licences of the engine's components.
+
+| Computer | Runs models on | Needs |
+|---|---|---|
+| Mac with Apple Silicon | graphics (Metal) or processor | macOS 13.3 or later |
+| Mac with Intel | processor | macOS 13.3 or later |
+| Linux x86-64 | graphics (Vulkan) or processor | glibc 2.34+, OpenSSL 3, `libgomp1`; for graphics, `libvulkan1` and a Vulkan driver |
+| Linux arm64 | processor | glibc 2.34+, OpenSSL 3, `libgomp1` |
+| Windows x86-64 | graphics (Vulkan) or processor | |
+
+NVIDIA CUDA and AMD ROCm builds and Windows on Arm are not offered yet. When a computer
+cannot run the engine, Neo says why instead of offering it.
+
+One copy of the engine and of each model serves every profile on the computer. They live in
+`~/Library/Application Support/Neo` (macOS), `%LOCALAPPDATA%\Neo` (Windows) or
+`${XDG_DATA_HOME:-~/.local/share}/neo` (Linux); set `NEO_NATIVE_HOME` to use another folder.
+
+Without internet, install the engine from the exact release archive Neo pins, copied over
+from another computer: **Settings → Advanced → Built-in engine → Install from a file**, or
+`python scripts/setup_native_runtime.py --from-file ARCHIVE`. Models can be imported from a
+GGUF file. The engine itself never uses the network: Neo always starts it offline.
+
+#### How the engine is protected
+
+A model file is data the engine parses, and parsers have had bugs, so Neo treats the engine
+as untrusted. Everywhere, it listens only on this computer's loopback address with a fresh
+key each launch, starts offline in a clean environment, runs only the verified binary, and
+stops when Neo stops. Where the operating system has a sandbox, Neo also confines it:
+
+| System | Sandbox | Level | The engine cannot | Not covered |
+|---|---|---|---|---|
+| macOS | Seatbelt | Full | read your files or Neo's data (only the model it runs); write outside its own temporary folder; make network connections | |
+| Linux 6.7 or later | Landlock, plus a filter that blocks Unix sockets | Full | the same three | signalling your other programs, before Linux 6.12 |
+| Linux 5.13 to 6.6 | the same | Partial | read your files or Neo's data; write outside its own temporary folder | network connections |
+| Windows | low integrity | Partial | change your files or Neo's data (only its own temporary folder); interfere with Neo or your other programs | reading your files; network connections (Windows does not enforce them) |
+| Anything else | none | Basic | | all of the above |
+
+The Protection line under **Built-in engine** says which applies and what is not covered.
+When a sandbox is missing or cannot be applied (a kernel with Landlock turned off, a container
+that blocks it, an x86-64 container emulated on Apple Silicon), the engine still runs and the
+line says **Basic**, with the reason. A loaded model that got less than expected is named
+there too. `NEO_NATIVE_SANDBOX=false` turns the sandbox off and is shown the same way.
+
+The table describes what each sandbox is built to enforce. What has actually been run:
+
+- **Validated:** a MacBook with an M5 and 32 GB, macOS 26.7, with the `macos-arm64` build of
+  llama.cpp `b12977` on Metal and on the processor, under Seatbelt (Full). Other Apple Silicon
+  Macs are expected to behave the same but have not been run.
+- **Preview, Linux:** containers only, without a model. On arm64 (Linux 6.12) Landlock and
+  the socket filter held against every probe. On x86-64 emulated on Apple Silicon, Landlock
+  was unavailable and the line said Basic.
+- **Preview, Windows, Intel Macs and Docker:** no model run yet. Windows low integrity is
+  covered by tests only.
+
+Each engine build's checks are listed per package (`validated`) in
+`app/services/native_runtime/data/runtime_manifest.json`.
+
+In Docker, the image carries what the Linux engine needs and keeps the engine and its models
+in the data volume. It runs models on the processor; Landlock applies when Docker's seccomp
+profile allows it (Docker Desktop's does).
+
 ### Low-end and CPU-only machines
 
 Neo does the same things on every machine. On a modest one it changes how it spends the
 machine, not what it does. **Settings → General → Performance** offers three choices:
 
-- **Auto** (the default) decides for you. The model counts as Light when Ollama runs it on the
-  processor, or when Neo has measured it reading prompts at under about 150 tokens a second or
-  writing at under 10. Drawing counts as Light when your system asks for reduced motion or
+- **Auto** (the default) decides for you. The model counts as Light when it runs on the
+  processor (in Ollama or the built-in engine), or when Neo has measured it reading prompts at
+  under about 150 tokens a second or writing at under 10. Drawing counts as Light when your system asks for reduced motion or
   transparency, when the moving background cannot keep up, or on a device with four or fewer
   processor threads. Auto switches the model's tier at most once a day. The status lines
   under the setting say what Auto decided and why.
@@ -326,19 +411,22 @@ On Light:
 
 Whatever the tier, on any local model running on the CPU:
 
-- The conversation prompt is laid out so that Ollama can reuse what it has already read.
+- The conversation prompt is laid out so that the engine can reuse what it has already read.
   A long conversation only reads the newest exchange each turn.
 - After each reply Neo reads the next turn's fixed text while you type. A short greeting
   sends only the short core of the instructions.
 - The context size is chosen from the memory your machine has free, and changed rarely,
   since every change reloads the model. Agent steps size their replies to fit it.
 
-Two things help a low-end machine most:
+Three things help a low-end machine most:
 
 - Serve the built interface (`cd frontend && npm run build`, then open port 8000) instead of
   the development server, which recompiles in the browser and costs CPU the model needs.
 - Close other memory-hungry apps. Neo sizes its requests to the memory it finds free, but
-  Ollama keeps its own prompt cache in memory as well.
+  the engine keeps its own prompt cache in memory as well.
+- On the built-in engine, run the optional speed check under **Built-in engine**. With
+  graphics built into the processor, Neo runs models on the processor unless the check found
+  the graphics faster.
 
 ### Connecting a Google account
 

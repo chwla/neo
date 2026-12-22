@@ -16,6 +16,18 @@ import "./localAi.css";
 const LOOK_EVERY_MS = 4000;
 const PLACE = { gpu: "graphics", cpu: "processor" };
 const KEEP = { "5m": "5 minutes", "30m": "30 minutes", "2h": "2 hours", "-1": "Until Neo closes" };
+const LEVEL_RANK = { basic: 0, partial: 1, full: 2 };
+const LEVEL_NAME = { basic: "basic", partial: "partial", full: "full" };
+
+/** The engine's protection in a sentence, from what the system actually confines. */
+export function protectionText({ level, confined }) {
+  if (level === "basic" || !confined?.length) {
+    return "Basic. It only listens to Neo and never downloads anything, but the system does not keep it away from your files.";
+  }
+  const parts = confined.map((each) => `it ${each}`);
+  const sentence = parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0];
+  return `${level === "full" ? "Full" : "Partial"}. ${sentence[0].toUpperCase()}${sentence.slice(1)}.`;
+}
 const STAGE = {
   downloading: "Downloading", copying: "Copying", verifying: "Checking it",
   extracting: "Unpacking", checking: "Trying it", activating: "Almost done",
@@ -76,6 +88,31 @@ function PathForm({ label, button, busy, onSave, children = null }) {
   );
 }
 
+// The engine's licences, fetched the first time someone opens them.
+function Notices() {
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const asked = useRef(false);
+
+  function open(event) {
+    if (!event.currentTarget.open || asked.current) return;
+    asked.current = true;
+    api.engineNotices().then((answer) => setText(answer.text), (caught) => {
+      asked.current = false;
+      setError(caught.message);
+    });
+  }
+
+  return (
+    <details onToggle={open}>
+      <summary>Licences</summary>
+      {text ? <pre className="la-engine-notices" tabIndex={0}>{text}</pre>
+        : error ? <div className="neo-error" role="alert">{error}</div>
+          : <p role="status" className="la-checking">Loading…</p>}
+    </details>
+  );
+}
+
 export default function EngineSettings() {
   const [status, setStatus] = useState(null);
   const [disk, setDisk] = useState(null);
@@ -120,6 +157,9 @@ export default function EngineSettings() {
   const { installed, choice, protection, options, device } = status;
   const usable = installed && (installed.verified || !installed.install_id);
   const loaded = status.instances.filter((each) => each.state === "ready");
+  // What a running engine really got can be less than expected (a kernel or Windows refused).
+  const weaker = loaded.find((each) => each.protection
+    && LEVEL_RANK[each.protection.level] < LEVEL_RANK[protection.level]);
   const events = [...status.memory_events].reverse();
   const save = (name) => (value) => run(() => api.saveEngineOption({ [name]: value }));
 
@@ -143,10 +183,14 @@ export default function EngineSettings() {
         </div>
         <div>
           <dt>Protection</dt>
-          <dd>{protection.level === "full"
-            ? "Full. It cannot read your files or Neo's data, only the model it runs, and it cannot use the internet."
-            : "Basic. It only listens to Neo and never downloads anything, but the system does not keep it away from your files."}
+          <dd>{protectionText(protection)}
+            {protection.level !== "basic" && protection.exceptions.length
+              ? <small>Not covered: {protection.exceptions.join("; ")}.</small> : null}
             {protection.reason ? <small>Why: {protection.reason}.</small> : null}
+            {weaker ? (
+              <small>{weaker.name} is running with {LEVEL_NAME[weaker.protection.level]} protection
+                {weaker.protection.reason ? `: ${weaker.protection.reason}` : ""}.</small>
+            ) : null}
           </dd>
         </div>
         <Choice id="engine-device" label="Runs models on" option={options.device} busy={busy}
@@ -212,6 +256,7 @@ export default function EngineSettings() {
           <PathForm label="Where the file is on this computer" button="Install" busy={busy} onSave={(path) => run(() => api.localAiEngineInstall(path))} />
         </details>
       )}
+      <Notices />
     </div>
   );
 }
