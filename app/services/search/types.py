@@ -89,6 +89,12 @@ class SearchResult(BaseModel):
     relevance_reasons: list[str] = Field(default_factory=list)
 
 
+APPROVAL_BLOCK_MESSAGE = (
+    "I didn't search the web because the rewritten query or its extra context requires "
+    "approval. Nothing was sent to a search provider."
+)
+
+
 class WebSearchResponse(BaseModel):
     source_label_json: str | None = None
     query: str
@@ -98,9 +104,8 @@ class WebSearchResponse(BaseModel):
     provider_query: str | None = None
     attempted_providers: dict[str, str] = Field(default_factory=dict)
     provider_attempts: list[dict[str, object]] = Field(default_factory=list)
-    #: Set when the search was refused before anything was sent (``query_guard``), which is
-    #: neither an empty result nor a provider failure.
-    blocked: Literal["privacy"] | None = None
+    #: Set when a privacy or provenance check refused the search before dispatch.
+    blocked: Literal["privacy", "approval"] | None = None
 
 
 class PageBlock(BaseModel):

@@ -112,7 +112,12 @@ from app.services.search.live_data import (
     local_datetime_answer,
 )
 from app.services.search.temporal import audit_answer, guard_unsourced_status
-from app.services.search.types import ResolvedSearchIntent, SearchIntentKind, SearchOptions
+from app.services.search.types import (
+    APPROVAL_BLOCK_MESSAGE,
+    ResolvedSearchIntent,
+    SearchIntentKind,
+    SearchOptions,
+)
 from app.services.source_citations import CitationFormatter
 from app.services.symbol_awareness.service import SymbolAwarenessService
 from app.services.tasks import TaskContextService
@@ -1305,7 +1310,9 @@ class NeoChatService:
         project_context, task_context = self._workspace_context(prompt)
         internal_intent = resolve_internal_chat_intent(prompt)
         git_direct_reply = (
-            self.git_context.answer_for_prompt(prompt)
+            self.git_context.answer_for_prompt(
+                prompt, repo_id=getattr(self.store.get_chat(chat_id), "repo_id", None)
+            )
             if internal_intent is not None and internal_intent.feature == "git"
             else None
         )
@@ -1611,7 +1618,7 @@ class NeoChatService:
                 if recovery.get("result") == "search_failed":
                     reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
                 elif recovery.get("result") == "search_blocked":
-                    reply = f"{reply.rstrip()}\n\n{_SEARCH_BLOCKED_REPLY}"
+                    reply = f"{reply.rstrip()}\n\n{_search_block_reply(web_context)}"
                 recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
                 self._timings["recovery"] = recovery
             reply = self._with_image_note(reply)
@@ -1938,7 +1945,9 @@ class NeoChatService:
         project_context, task_context = self._workspace_context(prompt)
         internal_intent = resolve_internal_chat_intent(prompt)
         git_direct_reply = (
-            self.git_context.answer_for_prompt(prompt)
+            self.git_context.answer_for_prompt(
+                prompt, repo_id=getattr(self.store.get_chat(chat_id), "repo_id", None)
+            )
             if internal_intent is not None and internal_intent.feature == "git"
             else None
         )
@@ -2546,7 +2555,7 @@ class NeoChatService:
             if recovery.get("result") == "search_failed":
                 reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
             elif recovery.get("result") == "search_blocked":
-                reply = f"{reply.rstrip()}\n\n{_SEARCH_BLOCKED_REPLY}"
+                reply = f"{reply.rstrip()}\n\n{_search_block_reply(recovered_context)}"
             recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
             self._timings["recovery"] = recovery
             self._routing_diagnostic(
@@ -4358,7 +4367,7 @@ class NeoChatService:
         if web_context.citations:
             return None
         if _search_blocked(web_context):
-            return _SEARCH_BLOCKED_REPLY
+            return _search_block_reply(web_context)
         if "disabled" in (web_context.warning or "").lower():
             return "I can't check that online right now because web search is turned off."
         return "I searched the web, but couldn't find enough reliable information to answer that."
@@ -5576,6 +5585,12 @@ def _search_blocked(web_context: WebContext | None) -> bool:
     return bool(
         web_context is not None and web_context.search is not None and web_context.search.blocked
     )
+
+
+def _search_block_reply(web_context: WebContext | None) -> str:
+    if web_context and web_context.search and web_context.search.blocked == "approval":
+        return APPROVAL_BLOCK_MESSAGE
+    return _SEARCH_BLOCKED_REPLY
 
 
 def _without_usable_evidence(web_context: WebContext) -> WebContext:

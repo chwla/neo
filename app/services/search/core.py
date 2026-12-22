@@ -55,6 +55,7 @@ from app.services.search.ranking import (
     relevant_fetched_page,
 )
 from app.services.search.types import (
+    APPROVAL_BLOCK_MESSAGE,
     ComprehensiveSearchResult,
     EvidenceChunk,
     FetchedPage,
@@ -209,6 +210,24 @@ class WebSearchService:
         value = query.value if isinstance(query, Labeled) else query
         if hint or (user_text and user_text != value):
             source = join(source, Label.unknown("unlabelled_search_planner_context"))
+            # Chat cannot grant approval for unlabelled planner inputs. Report the
+            # refusal before spending a model call or marking providers unreachable.
+            if (
+                self.settings.web_search_enabled
+                and not QueryGuard(value, hint, user_text).sensitive
+            ):
+                return WebContext(
+                    query=WITHHELD,
+                    needed=True,
+                    source_label_json=to_json(source),
+                    warning=APPROVAL_BLOCK_MESSAGE,
+                    search=WebSearchResponse(
+                        query=WITHHELD,
+                        provider="none",
+                        error=APPROVAL_BLOCK_MESSAGE,
+                        blocked="approval",
+                    ),
+                )
         result = self._build_context_inner(
             value, hint=hint, options=options, user_text=user_text, source_label=source,
         )

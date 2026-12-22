@@ -31,6 +31,7 @@ GIT_INTENT = re.compile(
     r"\b(git status|repo diff|show (?:the )?diff|what changed|checkpoints?|roll back|rollback)\b",
     re.I,
 )
+_GIT_STATUS = re.compile(r"\bgit\s+status\b", re.I)
 EXCLUDE_PATTERNS = """# Neo generated-file exclusions
 __pycache__/
 *.py[cod]
@@ -654,9 +655,11 @@ class GitContextService:
             text += f"\nLast stored diff (read-only):\n{diff[:4000]}"
         return "Controlled Git context (read-only; never commit or restore from chat):\n" + text
 
-    def answer_for_prompt(self, prompt: str) -> str | None:
+    def answer_for_prompt(self, prompt: str, *, repo_id: str | None = None) -> str | None:
         if not is_internal_chat_command(prompt, "git"):
             return None
+        if _GIT_STATUS.search(prompt):
+            return self._answer_status(repo_id)
         checkpoints, _ = store.list_checkpoints(limit=5)
         if not checkpoints:
             return (
@@ -670,6 +673,27 @@ class GitContextService:
             f"status {latest['status']}. Files: {files or 'none recorded'}. "
             "Commit and restore actions require explicit confirmation in the Git panel."
         )
+
+    @staticmethod
+    def _answer_status(repo_id: str | None) -> str:
+        if not repo_id:
+            return "No repository is attached to this chat. Attach one to check its Git status."
+        try:
+            status = GitService().status(repo_id)
+        except LookupError:
+            return "The repository attached to this chat is unavailable. Select a repository again."
+        except (OSError, RuntimeError, ValueError):
+            return "I couldn't read this repository's Git status. Check it in the Git panel."
+        if not status["available"]:
+            return "Git is not installed in this runtime."
+        if not status["initialized"]:
+            return "Neo Git checkpoints are not initialized for the attached repository."
+        branch = status["default_branch"] or "detached HEAD"
+        if status["clean"]:
+            return f"Git status for the attached repository ({branch}): working tree clean."
+        changes = len(status["changed_files"])
+        noun = "file" if changes == 1 else "files"
+        return f"Git status for the attached repository ({branch}): {changes} changed {noun}."
 
 
 def _context_text(checkpoints: list[dict]) -> str:

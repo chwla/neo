@@ -39,6 +39,9 @@ class OllamaStub(BaseHTTPRequestHandler):
             self.respond({"capabilities": ["completion", "tools"]})
             return
         messages = body["messages"]
+        if not messages:
+            self.respond({"done": True, "done_reason": "load"})
+            return
         tools = {schema["function"]["name"] for schema in body.get("tools", [])}
         created = any("Verified directory A/" in message["content"] for message in messages)
         message = {"role": "assistant"}
@@ -210,6 +213,30 @@ def smoke(directory: Path, model_port: int) -> None:
                 assert (copy / ".git" / "info" / "exclude").is_file()
                 # A change inside the managed copy, as the agent's write tool would make.
                 (copy / "main.py").write_text("print('changed')\n", encoding="utf-8")
+
+                # Chat Git status must use the attached repository, never a profile-wide
+                # checkpoint from a different project.
+                git_chat = f"/chats/{api('/chats', {})['id']}"
+
+                def git_reply() -> str:
+                    response = api(
+                        f"{git_chat}/generations",
+                        {"prompt": "Show me the git status of my repo.", "mode": "chat"},
+                    )
+                    generation_id = response["generation"]["id"]
+                    until = time.monotonic() + 30
+                    while time.monotonic() < until:
+                        state = api(f"{git_chat}/generations/{generation_id}")
+                        if state["status"] == "completed":
+                            return api(git_chat)["messages"][-1]["content"]
+                        assert state["status"] in {"queued", "running"}, state
+                        time.sleep(0.25)
+                    raise AssertionError("Git status chat turn did not complete.")
+
+                assert "No repository is attached" in git_reply()
+                api(git_chat, {"repo_id": managed["id"]}, method="PATCH")
+                assert "1 changed file." in git_reply()
+
                 created = api(f"/git/repos/{managed['id']}/checkpoints",
                               {"title": "Smoke checkpoint", "confirm": True})
                 assert created["checkpoint"]["commit_sha"], created
