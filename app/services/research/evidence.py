@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date
 from itertools import zip_longest
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from app.services.research.capability import items_per_call
 from app.services.research.llm_json import (
@@ -55,6 +55,7 @@ from app.services.research.types import (
     ClaimFit,
     ClaimScope,
     ContradictionGroup,
+    Entity,
     EvidenceItem,
     EvidenceTarget,
     FreshnessFit,
@@ -137,6 +138,28 @@ Output in this shape, replacing every <...>; never copy it:
  "sentence_ids": ["<sentence numbers>"], "evidence_scope": "<record|instance|general>"}]},
  {"chunk_id": "<chunk id>", "findings": []}]}
 """
+SUBJECT_INSTRUCTIONS = """\
+Each page was found while looking for an answer to the question. For each page give:
+- about: the name of the one thing the page is about, and nothing else. Its title says it.
+- usable: "yes" or "no", as the input's usable defines them.
+
+Output in this shape, one entry per page, replacing every <...>; never copy it:
+{"items": [{"about": "<name>", "id": <page id>, "usable": "<yes|no>"}]}
+"""
+#: Pages checked per call: more than a step usually leaves open, few enough to answer in full.
+_SUBJECT_BATCH = 6
+#: A page that names what was asked in this share of its parts, and in more than a few of them,
+#: is about it, whatever its title. On 40 real pages about something else it was 27% at most.
+_NAMED_THROUGHOUT = 0.3
+_NAMED_AT_LEAST = 3
+#: Words after which a thing is only what the sentence compares its own subject with.
+_COMPARED_WITH = re.compile(
+    r"\b(?:than|compared (?:to|with)|relative to|similar to|unlike|versus|vs|such as|like)\b",
+    re.IGNORECASE,
+)
+#: What a site adds after a page's own title: " - Wikipedia", " | Health".
+_TITLE_TAIL = re.compile(r"\s+[-\u2013\u2014|]\s+[^-\u2013\u2014|]{2,40}$")
+_FOOTNOTE_MARK = re.compile(r"\[\s?[0-9a-z]{1,4}\s?\]")
 #: A claim left as the output shape's placeholder, or copied from an example, states nothing.
 _PLACEHOLDER_CLAIM = re.compile(r"^\s*<[^<>]{0,80}>\s*$|battery lasts ten hours", re.IGNORECASE)
 #: Text addressed to whoever is reading -- or to an AI -- rather than stating something.
@@ -226,6 +249,32 @@ class _JudgeOutput(BaseModel):
     sources: list[_SourceRoleLabel] = Field(default_factory=list)
 
 
+class _SubjectVerdict(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # Naming the thing first is what makes a small model's answer right.
+    about: str = ""
+    id: int = 0
+    usable: str = Field(default="", json_schema_extra={"enum": ["no", "yes"]})
+
+
+class _SubjectOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    items: list[_SubjectVerdict] = Field(default_factory=list)
+
+    @classmethod
+    def for_pages(cls, count: int) -> type[_SubjectOutput]:
+        """The same answer, one entry per page: a small model left to itself stops after one.
+
+        Only the decoding is told the number. An answer that comes back short is still read, and
+        the pages missing from it count as unchecked.
+        """
+        entries = Field(default_factory=list, json_schema_extra={"minItems": count,
+                                                                 "maxItems": count})
+        return create_model(cls.__name__, __base__=cls, items=(list[_SubjectVerdict], entries))
+
+
 @dataclass
 class JudgeResult:
     """What one round of judging produced."""
@@ -253,6 +302,11 @@ class EvidencePool:
         self.chunks: dict[str, Chunk] = {}
         self.sources: dict[str, ResearchSource] = {}
         self.judged: set[tuple[str, str]] = set()
+        #: (page, what was asked about) -> whether the page can speak for it: False when the
+        #: page is about another thing of that kind.
+        self.usable: dict[tuple[str, str], bool] = {}
+        #: (page, names of what was asked about) -> whether the page's own text keeps naming it.
+        self.named_throughout: dict[tuple[str, tuple[str, ...]], bool] = {}
         #: Chunks whose judging call failed once and were put back; never put back twice.
         self.retried: set[str] = set()
 
@@ -638,7 +692,201 @@ def judge_candidates(
                             detail="no accepted finding",
                         )
                     )
+    _drop_facts_about_other_things(
+        plan, new_items, pool, llm_factory=llm_factory, budget=budget, trace=trace,
+        reserved=reserved,
+    )
     return JudgeResult(new_items, conflict_links, roles, leads)
+
+
+def _drop_facts_about_other_things(
+    plan: ResearchPlan,
+    items: list[EvidenceItem],
+    pool: EvidencePool,
+    *,
+    llm_factory: LLMFactory,
+    budget: LLMBudget,
+    trace: ResearchTrace,
+    reserved: bool,
+) -> None:
+    """Reject findings taken from a page about another thing of the kind that was asked about.
+
+    A page about one medicine says "prolonged use may cause kidney damage" without naming the
+    medicine, and code comparing names only knows the things the research plan lists. Whether
+    the page's subject is a rival of what was asked, or its cause, place or general subject,
+    takes knowing what both are, so the model is asked that one question, once per page, and
+    only when a finding's own words, its page's title and the page's text leave it open. One
+    that could not be checked is not used: a fact about something else, reported as the answer,
+    is worse than a missing one.
+    """
+    doubtful: list[tuple[EvidenceItem, str]] = []
+    unknown: dict[tuple[str, str], dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for item in items:
+        if item.status != "accepted" or not (asked := _doubtful_subject(plan, item, pool)):
+            continue
+        doubtful.append((item, asked[0]))
+        if (item.source_id, asked[0]) not in pool.usable:
+            unknown[asked][item.source_id].append(item.excerpt)
+    failure = "not answered"
+    for (asked_about, kind), pages in unknown.items():
+        source_ids = list(pages)
+        for start in range(0, len(source_ids), _SUBJECT_BATCH):
+            batch = source_ids[start : start + _SUBJECT_BATCH]
+            payload = {
+                "question": plan.query[:300],
+                "asked_about": asked_about,
+                # Spelled out for this question: a small model applies a rule about "a medicine
+                # other than ibuprofen" far better than one about "the same kind of thing".
+                "usable": {
+                    "no": f"the page is about a different {kind}, so what it says is true of that "
+                    f"one and not of {asked_about}.",
+                    "yes": f"the page is about {asked_about}, or about a cause, part, place, "
+                    "person, event, method or general subject that helps explain "
+                    f"{asked_about}.",
+                },
+                "pages": [
+                    {
+                        "id": number,
+                        "title": pool.sources[source_id].title[:120],
+                        "sentences": [
+                            normalize_ws(_FOOTNOTE_MARK.sub("", excerpt))[:240]
+                            for excerpt in pages[source_id][:2]
+                        ],
+                    }
+                    for number, source_id in enumerate(batch, 1)
+                ],
+            }
+            try:
+                output = call_json(
+                    llm_factory,
+                    stage="evidence_subject",
+                    instructions=SUBJECT_INSTRUCTIONS,
+                    payload=payload,
+                    schema=_SubjectOutput.for_pages(len(batch)),
+                    budget=budget,
+                    num_predict=60 * len(batch) + 40,
+                    notes=trace.errors,
+                    reserved=reserved,
+                )
+            except STAGE_FAILURES as exc:
+                failure = str(exc)
+                continue
+            for answer in output.items:
+                usable = answer.usable.strip().lower()
+                if 1 <= answer.id <= len(batch) and usable in ("yes", "no"):
+                    pool.usable[(batch[answer.id - 1], asked_about)] = usable == "yes"
+    for item, asked_about in doubtful:
+        usable = pool.usable.get((item.source_id, asked_about))
+        if usable:
+            continue
+        item.status = "rejected"
+        item.rejection_reason = (
+            RejectionReason.BUDGET if usable is None else RejectionReason.WRONG_ENTITY
+        )
+        trace.rejections.append(
+            RejectionRecord(
+                stage="evidence",
+                ref=item.id,
+                reason=item.rejection_reason,
+                detail=(
+                    f"subject not checked ({failure}): {item.claim}"
+                    if usable is None
+                    else f"its page is about another thing than {asked_about}: {item.claim}"
+                )[:160],
+            )
+        )
+    _restore_copies(items)
+
+
+def _doubtful_subject(
+    plan: ResearchPlan, item: EvidenceItem, pool: EvidencePool
+) -> tuple[str, str] | None:
+    """What was asked about and its kind, when a finding may be about something else.
+
+    Open means that neither the page's title nor the section's heading names what was asked, and
+    the sentence does not either, or names it only as what its own subject is compared with. A
+    page whose whole title is in the user's own question is about what they asked, and so is one
+    whose own text keeps naming it: a title can be a journal's, a bare address or simply wrong.
+    """
+    target = plan.target(item.question_id)
+    asked = _asked_entities(plan, target) if target is not None else set()
+    source, chunk = pool.sources.get(item.source_id), pool.chunks.get(item.chunk_id)
+    if not asked or source is None or chunk is None or not source.title.strip():
+        return None
+    entities = [entity for entity in plan.understanding.entities if entity.id in asked]
+    compared = _COMPARED_WITH.search(item.excerpt)
+    own_words = item.excerpt[: compared.start()] if compared else item.excerpt
+    title_words = set(tokens(_TITLE_TAIL.sub("", source.title)))
+    if title_words and title_words <= set(tokens(plan.query)):
+        return None
+    names = [name for entity in entities for name in _own_names(entity)]
+    by_name_only = _without_aliases(plan)
+    # One word of a name usually names it, but not on the page of a namesake ("Tokyo Tower").
+    namesake = _is_namesake(source.title, names)
+    for text in (source.title, " ".join(chunk.heading_path), own_words):
+        if names_as_words(text, names) or mentions_any(text, name_forms(names)):
+            return None
+        if not namesake and _named_entities(by_name_only, text)[0] & asked:
+            return None
+    if _keeps_naming(pool, source, names):
+        return None
+    kinds = [entity.type.replace("_", " ") for entity in entities if entity.type.strip()]
+    kind = kinds[0] if kinds else "thing of the same kind"
+    return " and ".join(entity.name for entity in entities[:4]), kind
+
+
+def _own_names(entity: Entity) -> list[str]:
+    """Its name, and the other names that share a word with it.
+
+    The plan's other names are a model's word for it, and a small one lists a neighbour among
+    them: "Kazbek" for Mount Elbrus. One that shares nothing may be right, so a page under that
+    name is asked about instead of taken for the thing itself.
+    """
+    own = stem_set(entity.name)
+    return [entity.name, *(alias for alias in entity.aliases if own & stem_set(alias))]
+
+
+def _without_aliases(plan: ResearchPlan) -> ResearchPlan:
+    entities = [entity.model_copy(update={"aliases": []}) for entity in plan.understanding.entities]
+    understanding = plan.understanding.model_copy(update={"entities": entities})
+    return plan.model_copy(update={"understanding": understanding})
+
+
+def _keeps_naming(pool: EvidencePool, source: ResearchSource, names: list[str]) -> bool:
+    """Whether a page's text names what was asked all through.
+
+    Only the words of a name that the title does not share count, all of them: "Eiffel", on a
+    page called "Tokyo Tower".
+    """
+    key = (source.id, tuple(names))
+    if key not in pool.named_throughout:
+        title = stem_set(_TITLE_TAIL.sub("", source.title))
+        own_words = [words for name in names if (words := stem_set(name) - title)]
+        parts = [stem_set(c.text) for c in pool.chunks.values() if c.source_id == source.id]
+        named = sum(any(words <= part for words in own_words) for part in parts)
+        pool.named_throughout[key] = named >= max(_NAMED_AT_LEAST, _NAMED_THROUGHOUT * len(parts))
+    return pool.named_throughout[key]
+
+
+def _is_namesake(title: str, names: list[str]) -> bool:
+    """Whether a title shares only part of a name and adds words of its own ("Mount Kenya")."""
+    in_title = stem_set(_TITLE_TAIL.sub("", title))
+    return any(
+        len(words) >= 2 and words & in_title and words - in_title and in_title - words
+        for words in map(stem_set, names)
+    )
+
+
+def _restore_copies(items: list[EvidenceItem]) -> None:
+    """Let a finding stand by itself when the one it repeated was rejected."""
+    rejected = {item.id for item in items if item.status == "rejected"}
+    stands_for: dict[str, str] = {}
+    for item in items:
+        if item.status != "accepted" or item.duplicate_of not in rejected:
+            continue
+        original = item.duplicate_of
+        item.duplicate_of = stands_for.get(original)
+        stands_for.setdefault(original, item.id)
 
 
 def _judged_chunk_cost(budget: LLMBudget) -> int:

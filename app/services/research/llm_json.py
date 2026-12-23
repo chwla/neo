@@ -661,6 +661,8 @@ _KEY_FIELDS = frozenset({
     "subject_ids", "name", "sentences", "ok",
     # A finding without these two counts as irrelevant, whatever it says.
     "relevance", "support",
+    # The subject check: an answer given without naming the page's thing first is a guess.
+    "about", "usable",
 })
 #: Top-level fields a stage may leave out without losing anything it needs.
 _OPTIONAL_ROOT = frozenset({"sources", "conflicts"})

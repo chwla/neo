@@ -118,6 +118,187 @@ class SentenceReferences(unittest.TestCase):
         self.assertEqual(self.accept(sentence_ids=[2]).status, "rejected")
 
 
+class AnotherThing(unittest.TestCase):
+    """Seen live: asked about ibuprofen, a report gave paracetamol's and celecoxib's effects."""
+
+    PAGES = {
+        "s1": ("Paracetamol - Wikipedia", "Prolonged daily use may cause kidney damage."),
+        "s2": ("Ibuprofen - Wikipedia", "Long-term use has been associated with kidney failure."),
+        "s3": ("Kidney failure - Wikipedia", "Regular painkiller use is one avoidable cause."),
+        "s4": ("Celecoxib - Wikipedia", "Stomach effects are rarer than with ibuprofen use."),
+        "s5": ("Pain - Wikipedia", "Ibuprofen can irritate the stomach when taken for long."),
+    }
+
+    def check(self, pages=None, *, name="ibuprofen", kind="medication", answer=None, limit=9,
+              pool=None, rest=(), aliases=()):
+        """The status of one finding per page, and the pages the model was asked about.
+
+        ``rest`` is what the other parts of every page say.
+        """
+        from app.services.research.evidence import EvidencePool, _drop_facts_about_other_things
+        from app.services.research.llm_json import LLMBudget
+        from app.services.research.types import EvidenceItem
+
+        plan = plan_for(f.EIFFEL)
+        plan.query = "What does it do to you over time?"
+        plan.understanding.entities[0] = plan.understanding.entities[0].model_copy(
+            update={"name": name, "type": kind, "aliases": list(aliases)})
+        self.pool = pool or EvidencePool()
+        items, asked = [], []
+        for number, (source_id, (title, text)) in enumerate((pages or self.PAGES).items(), 1):
+            chunk = Chunk(id=f"{source_id}-c1", source_id=source_id, text=text)
+            others = [Chunk(id=f"{source_id}-c{n}", source_id=source_id, text=part)
+                      for n, part in enumerate(rest, 2)]
+            self.pool.add(source(source_id, f"https://{source_id}.org/p", title=title),
+                          [chunk, *others])
+            items.append(EvidenceItem(
+                id=f"ev{number}", chunk_id=chunk.id, source_id=source_id, question_id="t1",
+                claim=text, excerpt=text, relevance="high", support="direct", round=1,
+                status="accepted"))
+
+        self.schemas = []
+
+        class Client:
+            def chat_with_metadata(client, messages, temperature, num_predict, json_schema=None):
+                self.schemas.append(json_schema)
+                return SimpleNamespace(content=client.reply(messages))
+
+            def reply(client, messages):
+                payload = json.loads(messages[-1].content.removeprefix("INPUT:\n"))
+                asked.extend(page["title"] for page in payload["pages"])
+                return answer if answer is not None else json.dumps({"items": [
+                    {"about": page["title"], "id": page["id"],
+                     "usable": "yes" if page["title"].startswith("Kidney") else "no"}
+                    for page in payload["pages"]]})
+
+        self.trace = SimpleNamespace(errors=[], rejections=[])
+        _drop_facts_about_other_things(
+            plan, items, self.pool, llm_factory=lambda n: Client(), budget=LLMBudget(limit, 0),
+            trace=self.trace, reserved=False)
+        return {item.source_id: item for item in items}, asked
+
+    def test_facts_from_a_rivals_page_are_not_used(self):
+        items, asked = self.check()
+        # Only the pages that leave it open are asked about; a sentence naming a thing just to
+        # compare its own subject with it is one of them.
+        self.assertEqual([title.split(" - ")[0] for title in asked],
+                         ["Paracetamol", "Kidney failure", "Celecoxib"])
+        self.assertEqual({s: i.status for s, i in items.items()}, {
+            "s1": "rejected", "s2": "accepted", "s3": "accepted", "s4": "rejected",
+            "s5": "accepted"})
+        self.assertEqual(items["s1"].rejection_reason, "wrong_entity")
+        self.assertEqual(len(self.trace.rejections), 2)
+
+    def test_judging_pages_runs_the_check(self):
+        from app.services.research.evidence import EvidencePool, Selection, judge_candidates
+        from app.services.research.llm_json import LLMBudget
+        from app.services.research.types import ResearchTrace
+
+        stages = []
+
+        class Client:
+            def chat(self, messages, temperature=0.1):
+                stages.append(messages[0].content.split("\n", 1)[0].removeprefix("Stage: "))
+                if stages[-1] == "evidence_subject":
+                    return json.dumps({"items": [{"about": "Tokyo", "id": 1, "usable": "no"}]})
+                return json.dumps({"chunks": [{"chunk_id": "s1-c1", "findings": [
+                    {"question_id": "t2", "relevance": "high", "support": "direct",
+                     "sentence_ids": [1]}]}]})
+
+        pool = EvidencePool()
+        chunk = Chunk(id="s1-c1", source_id="s1", text="It was completed in December 1958.")
+        pool.add(source("s1", "https://a.org/p", title="Tokyo Tower - Wikipedia"), [chunk])
+        judged = judge_candidates(
+            plan_for(f.EIFFEL), {"t2": [Selection(chunk, "priority", 1.0)]}, pool, [],
+            llm_factory=lambda n: Client(), budget=LLMBudget(9, 0),
+            trace=ResearchTrace(run_id="r", query="q", depth="quick", started_at=""),
+            round_no=1, today=date(2026, 11, 11))
+        self.assertEqual(stages, ["evidence_judgement", "evidence_subject"])
+        self.assertEqual([item.rejection_reason for item in judged.items], ["wrong_entity"])
+
+    def test_a_namesake_is_not_taken_for_the_thing_itself(self):
+        pages = {"s1": ("Tokyo Tower - Wikipedia", "The tower was completed in 1958."),
+                 "s2": ("Eiffel Tower - Wikipedia", "It was completed in 1889.")}
+        items, asked = self.check(pages, name="Eiffel Tower", kind="landmark")
+        self.assertEqual(asked, ["Tokyo Tower - Wikipedia"])
+        self.assertEqual((items["s1"].status, items["s2"].status), ("rejected", "accepted"))
+
+    def test_a_page_is_asked_about_once(self):
+        _, first = self.check()
+        _, second = self.check(pool=self.pool)
+        self.assertEqual((len(first), second), (3, []))
+
+    def test_a_page_that_keeps_naming_the_thing_is_about_it(self):
+        # Seen live: a paper's file carried another paper's title, another only its address.
+        pages = {"s1": ("https://doi.org/10.1/x", "Prolonged use may cause kidney damage.")}
+        often = ["Ibuprofen was given daily.", "Half took ibuprofen.", "Ibuprofen again.", "End."]
+        items, asked = self.check(pages, rest=often)
+        self.assertEqual((items["s1"].status, asked), ("accepted", []))
+        # A page about another medicine names it too, now and then; a short one hardly counts.
+        for seldom in ([*often[:3], *["Nothing on that."] * 9], often[:2]):
+            items, asked = self.check(pages, rest=seldom)
+            self.assertEqual((items["s1"].status, len(asked)), ("rejected", 1))
+
+    def test_a_shared_word_does_not_name_the_thing(self):
+        pages = {"s1": ("Tokyo Tower - Wikipedia", "The tower was completed in 1958.")}
+        for word, status in (("tower", "rejected"), ("Eiffel Tower", "accepted")):
+            items, _ = self.check(pages, name="Eiffel Tower", kind="landmark",
+                                  rest=[f"The {word} is tall."] * 4)
+            self.assertEqual(items["s1"].status, status)
+
+    def test_part_of_a_name_does_not_name_the_thing(self):
+        pages = {"s1": ("Haemochromatosis - Wikipedia", "It can cause joint pain.")}
+        for word, status in (("iron", "rejected"), ("iron deficiency", "accepted")):
+            items, _ = self.check(pages, name="iron deficiency", kind="condition",
+                                  rest=[f"Tests for {word} come first."] * 4)
+            self.assertEqual(items["s1"].status, status)
+
+    def test_another_name_from_the_plan_is_not_taken_on_trust(self):
+        # Seen live: a plan gave a neighbouring mountain as another name for the one asked about.
+        pages = {"s1": ("Mount Kazbek - Wikipedia", "The first ascent took place in 1868.")}
+        items, asked = self.check(pages, name="Mount Elbrus", kind="mountain", aliases=["Kazbek"])
+        self.assertEqual((items["s1"].status, len(asked)), ("rejected", 1))
+        # Nor does one word of another name do: a hybrid car's page says "vehicle" all the time.
+        pages = {"s1": ("Plug-in hybrid - Wikipedia", "Such a vehicle costs half to maintain.")}
+        items, asked = self.check(pages, name="leasing", kind="arrangement",
+                                  aliases=["vehicle lease"])
+        self.assertEqual((items["s1"].status, len(asked)), ("rejected", 1))
+        # One that shares a word with the name is that name written differently.
+        pages = {"s1": ("Vehicle lease - Wikipedia", "It usually runs for three years.")}
+        items, asked = self.check(pages, name="car lease", kind="arrangement",
+                                  aliases=["vehicle lease"])
+        self.assertEqual((items["s1"].status, asked), ("accepted", []))
+
+    def test_an_unchecked_fact_is_not_used(self):
+        for how in ({"answer": "no idea"}, {"limit": 0}):
+            items, _ = self.check(**how)
+            self.assertEqual({s for s, i in items.items() if i.status == "accepted"}, {"s2", "s5"})
+            self.assertEqual(items["s1"].rejection_reason, "budget")
+
+    def test_a_copy_stands_when_the_original_is_dropped(self):
+        from app.services.research.evidence import _restore_copies
+
+        rows = [SimpleNamespace(id=f"ev{n}", status="accepted", duplicate_of=None if n == 1 else
+                                "ev1") for n in (1, 2, 3)]
+        rows[0].status = "rejected"
+        _restore_copies(rows)
+        self.assertEqual([row.duplicate_of for row in rows], [None, None, "ev2"])
+
+    def test_the_model_answers_for_every_page_and_names_it_first(self):
+        # Seen live on a 3B model: left to itself it answered for the first page and stopped.
+        self.check()
+        entries = self.schemas[0]["properties"]["items"]
+        self.assertEqual((entries["minItems"], entries["maxItems"]), (3, 3))
+        self.assertEqual(entries["items"]["required"], ["about", "id", "usable"])
+
+    def test_a_short_answer_is_still_read(self):
+        answer = json.dumps({"items": [{"about": "Kidney failure", "id": 2, "usable": "yes"}]})
+        items, asked = self.check(answer=answer)
+        self.assertEqual(len(asked), 3)
+        self.assertEqual({s for s, i in items.items() if i.status == "accepted"},
+                         {"s2", "s3", "s5"})
+
+
 class SourceStanding(unittest.TestCase):
     """Ownership is decided conservatively from signals, never from a name alone."""
 

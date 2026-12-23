@@ -535,6 +535,14 @@ class ScriptedModel:
             )
         return {"claims": claims, "conflicts": []}
 
+    def _stage_evidence_subject(self, payload: dict) -> dict:
+        return {
+            "items": [
+                {"about": page["title"], "id": page["id"], "usable": "yes"}
+                for page in payload.get("pages") or []
+            ]
+        }
+
     def _stage_entailment_audit(self, payload: dict) -> dict:
         results = []
         for claim in payload.get("claims") or []:
