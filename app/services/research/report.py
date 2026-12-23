@@ -33,6 +33,7 @@ from app.services.research.textutil import (
     names_entity,
     normalize_ws,
     scope_tokens,
+    stem_set,
     token_set,
 )
 from app.services.research.types import (
@@ -59,7 +60,15 @@ from app.services.research.types import (
     Tier,
     UnverifiedEvidence,
 )
-from app.services.research.verify import SCOPE_NOTE, VerifiedClaimSet, audit
+from app.services.research.verify import (
+    FIGURE_NOTE,
+    GENERALISED_NOTE,
+    INFERRED_NOTE,
+    SCOPE_NOTE,
+    VERBATIM_NOTE,
+    VerifiedClaimSet,
+    audit,
+)
 
 PROSE_INSTRUCTIONS = """\
 Write the summary paragraph of a research report from verified claims.
@@ -249,8 +258,13 @@ def _select_findings(
     claims: tuple[Claim, ...],
     depth: DepthMode,
     evidence_by_id: dict[str, EvidenceItem] | None = None,
+    figure_words: Callable[[Claim], int] = lambda claim: 0,
 ) -> tuple[Claim, ...]:
-    """Vary detail, never the qualifications that determine whether an answer holds."""
+    """Vary detail, never the qualifications that determine whether an answer holds.
+
+    ``figure_words`` says how well a claim gives the figure its question asks for. The best
+    supported such claim of a question is kept whatever else was found.
+    """
     limit = REPORT_DEPTH[depth].findings_per_question
     counts: dict[tuple, int] = defaultdict(int)
     selected = []
@@ -263,6 +277,12 @@ def _select_findings(
         ClaimType.TRADEOFF,
         ClaimType.RECOMMENDATION,
     }
+    figures: dict[str | None, tuple[int, str]] = {}
+    for claim in claims:
+        words = figure_words(claim) if claim.support == SupportStatus.SUPPORTED else 0
+        if words > figures.get(claim.question_id, (0, ""))[0]:
+            figures[claim.question_id] = words, claim.id
+    kept = {claim_id for _, claim_id in figures.values()}
     for claim in claims:
         text = normalize_ws(claim.text).casefold()
         # Scope and attribution matter even when two findings have identical wording.
@@ -294,7 +314,11 @@ def _select_findings(
             continue
         seen.add(identity)
         seen_excerpts.update(grounding)
-        protected = claim.claim_type in essential or claim.support != SupportStatus.SUPPORTED
+        protected = (
+            claim.claim_type in essential
+            or claim.support != SupportStatus.SUPPORTED
+            or claim.id in kept
+        )
         if limit is not None and counts[key] >= limit and not protected:
             continue
         counts[key] += 1
@@ -327,7 +351,12 @@ def render(
         query=query,
         depth=depth,
         plan=plan,
-        claims=_select_findings(verified.claims, depth, {e.id: e for e in evidence}),
+        claims=_select_findings(
+            verified.claims,
+            depth,
+            {e.id: e for e in evidence},
+            lambda claim: _figure_words(plan, query, claim),
+        ),
         removed_count=len(verified.removed),
         evidence_by_id={item.id: item for item in evidence},
         sources_by_id={source.id: source for source in sources},
@@ -495,6 +524,65 @@ _FIT_RANK = {ClaimFit.ESTABLISHES: 0, ClaimFit.SUPPORTS: 1, ClaimFit.CONTEXT: 2,
 #: A figure in a summary sentence reads as established whatever hedge surrounds it.
 _NUMBER = re.compile(r"(?<![\w.-])\d+(?:[.,]\d+)?(?![\w-])")
 SUMMARY_CLAIMS = 14
+#: An amount in digits or in words. "One" is left out: it is a pronoun more often.
+_AMOUNT = re.compile(
+    _NUMBER.pattern + r"|\b(?:once|twice|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+    r"|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty"
+    r"|dozen|half|hundred|thousand|million|billion|trillion)s?\b",
+    re.IGNORECASE,
+)
+#: A year, a dated month, or a length of time ago: what answers "when".
+_DATE = re.compile(
+    r"\b(?:1\d{3}|20\d{2})\b|\b\d+(?:st|nd|rd|th)\s+century\b|\b\d+\s*(?:bce?|ce|ad)\b|\bad\s*\d+\b"
+    r"|\b\d[\d.,]*\s+(?:\w+\s+)?years\s+ago\b"
+    r"|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+    r"\s+\d|\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october"
+    r"|november|december)\b",
+    re.IGNORECASE,
+)
+#: How a source names what "how long" or "how tall" asks for.
+_MEASURED_AS = {
+    "long": "length duration",
+    "tall": "height",
+    "high": "height",
+    "deep": "depth",
+    "wide": "width",
+    "big": "size area",
+    "large": "size area",
+    "heavy": "weight mass",
+    "old": "age",
+    "far": "distance",
+    "fast": "speed",
+    "hot": "temperature",
+    "cold": "temperature",
+    "many": "number total",
+    "much": "amount cost",
+    "often": "frequency",
+    "live": "lifespan",
+}
+#: A question whose answer is a figure or a date, in the words people ask it with: the whole
+#: question, or one joined to another ("who painted it and when").
+_ASKS_FIGURE = re.compile(
+    r"(?:^\W*|\band\s+|[,;?]\s*)(?:(?:about|at|by|in|on|since|for|from|to|until)\s+)?(?:"
+    r"(?P<date>when|(?:what|which)\s+(?:year|date|day|month|century))"
+    r"|how\s+(?:many|much|long|far|fast|tall|high|deep|wide|big|large|heavy|old|hot|cold"
+    r"|often|soon)"
+    r"|(?:what|which)\s+(?:is\s+|are\s+|was\s+|were\s+)?(?:the\s+)?(?:[a-z]+\s+){0,2}"
+    r"(?:percentage|age|temperature|speed|(?:boiling|melting|freezing)\s+point|height|depth"
+    r"|length|width|weight|mass|distance|size|area|population|price|cost|number|rate"
+    r"|duration|lifespan|half-life)"
+    r")\b(?!-)",
+    re.IGNORECASE,
+)
+#: How any question opens. A person's question that asks for something else is not turned
+#: into one about a figure by the planner's wording of it.
+_QUESTION = re.compile(
+    r"^\W*(?:who|whom|whose|what|which|where|when|why|how|is|are|was|were|do|does|did|has|have"
+    r"|can|could|should|would|will|compare|explain|describe|tell)\b",
+    re.IGNORECASE,
+)
+#: How many words may stand between a figure and what it is the figure of.
+_BESIDE = 12
 
 
 def _strength_order(context: ReportContext, claim: Claim) -> tuple[int, int, int]:
@@ -550,33 +638,125 @@ def _aspect_score(context: ReportContext, claim: Claim) -> int:
     return len(words & _aspect_words(context, dimension))
 
 
+def _names_subject(plan: ResearchPlan, question_id: str | None, text: str) -> bool | None:
+    """Whether ``text`` names what a question is about; None where code cannot tell."""
+    target = plan.target(question_id)
+    entities = plan.understanding.entities
+    subjects = [e for e in entities if target and e.id in target.subject_ids] or entities
+    answers = {
+        names_entity(text, e.names(), [n for o in entities if o.id != e.id for n in o.names()])
+        for e in subjects
+    }
+    return True if True in answers else None if None in answers or not answers else False
+
+
+def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
+    """How many of the question's own words stand beside the figure it asks for, else 0.
+
+    "How many" is answered by a number, of the subject asked about, next to more of the
+    question than the subject's name. Always 0 for a question that asks for something else.
+    """
+    target = plan.target(claim.question_id)
+    if target is None or (_QUESTION.match(query) and not _ASKS_FIGURE.search(query)):
+        return 0
+    core = [t for t in plan.top_targets() if t.tier == Tier.CORE]
+    asked = [target.text]
+    # The question as typed says it best, where the plan did not split it into several.
+    if len(core) == 1 and core[0].id in (target.id, target.parent_id):
+        asked.append(query)
+    kinds = [kind for question in asked if (kind := _ASKS_FIGURE.search(question))]
+    if not kinds or _names_subject(plan, claim.question_id, claim.text) is False:
+        return 0
+    names = {stem for e in plan.understanding.entities for n in e.names() for stem in stem_set(n)}
+    wanted = [(stem_set(question) | _measured_as(question)) - names for question in asked]
+    best = 0
+    for figure in {_DATE if kind["date"] else _AMOUNT for kind in kinds}:
+        for found in figure.finditer(claim.text):
+            before = claim.text[: found.start()].split()[-_BESIDE:]
+            after = claim.text[found.end() :].split()[:_BESIDE]
+            beside = stem_set(" ".join([*before, *after]))
+            best = max(best, *(len(words & beside) for words in wanted))
+    return best
+
+
+def _measured_as(question: str) -> set[str]:
+    words = re.findall(r"[a-z]+", question.lower())
+    return stem_set(" ".join(_MEASURED_AS.get(word, "") for word in words))
+
+
+def _states_figure(context: ReportContext, claim: Claim) -> bool:
+    """Whether a claim gives the figure asked for, as its source states it of the subject."""
+    if not _figure_words(context.plan, context.query, claim):
+        return False
+    if claim.support == SupportStatus.SUPPORTED:
+        return True
+    notes = set(claim.verification_notes)
+    if (
+        claim.support != SupportStatus.PARTIALLY_SUPPORTED
+        or claim.opposing_evidence_ids
+        or FIGURE_NOTE in notes
+        # The source's own sentence is no more general than the source.
+        or (GENERALISED_NOTE in notes and VERBATIM_NOTE not in notes)
+    ):
+        return False
+    return INFERRED_NOTE not in notes or any(
+        _names_subject(context.plan, claim.question_id, item.excerpt) is True
+        for eid in claim.evidence_ids
+        if (item := context.evidence_by_id.get(eid)) is not None
+    )
+
+
+def _figure_order(context: ReportContext, claim: Claim) -> tuple[bool, bool]:
+    """Sort key: the figure asked for first, supported before partly supported."""
+    states = _states_figure(context, claim)
+    return not states, states and claim.support != SupportStatus.SUPPORTED
+
+
 def _summary_claims(context: ReportContext) -> list[Claim]:
     """What the summary writer sees: claims answering core questions, best supported first.
 
     The summary is the part most readers take away, so it is held to what the evidence
     established. A partly supported finding reaches it only where it answers a core question
     nothing better answers, and a figure that verification could not confirm never does: an
-    exact number reads as settled however the sentence around it is hedged.
+    exact number reads as settled however the sentence around it is hedged. The exception is
+    a question that asks for a figure and has no supported one: the figure a source states of
+    the subject is then given with its hedge, since without it the reader gets no answer.
     """
     ranked = sorted(
         context.claims,
         key=lambda claim: (
             not _answers_core(context, claim),
+            *_figure_order(context, claim),
             -_focus_score(context, claim),
             *_strength_order(context, claim),
         ),
     )
+    core = [claim for claim in ranked if _answers_core(context, claim)]
+    figures = {claim.id for claim in core if _states_figure(context, claim)}
+    # A better supported figure keeps a weaker one out. So does one the sources disagree
+    # about, which the summary reports as a disagreement.
+    settled = any(
+        claim.support in (SupportStatus.SUPPORTED, SupportStatus.CONFLICTING_EVIDENCE)
+        and _figure_words(context.plan, context.query, claim)
+        for claim in core
+    )
+    leads = set() if settled else figures
+    awaiting = {claim.question_id for claim in core if claim.id in leads}
     focused_questions = {c.question_id for c in ranked if _focus_score(context, c)}
     answered = {
         claim.question_id
         for claim in ranked
         if claim.support == SupportStatus.SUPPORTED
-        and claim.question_id
+        and claim.question_id not in {None, *awaiting}
         and (claim.question_id not in focused_questions or _focus_score(context, claim))
     }
     offered: list[Claim] = []
     for claim in ranked:
-        if claim.question_id in focused_questions and not _focus_score(context, claim):
+        if (
+            claim.question_id in focused_questions
+            and not _focus_score(context, claim)
+            and claim.id not in figures
+        ):
             continue
         if claim.support != SupportStatus.SUPPORTED:
             if (
@@ -584,7 +764,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
                 and claim.support != SupportStatus.CONFLICTING_EVIDENCE
             ) or not _answers_core(context, claim):
                 continue
-            if _NUMBER.search(claim.text):
+            if _NUMBER.search(claim.text) and claim.id not in leads:
                 continue
         offered.append(claim)
     return offered[:SUMMARY_CLAIMS]
@@ -620,7 +800,11 @@ def _summary(context: ReportContext) -> list[str]:
         family = context.emap.family(question)
         answer = min(
             (claim for claim in eligible if claim.question_id in family),
-            key=lambda claim: (-_focus_score(context, claim), *_strength_order(context, claim)),
+            key=lambda claim: (
+                *_figure_order(context, claim),
+                -_focus_score(context, claim),
+                *_strength_order(context, claim),
+            ),
             default=None,
         )
         if answer and answer not in chosen:
@@ -1594,6 +1778,12 @@ def enforce_claim_references(
                 continue
             if _adds_a_subject(body, [claims[ref] for ref in refs], context.plan):
                 continue
+            if (date := _moved_date(body, referenced)) is not None:
+                # The finding's own words say what happened then.
+                refs = [ref for ref in refs if date in claims[ref].text][:1]
+                if not refs:
+                    continue
+                body = claims[refs[0]].text
             citations = "".join(
                 dict.fromkeys(
                     citation
@@ -1613,6 +1803,30 @@ def enforce_claim_references(
             if used is not None:
                 used.update(refs)
     return kept
+
+
+#: Where one statement in a sentence ends and the next begins.
+_CLAUSE_END = re.compile(
+    r"\s*[,;:()]\s+|\s+(?:when|while|after|before|and|but|though|although|which|where)\s+"
+)
+
+
+def _moved_date(body: str, referenced: str) -> str | None:
+    """The first date prose gives to something its claims do not say happened then.
+
+    Seen live: from "the first country to recognize Finland's independence on 4 January 1918"
+    the writer made "Finland achieved independence on 4 January 1918". Every number and nearly
+    every word was the claim's, and the answer was wrong. So a clause with a date in it may
+    use no other words than the claims', names aside.
+    """
+    stated = stem_set(referenced)
+    for clause in _CLAUSE_END.split(body):
+        if (date := _DATE.search(clause)) is None:
+            continue
+        said = re.sub(r"\b[^\W\d_a-z][\w'\u2019-]*", " ", clause)
+        if stem_set(said) - stated:
+            return date.group()
+    return None
 
 
 def _adds_a_subject(body: str, claims: list[Claim], plan: ResearchPlan) -> bool:

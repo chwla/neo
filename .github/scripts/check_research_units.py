@@ -11,6 +11,7 @@ import requests
 import research_fakes as f
 
 from app.services.llm import LLMChatResult, LLMMessage
+from app.services.research.llm_json import LLMBudget
 from app.services.research.planner import PlanDraft, validate_plan
 from app.services.research.types import (
     Action,
@@ -1089,6 +1090,238 @@ class ReadingPages(unittest.TestCase):
             name = Settings.model_fields[field].default
             self.assertTrue(name.startswith("Neo/"), name)
             self.assertNotRegex(name, r"Mozilla|Chrome|Safari|AppleWebKit|Windows")
+
+
+class TheFigureAskedFor(unittest.TestCase):
+    """Seen live: "How many teeth does an adult have?" found 32 and opened with no answer."""
+
+    def summary(self, question, *findings, planned=None, reworded=None, excerpt=None,
+                opposed=False, prose=None):
+        """The summary of a report whose findings are (text, supported, notes...).
+
+        ``planned`` is the planner's wording of the question, ``reworded`` a second one of its
+        own, which the last finding answers, ``excerpt`` what the source says where that is
+        not the finding's own text, ``opposed`` whether another source speaks against it, and
+        ``prose`` the sentences the model writes the summary in.
+        """
+        from app.services.research import report, verify
+        from app.services.research.evidence_map import EvidenceMap
+        from app.services.research.policy import POLICIES
+        from app.services.research.types import (
+            ClaimFit,
+            CompletionStatus,
+            Confidence,
+            EvidenceItem,
+            ResearchMetrics,
+            Support,
+            SupportStatus,
+        )
+
+        plan = plan_for(SimpleNamespace(
+            query=question, task_type="factual_lookup",
+            entities=[{"id": "e1", "name": "Halden Bridge"}],
+            dimensions=[{"id": "m1", "name": "Answer", "justification_refs": ["query"]}],
+            targets=[{"id": f"t{n}", "text": text, "dimension_id": "m1", "tier": "core",
+                      "form": "single", "subject_ids": ["e1"], "authority_kind": "consensus",
+                      "claim_scope": "general", "record_form": "other"}
+                     for n, text in enumerate([planned or question, reworded], 1) if text],
+        ))
+        ids = [target.id for target in plan.top_targets()]
+        self.assertEqual(len(ids), 2 if reworded else 1)
+        evidence, claims = [], []
+        for number, (text, supported, *notes) in enumerate(findings):
+            filed = ids[-1] if number == len(findings) - 1 else ids[0]
+            evidence.append(EvidenceItem(
+                id=f"ev{number}", chunk_id="c", source_id="s1", question_id=filed,
+                entity_ids=["e1"], claim=text, excerpt=excerpt or text, support=Support.DIRECT,
+                status="accepted", claim_fit=ClaimFit.SUPPORTS,
+            ))
+            claims.append(Claim(
+                id=f"c{number}", text=text, question_id=filed, entity_ids=["e1"],
+                evidence_ids=[f"ev{number}"], verification_notes=notes,
+                support=supported if isinstance(supported, SupportStatus)
+                else SupportStatus.SUPPORTED if supported
+                else SupportStatus.PARTIALLY_SUPPORTED,
+                strength="single_source" if supported else "limited",
+                opposing_evidence_ids=["other"] if opposed else [],
+            ))
+        before = [claim.model_copy(deep=True) for claim in claims]
+
+        class Writer:
+            def chat_with_metadata(self, messages, temperature, num_predict, json_schema=None):
+                return SimpleNamespace(content=json.dumps({"sentences": prose}))
+
+        text = report.render(
+            query=question, depth=DepthMode.QUICK, plan=plan,
+            verified=verify.VerifiedClaimSet(claims, [], [], _token=verify._FACTORY_TOKEN),
+            evidence=evidence, sources=[source("s1", "https://halden.example/a")],
+            emap=EvidenceMap(plan, POLICIES[DepthMode.QUICK]), groups=[], comparison=[],
+            confidence=Confidence.LOW, confidence_reasons=[],
+            completion=CompletionStatus.CEILING_REACHED, stop_detail="",
+            metrics=ResearchMetrics(), llm_factory=(lambda n: Writer()) if prose else None,
+            llm_budget=LLMBudget(1 if prose else 0, 0),
+        ).text
+        self.assertEqual(claims, before, "writing the report changed what was verified")
+        return text.partition("## Summary")[2].partition("\n## ")[0]
+
+    def test_a_weaker_finding_does_not_take_the_place_of_the_figure(self):
+        summary = self.summary(
+            "How long is the Halden Bridge?",
+            ("The Halden Bridge is long enough to need three piers.", False),
+            ("The Halden Bridge carries long goods trains.", True),
+            ("The Halden Bridge is 412 metres long.", True),
+        )
+        self.assertIn("412 metres", summary)
+
+    def test_a_figure_its_source_states_answers_when_nothing_better_does(self):
+        for figure in ("The Halden Bridge is 412 metres long.",
+                       "The Halden Bridge has a total length of 412 metres."):
+            with self.subTest(figure):
+                summary = self.summary(
+                    "How long is the Halden Bridge?",
+                    ("The Halden Bridge carries long goods trains.", True), (figure, False),
+                )
+                self.assertIn("412 metres", summary)
+                self.assertIn("limited support", summary)
+
+    def test_a_better_supported_figure_leaves_no_room_for_a_weaker_one(self):
+        total = "The Halden Bridge has a total length of 412 metres."
+        for reworded, better in (
+            (None, total),
+            ("What is the total length of the Halden Bridge?", total),
+        ):
+            with self.subTest(reworded=reworded, better=better):
+                summary = self.summary(
+                    "How long is the Halden Bridge?",
+                    ("Without its ramps, the Halden Bridge is 298 metres long.", False),
+                    (better, True),
+                    reworded=reworded,
+                )
+                self.assertIn("412 metres", summary)
+                self.assertNotIn("298", summary)
+
+    def test_a_figure_in_words_counts_as_one(self):
+        summary = self.summary(
+            "How often is the Halden Bridge painted?",
+            ("The Halden Bridge was painted 7 times in its first decade.", False),
+            ("The Halden Bridge is painted twice a year.", True),
+        )
+        self.assertIn("twice a year", summary)
+        self.assertNotIn("7 times", summary)
+
+    def test_a_weaker_figure_does_not_settle_a_disagreement(self):
+        from app.services.research.types import SupportStatus
+
+        self.assertNotIn("298", self.summary(
+            "How long is the Halden Bridge?",
+            ("The Halden Bridge is 298 metres long.", False),
+            ("The Halden Bridge is 412 metres long.", SupportStatus.CONFLICTING_EVIDENCE),
+        ))
+        self.assertNotIn("298", self.summary(
+            "How long is the Halden Bridge?",
+            ("The Halden Bridge is 298 metres long.", False), opposed=True,
+        ))
+
+    def test_only_a_question_about_a_figure_asks_for_one(self):
+        from app.services.research.report import _ASKS_FIGURE
+
+        for question in ("How long is it?", "When did it open?", "What year did it open?",
+                         "What is the boiling point of nitrogen?", "What is the population?",
+                         "Who built it and when?"):
+            self.assertTrue(_ASKS_FIGURE.search(question), question)
+        for question in ("What is the point of a bridge?", "Who built it?", "Why is it long?",
+                         "How does it work?", "What is the rate-limiting step?"):
+            self.assertFalse(_ASKS_FIGURE.search(question), question)
+
+    def test_a_loose_figure_never_leads(self):
+        from app.services.research.verify import (
+            FIGURE_NOTE,
+            GENERALISED_NOTE,
+            INFERRED_NOTE,
+            VERBATIM_NOTE,
+        )
+
+        text, question = "The Halden Bridge is 412 metres long.", "How long is the Halden Bridge?"
+        unnamed = "It is 412 metres long, and was the first of its kind."
+        for notes, excerpt in (
+            ([FIGURE_NOTE], None), ([FIGURE_NOTE, VERBATIM_NOTE], None),
+            ([GENERALISED_NOTE], None), ([INFERRED_NOTE], unnamed),
+            ([INFERRED_NOTE, VERBATIM_NOTE], unnamed),
+        ):
+            with self.subTest(notes):
+                self.assertNotIn("412", self.summary(
+                    question, (text, False, *notes), excerpt=excerpt))
+        # Seen live: "Tungsten melts at 3,422 C" was held back as a generalisation, though it
+        # was the source's own sentence. Neo generalised nothing there.
+        for notes in ([GENERALISED_NOTE, VERBATIM_NOTE], [INFERRED_NOTE, VERBATIM_NOTE]):
+            with self.subTest(notes):
+                self.assertIn("412", self.summary(question, (text, False, *notes)))
+
+    def test_a_date_far_from_the_words_asked_about_is_not_the_answer(self):
+        self.assertNotIn("1899", self.summary(
+            "When was the Halden Bridge opened?",
+            ("Calls for the Halden Bridge to be opened to carts as well as to walkers grew "
+             "louder among the farmers and traders of both towns after a petition of 1899.",
+             False)))
+
+    def test_prose_does_not_give_a_date_to_something_else(self):
+        # Seen live: "the first country to recognize Finland's independence on 4 January 1918"
+        # was summed up as "Finland achieved independence on 4 January 1918".
+        question = "When was the Halden Bridge opened?"
+        found = ("Merrow was the first town to praise the opening of the Halden Bridge, on "
+                 "4 January 1918.")
+        for prose in ("The Halden Bridge was finished on 4 January 1918 {c0}.",
+                      "The Halden Bridge was finished on 4 January 1918, when Merrow was the "
+                      "first town to praise it {c0}."):
+            with self.subTest(prose):
+                summary = self.summary(question, (found, True), prose=[prose])
+                self.assertNotIn("finished", summary)
+                self.assertIn(found.rstrip("."), summary)
+        # The rest of the paragraph does not stand without it.
+        self.assertIn("praise the opening", self.summary(
+            question, (found, True), ("The Halden Bridge opened to goods trains first.", True),
+            reworded="What was the Halden Bridge opened to first?", prose=[
+                "The Halden Bridge was finished on 4 January 1918 {c0}.",
+                "The Halden Bridge opened to goods trains first {c1}."]))
+        # Its own words, a name for "it" and a figure that is no date are left as written.
+        for found, prose in (
+            ("The Halden Bridge was opened to carts in May 1931.",
+             "The Halden Bridge was opened in May 1931 {c0}."),
+            ("It was opened in 1931 by the mayor of Merrow to loud cheers from both towns.",
+             "The Halden Bridge was opened in 1931 by the mayor of Merrow to loud cheers {c0}."),
+            ("The Halden Bridge was opened in 1931 at a length of 412 metres.",
+             "The Halden Bridge stretches 412 metres {c0}."),
+        ):
+            with self.subTest(prose):
+                self.assertIn(prose.partition(" {")[0], self.summary(
+                    question, (found, True), prose=[prose]))
+
+    def test_the_planners_wording_does_not_make_it_a_question_about_a_figure(self):
+        finding = ("The Halden Bridge has a repair cost of 655 crowns a year.", False)
+        planned = "What is the cost of the Halden Bridge?"
+        self.assertNotIn("655", self.summary(
+            "Is the Halden Bridge worth keeping?", finding, planned=planned))
+        self.assertIn("655", self.summary("halden bridge cost", finding, planned=planned))
+
+    def test_a_number_of_something_else_is_not_the_answer(self):
+        for text in ("The Merrow Viaduct is 655 metres long.",
+                     "The Halden Bridge replaced 655 ferry crossings."):
+            with self.subTest(text):
+                self.assertNotIn("655", self.summary(
+                    "How long is the Halden Bridge?", (text, False)))
+
+    def test_when_is_answered_by_a_date(self):
+        weight = "The Halden Bridge opened with girders weighing 655 tonnes."
+        self.assertNotIn("655", self.summary(
+            "When was the Halden Bridge opened?", (weight, False)))
+        self.assertIn("1931", self.summary(
+            "When was the Halden Bridge opened?", (weight, False),
+            ("The Halden Bridge opened in 1931.", False)))
+
+    def test_other_questions_keep_unconfirmed_figures_out(self):
+        self.assertNotIn("655", self.summary(
+            "Why did the Halden Bridge collapse?",
+            ("The Halden Bridge collapse involved 655 loose rivets.", False)))
 
 
 class Limits(unittest.TestCase):

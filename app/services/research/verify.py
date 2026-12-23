@@ -68,7 +68,7 @@ from app.services.research.types import (
 )
 
 _FACTORY_TOKEN = object()
-_INFERRED_NOTE = "cited evidence does not name the entity; attribution was inferred"
+INFERRED_NOTE = "cited evidence does not name the entity; attribution was inferred"
 #: Marks a citation set aside because its scope describes a different subject. The
 #: report reads this to tell the reader that such evidence was not combined.
 SCOPE_NOTE = "stated for a different scope than"
@@ -77,6 +77,8 @@ NARROWED_NOTE = "narrowed to what the cited evidence states"
 CONTEXT_ONLY_NOTE = "cited evidence can only give context for this question"
 #: Marks a claim stated of a population that only a few cases were seen of.
 GENERALISED_NOTE = "stated in general from too few cases; it holds for the cases cited"
+#: Marks a claim that says what its excerpts say, in their words.
+VERBATIM_NOTE = "states its excerpts' own words; entailed"
 #: Marks a claim giving a figure its evidence does not, which is the part a reader repeats.
 FIGURE_NOTE = "states a figure the cited evidence does not give"
 CONFLICT_NOTE = "cites evidence that other sources contradict"
@@ -284,7 +286,7 @@ def audit(
     }
     for claim in list(kept.values()):
         if claim.id in verbatim:
-            claim.verification_notes.append("states its excerpts' own words; entailed")
+            claim.verification_notes.append(VERBATIM_NOTE)
             if claim.origin == "extractive" and not _answers_question(plan, claim):
                 remove(claim, "its excerpt may not answer the question it was found for")
                 verbatim.discard(claim.id)
@@ -629,7 +631,7 @@ def _deterministic_checks(
         cited.append(item)
     claim.evidence_ids = [item.id for item in cited]
     if any(item.attribution == "inferred" for item in cited):
-        claim.verification_notes.append(_INFERRED_NOTE)
+        claim.verification_notes.append(INFERRED_NOTE)
     if not cited:
         return "no accepted evidence supports this claim"
 
@@ -933,7 +935,7 @@ def _recommendation_checks(plan: ResearchPlan, claim: Claim, kept: dict[str, Cla
 
 def _in_scope(plan: ResearchPlan, claim: Claim, policy: ResearchPolicy) -> bool:
     """Whether the mode checks this claim's entailment. Every mode checks every core claim."""
-    if _INFERRED_NOTE in claim.verification_notes:
+    if INFERRED_NOTE in claim.verification_notes:
         return True
     if policy.entailment != "core_decisive" or claim.claim_type in _DECISIVE_TYPES:
         return True
