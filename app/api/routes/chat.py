@@ -82,6 +82,10 @@ _GENERATION_THREADS: dict[str, str] = {}
 #: Generations the person stopped whose worker thread is still letting go. Alive
 #: (profile deletion waits for them) but no longer holding a turn slot.
 _RELEASED_GENERATIONS: set[str] = set()
+#: Generations whose turn is over and whose worker is looking at the queue one last
+#: time. They hold no turn slot, but that look reads the profile's database, so
+#: profile deletion waits for them too.
+_FINISHING_GENERATIONS: set[str] = set()
 #: Generation id -> the stop scope its model streams run in, so Stop reaches a model
 #: that is still reading the prompt and has sent nothing the worker could notice.
 _GENERATION_STOPS: dict[str, streaming.StopScope] = {}
@@ -1387,6 +1391,7 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
             streaming.exit_scope(stops_token)
             with _GENERATION_THREADS_LOCK:
                 _GENERATION_THREADS.pop(generation_id, None)
+                _FINISHING_GENERATIONS.add(generation_id)
                 _RELEASED_GENERATIONS.discard(generation_id)
                 _GENERATION_STOPS.pop(generation_id, None)
             # After the discard, never before: until this turn has let go of its
@@ -1400,6 +1405,9 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 # A queue that fails to drain here is drained by the tail within
                 # two seconds. Never let it turn a finished turn into a failed one.
                 _GENERATION_LOG.exception("Draining the turn queue failed after %s", generation_id)
+            finally:
+                with _GENERATION_THREADS_LOCK:
+                    _FINISHING_GENERATIONS.discard(generation_id)
 
 
 def _spawn_generation(profile: dict, generation_id: str) -> None:
@@ -1431,7 +1439,7 @@ def live_generation_threads(generation_ids) -> set[str]:
     """
 
     with _GENERATION_THREADS_LOCK:
-        return set(_GENERATION_THREADS) & set(generation_ids)
+        return (set(_GENERATION_THREADS) | _FINISHING_GENERATIONS) & set(generation_ids)
 
 
 def all_live_generation_threads() -> set[str]:
@@ -1442,7 +1450,7 @@ def all_live_generation_threads() -> set[str]:
     """
 
     with _GENERATION_THREADS_LOCK:
-        return set(_GENERATION_THREADS)
+        return set(_GENERATION_THREADS) | _FINISHING_GENERATIONS
 
 
 def _occupied_slots() -> int:

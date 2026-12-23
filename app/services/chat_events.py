@@ -36,9 +36,15 @@ def _db_path() -> str:
 
 def _connect(*, check_same_thread: bool = True) -> sqlite3.Connection:
     conn = sqlite3.connect(_db_path(), timeout=30, check_same_thread=check_same_thread)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+    except BaseException:
+        # Left open, it would keep the file in use, and on Windows a file in use
+        # cannot be deleted.
+        conn.close()
+        raise
     conn.row_factory = sqlite3.Row
     return conn
 
