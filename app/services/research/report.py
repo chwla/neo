@@ -27,6 +27,7 @@ from app.services.research.llm_json import (
 from app.services.research.policy import POLICIES
 from app.services.research.report_depth import REPORT_DEPTH
 from app.services.research.textutil import (
+    compact,
     jaccard,
     mentions_any,
     name_forms,
@@ -550,14 +551,14 @@ _DATE = re.compile(
 )
 #: How a source names what "how long" or "how tall" asks for.
 _MEASURED_AS = {
-    "long": "length duration",
-    "tall": "height",
-    "high": "height",
+    "long": "length duration last",
+    "tall": "height elevation",
+    "high": "height elevation",
     "deep": "depth",
     "wide": "width",
     "big": "size area",
     "large": "size area",
-    "heavy": "weight mass",
+    "heavy": "weight weigh mass",
     "old": "age",
     "far": "distance",
     "fast": "speed",
@@ -567,6 +568,14 @@ _MEASURED_AS = {
     "much": "amount cost",
     "often": "frequency",
     "live": "lifespan",
+    "people": "population",
+    "weight": "weigh",
+    "height": "tall high",
+    "length": "long",
+    "depth": "deep",
+    "width": "wide",
+    "speed": "fast",
+    "age": "old",
 }
 #: A question whose answer is a figure or a date, in the words people ask it with: the whole
 #: question, or one joined to another ("who painted it and when").
@@ -738,6 +747,24 @@ def _measured_as(question: str) -> set[str]:
     return _words(" ".join(_MEASURED_AS.get(word, "") for word in words))
 
 
+def _titled_with_subject(context: ReportContext, claim: Claim, source_id: str) -> bool:
+    """Whether a page's title is the subject's name: "African bush elephant - Wikipedia".
+
+    Such a page says "fully grown males weigh 6 t" and has no need to repeat of what.
+    """
+    source = context.sources_by_id.get(source_id)
+    target = context.plan.target(claim.question_id)
+    if source is None or target is None:
+        return False
+    title = compact(re.split(r"\s+[-\u2013\u2014|]\s+", source.title or "")[0])
+    return bool(title) and any(
+        title in (compact(name), f"{compact(name)}s")
+        for e in context.plan.understanding.entities
+        if e.id in target.subject_ids
+        for name in e.names()
+    )
+
+
 def _states_figure(context: ReportContext, claim: Claim) -> bool:
     """Whether a claim gives the figure asked for, as its source states it of the subject."""
     if not _figure_words(context.plan, context.query, claim):
@@ -755,6 +782,7 @@ def _states_figure(context: ReportContext, claim: Claim) -> bool:
         return False
     return INFERRED_NOTE not in notes or any(
         _names_subject(context.plan, claim.question_id, item.excerpt) is True
+        or _titled_with_subject(context, claim, item.source_id)
         for eid in claim.evidence_ids
         if (item := context.evidence_by_id.get(eid)) is not None
     )
@@ -1966,12 +1994,14 @@ def enforce_claim_references(
     new assertions or editorial judgement.
     """
     kept: list[str] = []
+    withheld = False
     for raw in sentences:
         text = normalize_ws(raw)
         text = re.sub(
             rf"([.!?])\s*({_CLAIM_REF_RUN})", lambda m: f" {m.group(2).strip()}{m.group(1)}", text
         )
         for sentence in re.split(r"(?<=[.!?])\s+", text):
+            after_a_gap, withheld = withheld, True
             refs = _CLAIM_REF.findall(sentence)
             if not refs or any(ref not in claims for ref in refs):
                 continue
@@ -1987,8 +2017,8 @@ def enforce_claim_references(
             referenced = " ".join(claims[ref].text for ref in refs)
             if any(number not in referenced for number in re.findall(r"\d+(?:[.,]\d+)?", body)):
                 continue
-            content = token_set(body)
-            unexplained = content - token_set(referenced)
+            content = _words(body)
+            unexplained = content - _words(referenced)
             if content and len(unexplained) > max(1, len(content) // 3):
                 continue
             if _adds_a_subject(body, [claims[ref] for ref in refs], context.plan):
@@ -1997,6 +2027,12 @@ def enforce_claim_references(
                 # The finding's own words say what happened then.
                 refs = [ref for ref in refs if date in claims[ref].text][:1]
                 if not refs:
+                    continue
+                body = claims[refs[0]].text
+            if after_a_gap and _POINTS_BACK.match(body):
+                # "This energy is converted" said of what a withheld sentence told.
+                refs = [ref for ref in refs if ref not in (used or ())][:1]
+                if not refs or _POINTS_BACK.match(claims[refs[0]].text):
                     continue
                 body = claims[refs[0]].text
             citations = "".join(
@@ -2014,12 +2050,17 @@ def enforce_claim_references(
             )
             line = f"{body}{_HEDGE.get(weakest, '')} {citations}".strip()
             kept.append(line)
+            withheld = False
             context.record(line, list(dict.fromkeys(refs)))
             if used is not None:
                 used.update(refs)
     return kept
 
 
+#: A sentence that takes its subject from the one before it.
+_POINTS_BACK = re.compile(
+    r"(?:it|its|he|his|she|her|they|their|this|these|those|such)\b", re.IGNORECASE
+)
 #: Where one statement in a sentence ends and the next begins.
 _CLAUSE_END = re.compile(
     r"\s*[,;:()]\s+|\s+(?:when|while|after|before|and|but|though|although|which|where)\s+"

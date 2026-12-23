@@ -1698,6 +1698,64 @@ class AnotherFormOfTheVerb(unittest.TestCase):
             ("The Halden Bridge was painted on 3 May 1961.", True),
             ("Many still speak of the fall of the Halden Bridge.", False)), [1])
 
+    def test_a_measure_is_known_by_its_other_words(self):
+        for question, answer in (
+            ("How heavy is the Halden Bridge?", "The Halden Bridge weighs 230 tonnes."),
+            ("What is the typical weight of the Halden Bridge?",
+             "The Halden Bridge weighs 230 tonnes."),
+            ("How tall is the Halden Bridge?", "The Halden Bridge is at an elevation of 90 m."),
+            ("What is the height of the Halden Bridge?", "The Halden Bridge is 90 metres tall."),
+            ("How many people live on the Halden Bridge?",
+             "The Halden Bridge has a population of 4,100."),
+        ):
+            with self.subTest(question):
+                remark = f"Many ask {question[:-1].lower()}, typical people, heavy or tall."
+                self.assertIn(0, FiledAsOneCase.offered(self, question, (answer, True),
+                                                        (remark, False)))
+
+    def test_a_page_named_after_the_subject_need_not_repeat_it(self):
+        # Seen live: "fully grown males weigh 6.0 t", from the page "African bush elephant".
+        from app.services.research.verify import INFERRED_NOTE
+
+        make = source
+        for title, given in (("Halden Bridge - Wikipedia", True), ("Halden Bridge foxes", False),
+                             ("Halden Bridge", True), ("The bridges of Merrow", False)):
+            with self.subTest(title), patch(
+                f"{__name__}.source", lambda *a, title=title: make(*a, title=title)
+            ):
+                opening = TheFigureAskedFor.summary(
+                    self, "How heavy is the Halden Bridge?",
+                    ("The Halden Bridge weighs 230 tonnes on average.", False, INFERRED_NOTE),
+                    excerpt="It weighs 230 tonnes on average.")
+                self.assertEqual("230" in opening, given)
+
+
+class WhatTheWriterMaySay(unittest.TestCase):
+    WHY = "Why does the Halden Bridge sway?"
+    CAUSE = ("Any irritant invading the cable leads the Halden Bridge to sway.", True)
+    SECOND = ("The sway is damped by six oil cylinders built by Merrow masons.", True)
+
+    def opening(self, *prose):
+        return TheFigureAskedFor.summary(
+            self, self.WHY, self.CAUSE, self.SECOND, prose=list(prose),
+            reworded="How is the sway of the Halden Bridge damped?")
+
+    def test_another_form_of_a_word_is_not_a_new_word(self):
+        # Seen live: "irritants invade" was withheld where the finding said "irritant invading".
+        self.assertIn("Irritants invade", self.opening(
+            "Irritants invade the cable, leading the Halden Bridge into swaying {c0}."))
+        self.assertNotIn("Storms", self.opening(
+            "Storms bend the cable, forcing heavy lorries into queueing {c0}."))
+
+    def test_no_sentence_points_at_one_that_was_withheld(self):
+        # Seen live: an opening began "This thermal energy is converted", and never said which.
+        told = "Irritant invading the cable leads the Halden Bridge to sway {c0}."
+        pointing = "This sway is damped by six oil cylinders {c1}."
+        self.assertIn("This sway is damped", self.opening(told, pointing))
+        alone = self.opening("Storms, lorries and queueing crowds are its enemies {c0}.", pointing)
+        self.assertNotIn("This sway", alone)
+        self.assertIn(self.SECOND[0].rstrip("."), alone)
+
 
 class WhatIsLeftOpen(unittest.TestCase):
     """Seen in 209 of 245 main questions of saved reports: a finding was given, and the next
