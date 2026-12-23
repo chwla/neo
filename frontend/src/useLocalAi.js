@@ -10,12 +10,17 @@ const RETRY_MS = 10000;
  * `null` until the server has said whether it is switched on. Its code (localAi.js and the
  * screens) is only downloaded when it is. The store changes with every download tick; this
  * changes only when something the app shows would.
+ *
+ * Switched off, chat depends on another program. `why` then says what is missing, so somebody
+ * new learns it before their first message fails. It is asked again when they come back to
+ * this window, which is where starting or installing that program takes them away from.
  */
 export function useLocalAi(onModel) {
   const [summary, setSummary] = useState(null);
   const store = useRef(null);
   const modelChanged = useRef(onModel);
   useEffect(() => { modelChanged.current = onModel; }, [onModel]);
+  const lookAgain = useRef(null);
 
   useEffect(() => {
     let alive = true;
@@ -28,6 +33,24 @@ export function useLocalAi(onModel) {
         if (!alive) return;
         if (!status.enabled) {
           setSummary({ enabled: false });
+          let missing = "";
+          const look = async () => {
+            const { features } = await api.llmFeatures().catch(() => ({ features: null }));
+            const chat = features?.find((row) => row.feature === "chat");
+            const why = chat?.state === "unavailable" && chat.on_this_computer ? chat.why : "";
+            if (!alive || !chat || why === missing) return;
+            missing = why;
+            setSummary({ enabled: false, why });
+          };
+          const back = () => { if (missing && document.visibilityState === "visible") look(); };
+          window.addEventListener("focus", back);
+          document.addEventListener("visibilitychange", back);
+          stops.push(() => {
+            window.removeEventListener("focus", back);
+            document.removeEventListener("visibilitychange", back);
+          });
+          lookAgain.current = look;
+          await look();
           return;
         }
         const { localAi, summaryOf } = await import("./localAi.js");
@@ -58,10 +81,11 @@ export function useLocalAi(onModel) {
       alive = false;
       clearTimeout(timer);
       store.current = null;
+      lookAgain.current = null;
       for (const stop of stops) stop();
     };
   }, []);
 
-  const refresh = useCallback(() => { store.current?.refresh(); }, []);
+  const refresh = useCallback(() => { store.current?.refresh(); lookAgain.current?.(); }, []);
   return [summary, refresh];
 }

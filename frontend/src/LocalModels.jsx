@@ -298,7 +298,7 @@ export function specLine(machine) {
     .join(" · ");
 }
 
-export default function LocalModels() {
+export default function LocalModels({ onModelReady }) {
   const [goals, setGoals] = useState([]);
   const [chosen, setChosen] = useState(() => readRememberedGoals());
   const [asking, setAsking] = useState(() => shouldAskFirst(readRememberedGoals()));
@@ -448,6 +448,7 @@ export default function LocalModels() {
       // cancelled or failed attempt changed nothing, and reloading the list would
       // just reset everyone's scroll position for no reason.
       if (finished) {
+        onModelReady?.();
         await load(chosen);
       }
     } catch (caught) {

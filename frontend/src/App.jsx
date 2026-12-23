@@ -2214,7 +2214,7 @@ export const ChatComposer = memo(function ChatComposer({
           <div className="composer-usage-warning">
             <span>
               <span role="status">{modelNotice.text}</span>
-              {modelNotice.action ? <button type="button" className="composer-notice-action" onClick={onOpenLocalSetup}>{modelNotice.action}</button> : null}
+              {modelNotice.action ? <button type="button" className="composer-notice-action" onClick={modelNotice.open || onOpenLocalSetup}>{modelNotice.action}</button> : null}
             </span>
           </div>
         ) : mode === "agent" && !externalEngine ? <FeatureNotice feature="agent" model={llmId} onOpen={onOpenAiSettings} /> : null}
@@ -3816,6 +3816,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
   }, []);
   const [localAi, refreshLocalAi] = useLocalAi(reloadModels);
+  // A model set up in Ollama is the one Neo now uses; the message box must say and send that one.
+  const handleModelReady = useCallback(() => {
+    reloadModels();
+    refreshLocalAi();
+  }, [refreshLocalAi, reloadModels]);
   const handleLlmConfigChanged = useCallback((next) => {
     setLlms(next.llms || []);
     setSelectedLlmId(next.active_id || "");
@@ -3840,11 +3845,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const switchNoteTimer = useRef(0);
   const modelNotice = useMemo(() => {
     if (switchNote) return { text: switchNote };
-    if (!localAi?.enabled || localAi.chatReady) return null;
+    if (!localAi?.enabled) {
+      return localAi?.why
+        ? { text: `Neo cannot answer yet. ${localAi.why}`, action: "Set up", open: openLocalModels }
+        : null;
+    }
+    if (localAi.chatReady) return null;
     return localAi.busy
       ? { text: "Neo can answer once its AI is set up.", action: "See progress" }
       : { text: localAi.why || "Neo needs a model before it can answer.", action: "Set up" };
-  }, [localAi, switchNote]);
+  }, [localAi, openLocalModels, switchNote]);
 
   // Ask the backend to read ahead what the next message will send: the open
   // chat's prompt and history, then the router's. Event driven only -- Neo
@@ -5501,7 +5511,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         />
       ) : showLocalModels ? (
         !localAi ? <main className="ws-panel"><p role="status">Loading…</p></main>
-          : !localAi.enabled ? <LocalModels />
+          : !localAi.enabled ? <LocalModels onModelReady={handleModelReady} />
             : showLocalModels === "setup" ? (
               <LocalSetup onLibrary={openLocalModels} onProviders={() => setShowLlmSettings(true)} onClose={openChatHome} />
             ) : (
