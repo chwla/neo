@@ -40,6 +40,7 @@ from app.services.research.textutil import (
     normalize_ws,
     scope_conflict,
     scope_tokens,
+    split_sentences,
     stem,
     stem_set,
     token_set,
@@ -649,7 +650,8 @@ def _deterministic_checks(
     if _states_unsupported_numbers(claim, cited):
         claim.verification_notes.append(FIGURE_NOTE)
     if _generalises_from_too_few_cases(plan, claim, cited):
-        claim.verification_notes.append(GENERALISED_NOTE)
+        as_stated = any(_as_general_as_its_page(claim, item) for item in cited)
+        claim.verification_notes.append(AS_STATED_NOTE if as_stated else GENERALISED_NOTE)
 
     covered = {entity_id for item in cited for entity_id in _about(plan, item)}
     missing = [entity_id for entity_id in claim.entity_ids if entity_id not in covered]
@@ -743,6 +745,8 @@ def _auditable_conflict(claim: Claim) -> bool:
 #: Independent cases a claim about a population, practice or trend has to rest on before it
 #: can be stated of them all rather than of the cases seen.
 CASES_FOR_A_GENERAL_CLAIM = 3
+#: The judge filed the evidence under one case, and the claim still says no more than its page.
+AS_STATED_NOTE = "as general as its page states it, though filed as one case"
 #: A figure a reader would take away: a standalone quantity, not the digits inside a name, an
 #: identifier or a version number, which belong to the thing rather than measuring it.
 _NUMBER = re.compile(r"(?<![\w.-])\d+(?:[.,]\d+)?(?![\w-])")
@@ -778,6 +782,72 @@ def _generalises_from_too_few_cases(
     # A claim that says which case it is about is not a generalisation.
     spoken = token_set(claim.text)
     return not all(scope_tokens(item.scope) & spoken for item in case_items)
+
+
+#: Words that make a statement more careful or less wide.
+_CAREFUL = re.compile(
+    r"\b(?:may|might|could|appear\w*|seem\w*|suggest\w*|argu\w+|claim\w*|believ\w+|thought"
+    r"|possibl[ey]|probabl[ey]|perhaps|likely|estimat\w+|reported(?:ly)?|alleged(?:ly)?"
+    r"|conjectur\w+|propos\w+|disput\w+|some|most|many|few|often|sometimes|rare(?:ly)?"
+    r"|usually|typically|generally|mostly|mainly|only|up\s+to|at\s+least|except)\b",
+    re.IGNORECASE,
+)
+#: What one unnamed thing once did or measured: "a blue whale weighed 50.9 t".
+_JOINING = "that|which|who|of|for|in|by|to|with|and|or|as"
+_DESCRIBING = "compared|derived|based|called|named|used|related|caused|induced|enriched"
+_ONE_CASE = re.compile(
+    rf"\b(?:a|an|one)(?:\s+(?!(?:{_JOINING})\b)[\w-]+){{1,3}}(?:,\s+(?:which|who))?\s+"
+    rf"(?!(?:{_DESCRIBING})\b)(?:was|were|had|\w{{3,}}ed)\b",
+    re.IGNORECASE,
+)
+#: "This is a reasonable explanation", "Owned by the Association, it is the largest": a
+#: statement whose subject stands in another sentence, so nobody can tell how far it holds.
+_POINTS_BACK = re.compile(
+    r"(?:[^,.;:]{1,80},\s*)?(?:it|he|she|they|this|these|those|such(?!\s+as)|its|his|her|their)\b",
+    re.IGNORECASE,
+)
+_LIMITS = "in|among|at|within|during|under|for|if|when|where|after|before|until|unless|by"
+#: Where, when, for whom or on what condition something holds.
+_LIMIT = re.compile(
+    rf"\b(?:{_LIMITS})\s+((?:(?!(?:{_LIMITS}|and|or|to|the\s+way)\b)[\w'\u2019-]+\s*){{1,6}})",
+    re.IGNORECASE,
+)
+
+
+def _as_general_as_its_page(claim: Claim, item: EvidenceItem) -> bool:
+    """Whether a page states a claim itself, of things in general and no more carefully.
+
+    The judge files "a piano has 88 keys", "the canal opened in 1869" and "nitrogen boils at
+    77 K" under one event or case. Nothing is generalised by repeating them: the claim is as
+    wide as the sentence it repeats. It is wider where the sentence tells of a study, of one
+    unnamed case, of somebody's own experience or of a "this" named elsewhere, or where the
+    claim leaves out a "may", an "appeared to" or the place, time or group it holds for. A
+    table's row ("Gibbon | 1776 | Moral decay") is one entry, not something the page says.
+    """
+    if (
+        item.from_cases
+        or item.single_report
+        or item.attribution != "stated"
+        or item.contradicted_by
+        or scope_tokens(item.scope)
+        or _POINTS_BACK.match(claim.text)
+        or " | " in claim.text
+        or wording_entailment(claim, [item]) < VERBATIM
+    ):
+        return False
+    said = stem_set(claim.text)
+    careful = {word.lower() for word in _CAREFUL.findall(claim.text)}
+    sentences = split_sentences(item.excerpt)
+    drawn_on = [s for s in sentences if 2 * len(stem_set(s) & said) >= len(stem_set(s))]
+    for sentence in drawn_on or sentences:
+        if _ONE_CASE.search(sentence):
+            return False
+        if {word.lower() for word in _CAREFUL.findall(sentence)} - careful:
+            return False
+        limits = (stem_set(found) for found in _LIMIT.findall(sentence))
+        if any(limit and not limit & said for limit in limits):
+            return False
+    return True
 
 
 def _states_unsupported_numbers(claim: Claim, cited: list[EvidenceItem]) -> bool:

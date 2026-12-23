@@ -746,6 +746,9 @@ class EvidenceItem(BaseModel):
     evidence_scope: ClaimScope | None = None
     #: The judge found the excerpt to be one person's or one case's report.
     single_report: bool = False
+    #: The excerpt, or what leads up to it, speaks of a study, a trial or somebody's own
+    #: experience, or its source is a paper or a forum: it tells of its cases, not of all.
+    from_cases: bool = False
     #: The excerpt names how a general finding was reached (sample, test, source data).
     method_stated: bool = False
     interested_party: bool = False

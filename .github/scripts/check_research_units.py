@@ -1478,6 +1478,201 @@ class TheFigureAskedFor(unittest.TestCase):
             ("The Halden Bridge collapse involved 655 loose rivets.", False)))
 
 
+class FiledAsOneCase(unittest.TestCase):
+    """Seen in 77 findings of 43 saved reports: "a piano has 88 keys" and "the canal opened on
+    17 November 1869" were called limited support, as the judge files such facts as one case."""
+
+    QUESTION = "What should one know about the Halden Bridge?"
+
+    def marked(self, page, claim=None, **evidence):
+        """How a finding on ``page``'s words is marked: its support, and the reason if limited."""
+        from app.services.research import verify
+        from app.services.research.types import (
+            ClaimFit,
+            ClaimScope,
+            EvidenceItem,
+            Support,
+            SupportStatus,
+        )
+
+        plan = plan_for(SimpleNamespace(
+            query=self.QUESTION, task_type="factual_lookup",
+            entities=[{"id": "e1", "name": "Halden Bridge"}],
+            dimensions=[{"id": "m1", "name": "Answer", "justification_refs": ["query"]}],
+            targets=[{"id": "t1", "text": self.QUESTION, "dimension_id": "m1", "tier": "core",
+                      "form": "single", "subject_ids": ["e1"], "authority_kind": "consensus",
+                      "claim_scope": "general", "record_form": "other"}],
+        ))
+        item = EvidenceItem(**{
+            "id": "ev1", "chunk_id": "c", "source_id": "s1", "question_id": "t1",
+            "entity_ids": ["e1"], "claim": page, "excerpt": page, "support": Support.DIRECT,
+            "status": "accepted", "claim_fit": ClaimFit.SUPPORTS,
+            "evidence_scope": ClaimScope.INSTANCE, **evidence})
+        found = Claim(id="c1", text=claim or page, question_id="t1", entity_ids=["e1"],
+                      evidence_ids=["ev1"])
+        self.assertIsNone(verify._deterministic_checks(plan, found, {"ev1": item}))
+        limited = verify.GENERALISED_NOTE in found.verification_notes
+        self.assertNotEqual(limited, verify.AS_STATED_NOTE in found.verification_notes)
+        result = Verification.audit(self, plan, [Claim(
+            id="c1", text=claim or page, question_id="t1", entity_ids=["e1"],
+            evidence_ids=["ev1"])], [item])
+        if not limited:
+            self.assertEqual([c.support for c in result.claims], [SupportStatus.SUPPORTED])
+        else:
+            self.assertNotIn(SupportStatus.SUPPORTED, [c.support for c in result.claims])
+        return "limited" if limited else "supported"
+
+    def test_what_a_page_states_itself_is_not_a_generalisation(self):
+        for page, claim in (
+            ("The Halden Bridge opened on 17 November 1869.", None),
+            ("The Halden Bridge has 52 white and 36 black lamps, for a total of 88 lamps.", None),
+            ("The Halden Bridge may sway when the wind is strong.", None),
+            ("Foxes under the Halden Bridge live up to 8 years.", None),
+            ("The Halden Bridge carries heavy goods, such as timber.", None),
+            # Leaving out what narrows nothing is fine.
+            ("[ 8 ] The Halden Bridge, or \"long bridge\", weighs 230 tonnes, and is red.",
+             "The Halden Bridge weighs 230 tonnes."),
+            # Another sentence's "may" is not about it.
+            ("The Halden Bridge weighs 230 tonnes. Its older railings may be replaced in spring.",
+             "The Halden Bridge weighs 230 tonnes."),
+        ):
+            with self.subTest(claim or page):
+                self.assertEqual(self.marked(page, claim), "supported")
+
+    def test_a_claim_wider_than_its_page_keeps_the_mark(self):
+        for page, claim in (
+            ("The Halden Bridge may sway when the wind is strong.",
+             "The Halden Bridge does sway when the wind is strong."),
+            ("The Halden Bridge typically closes at night.", "The Halden Bridge closes at night."),
+            ("Foxes of the Halden Bridge live two years in captivity.",
+             "Foxes of the Halden Bridge live two years."),
+            ("The Halden Bridge is safe for walkers under forty tonnes of snow.",
+             "The Halden Bridge is safe for walkers."),
+            ("The Halden Bridge sways a little.", "The Halden Bridge sways and frightens walkers."),
+        ):
+            with self.subTest(claim):
+                self.assertEqual(self.marked(page, claim), "limited")
+
+    def test_a_study_a_single_case_and_an_experience_keep_the_mark(self):
+        plain = "The Halden Bridge sways by 4 cm."
+        self.assertEqual(self.marked(plain), "supported")
+        for evidence in ({"from_cases": True}, {"single_report": True},
+                         {"scope": "north span"}, {"attribution": "inferred"},
+                         {"contradicted_by": ["ev9"]}):
+            with self.subTest(evidence):
+                self.assertEqual(self.marked(plain, **evidence), "limited")
+        for page in ("A lorry weighed 50 tonnes on the Halden Bridge.",
+                     "The brain of a fox, which weighed 9 kg, was found at the Halden Bridge.",
+                     "This explains why the Halden Bridge sways.",
+                     "Owned by the town, it is the largest Halden Bridge.",
+                     "Merrow | A History of the Halden Bridge | 1979 | Built for timber."):
+            with self.subTest(page):
+                self.assertEqual(self.marked(page), "limited")
+
+    def test_whose_cases_a_fact_is_about_is_read_off_the_page(self):
+        from app.services.research.evidence import EvidencePool, _accept, _Finding
+
+        def from_cases(*sentences, heading="", scholarly=False):
+            page = source("s1", "https://www.example.org/p", title="Eiffel Tower")
+            page.scholarly = scholarly
+            chunk = Chunk(id="s1-c1", source_id="s1", text=" ".join(sentences),
+                          heading_path=[heading] if heading else [])
+            pool = EvidencePool()
+            pool.add(page, [chunk])
+            item, _ = _accept(
+                plan_for(f.EIFFEL), _Finding(question_id="t1", relevance="high", support="direct",
+                                             sentence_ids=[len(sentences)]),
+                chunk, pool, item_id="ev1", round_no=1, today=date(2026, 11, 11),
+                accepted_by_excerpt={}, existing_ids=set())
+            self.assertEqual(item.excerpt, sentences[-1])
+            return item.from_cases
+
+        fact = "The Eiffel Tower sways by about 9 centimetres in the wind."
+        aside = "The Eiffel Tower is painted every seven years."
+        self.assertFalse(from_cases(fact))
+        self.assertFalse(from_cases(aside, fact))
+        self.assertFalse(from_cases("The Eiffel Tower served as a mast in World War I and after."))
+        self.assertTrue(from_cases(fact, scholarly=True))
+        self.assertTrue(from_cases(fact, heading="Results of the 2012 survey"))
+        self.assertTrue(from_cases("A 2012 study followed the Eiffel Tower.", aside, fact))
+        self.assertFalse(from_cases("A 2012 study followed the Eiffel Tower.", aside, aside, fact))
+        for own in ("In a trial the Eiffel Tower swayed by 9 centimetres.",
+                    "I went up the Eiffel Tower and it swayed by 9 centimetres.",
+                    "We measured how far the Eiffel Tower sways: 9 centimetres."):
+            with self.subTest(own):
+                self.assertTrue(from_cases(own))
+
+    def test_what_a_forum_says_is_somebodys_experience(self):
+        from app.services.research.engine import _Run
+
+        plan = plan_for(f.EIFFEL)
+        pages = [source("s1", "https://www.reddit.com/r/paris/1", site="Reddit"),
+                 source("s2", "https://www.example.org/p")]
+        facts = [Verification.evidence(self, plan, "t1", "The Eiffel Tower sways.", page.id)
+                 for page in pages]
+        _Run._grade_evidence(SimpleNamespace(
+            plan=plan, sources=pages, roles={}, leads=[], evidence=facts))
+        self.assertEqual([item.from_cases for item in facts], [True, False])
+
+    def test_no_supported_finding_gives_way_to_a_weaker_one(self):
+        # Seen in 25 of 186 saved reports: weaker findings used up the places for supported ones.
+        from app.services.research.report import _select_findings
+        from app.services.research.types import SupportStatus
+        from app.services.research.verify import AS_STATED_NOTE
+
+        def shown(*findings):
+            return [c.text for c in _select_findings(tuple(
+                Claim(id=f"c{n}", text=text, question_id="t1", entity_ids=["e1"],
+                      evidence_ids=[], verification_notes=list(notes),
+                      support=SupportStatus.SUPPORTED if supported
+                      else SupportStatus.PARTIALLY_SUPPORTED)
+                for n, (text, supported, *notes) in enumerate(findings)), DepthMode.QUICK)]
+
+        self.assertEqual(shown(("weak", False), ("weak too", False), ("sure", True)),
+                         ["weak", "weak too", "sure"])
+        self.assertEqual(shown(("sure", True), ("sure too", True)), ["sure"])
+        # Each side effect a page lists is filed as a case of its own, and none is left out.
+        self.assertEqual(shown(("sure", True), ("one", True, AS_STATED_NOTE),
+                               ("two", True, AS_STATED_NOTE)), ["sure", "one", "two"])
+
+    def offered(self, question, *findings):
+        """Which findings the opening is written from, by their place in ``findings``."""
+        from app.services.research import report
+
+        seen = []
+
+        def summary_claims(context, real=report._summary_claims):
+            seen.append([int(claim.id[1:]) for claim in real(context)])
+            return real(context)
+
+        with patch.object(report, "_summary_claims", summary_claims):
+            TheFigureAskedFor.summary(self, question, *findings)
+        return sorted(seen[0])
+
+    def test_the_opening_prefers_a_finding_that_is_not_one_case(self):
+        from app.services.research.verify import AS_STATED_NOTE
+
+        why = "Why does the Halden Bridge sway?"
+        process = ("Swaying is a slow Halden Bridge sway.", True, AS_STATED_NOTE)
+        cause = ("Wind is what makes the Halden Bridge sway.", True)
+        self.assertEqual(self.offered(why, cause, process), [0])
+        self.assertEqual(self.offered(why, process), [0])
+        # The figure asked for is the answer, however it was filed.
+        self.assertEqual(self.offered(
+            "How long is the Halden Bridge?", ("The Halden Bridge is a long bridge.", True),
+            ("The Halden Bridge is 412 metres long.", True, AS_STATED_NOTE)), [0, 1])
+
+    def test_a_finding_listed_late_adds_to_the_opening_and_replaces_nothing(self):
+        # Seen live: "Long-term use has been associated with kidney failure", restored to its
+        # report, was all that was left of the side effects ibuprofen's opening had listed.
+        why = "Why does the Halden Bridge sway?"
+        weak = [(f"The Halden Bridge may sway in {wind} wind.", False)
+                for wind in ("north", "south")]
+        sure = ("Wind makes the Halden Bridge sway.", True)
+        self.assertEqual(self.offered(why, *weak, sure), [0, 1, 2])
+        self.assertEqual(self.offered(why, sure, *weak), [0])
+
+
 class WhatIsLeftOpen(unittest.TestCase):
     """Seen in 209 of 245 main questions of saved reports: a finding was given, and the next
     line said the evidence "does not settle" it, as if nothing had been found."""

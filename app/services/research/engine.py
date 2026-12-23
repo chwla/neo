@@ -94,6 +94,7 @@ from app.services.research.types import (
     ResearchPlan,
     ResearchSource,
     ResearchTrace,
+    SourceRole,
     StageTiming,
     StopReason,
     Sufficiency,
@@ -1423,9 +1424,10 @@ class _Run:
         for item in self.evidence:
             if item.status != "accepted":
                 continue
-            item.claim_fit, item.interested_party = claim_fit(
-                item, self.plan, by_id.get(item.source_id)
-            )
+            source = by_id.get(item.source_id)
+            item.claim_fit, item.interested_party = claim_fit(item, self.plan, source)
+            if source and source.assessment and source.assessment.role == SourceRole.COMMUNITY:
+                item.from_cases = True
         resolve_restatements(self.evidence, self.sources)
 
     def _mark_duplicates(self) -> set[str]:

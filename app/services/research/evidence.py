@@ -1143,6 +1143,32 @@ def _question_for(
     return None
 
 
+#: Words of a text that reports on the cases somebody looked at. The judge is asked for this
+#: too (``single_report``) and small models hardly ever say it: of 1,534 facts in saved
+#: reports the 4B marked nine, and "A 2012 Canadian study suggested" was not among them.
+_CASES = re.compile(
+    r"\b(?:stud(?:y|ies)|trials?|experiments?|surveys?|surveyed|participants?|patients?"
+    r"|volunteers?|respondents?|cohorts?|meta-analys[ei]s|case\s+(?:reports?|series)"
+    r"|researchers?|scientists|samples?|mice|rats?|in\s+vitro|pilot|interviewed|testers?"
+    r"|reviewers?|testimonials?|we|my|our\s+(?:data|results?|tests?|team|customers?|experience))\b"
+    # Somebody speaking, and not the "I" of "World War I".
+    r"|\bI['\u2019](?:m|ve|d|ll)\b|(?:^|[.,;:!?(\"\u201c]\s*"
+    r"|\b(?:and|but|that|when|if|so|because|then|as|what|while)\s+)I\s+[a-z]+",
+    re.IGNORECASE,
+)
+#: How many sentences before a fact may say whose cases it is about.
+_LEADING_UP = 2
+
+
+def _from_cases(source: ResearchSource, chunk: Chunk, excerpt: str, numbers: list[int]) -> bool:
+    """Whether a fact tells of the cases somebody looked at rather than of things in general."""
+    first = min(numbers, default=1) - 1
+    before = split_sentences(chunk.text)[max(0, first - _LEADING_UP) : first]
+    return source.scholarly or bool(
+        _CASES.search(" ".join([*chunk.heading_path, *before, excerpt]))
+    )
+
+
 def _accept(
     plan: ResearchPlan,
     finding: _Finding,
@@ -1295,6 +1321,7 @@ def _accept(
         sentence_ids=numbers if cited else [],
         evidence_scope=_enum(ClaimScope, finding.evidence_scope, None),
         single_report=bool(finding.single_report),
+        from_cases=_from_cases(source, chunk, excerpt, numbers if cited else []),
         method_stated=bool(finding.method_stated),
     )
     if reason is None:

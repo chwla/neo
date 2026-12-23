@@ -62,6 +62,7 @@ from app.services.research.types import (
     UnverifiedEvidence,
 )
 from app.services.research.verify import (
+    AS_STATED_NOTE,
     FIGURE_NOTE,
     GENERALISED_NOTE,
     INFERRED_NOTE,
@@ -315,14 +316,18 @@ def _select_findings(
             continue
         seen.add(identity)
         seen_excerpts.update(grounding)
-        protected = (
-            claim.claim_type in essential
-            or claim.support != SupportStatus.SUPPORTED
-            or claim.id in kept
-        )
-        if limit is not None and counts[key] >= limit and not protected:
-            continue
-        counts[key] += 1
+        # Only supported findings share the places. Weaker ones are always shown, and counting
+        # them cost one Quick report in seven a supported finding: "Earthquakes are primarily
+        # caused by geological faults" gave way to a partly supported remark listed before it.
+        # Nor does a finding filed as one case give way: each side effect a page lists is one.
+        if (
+            claim.claim_type not in essential
+            and claim.support == SupportStatus.SUPPORTED
+            and AS_STATED_NOTE not in claim.verification_notes
+        ):
+            if limit is not None and counts[key] >= limit and claim.id not in kept:
+                continue
+            counts[key] += 1
         selected.append(claim)
     return tuple(selected)
 
@@ -738,15 +743,33 @@ def _asked_numbers(query: str, text: str) -> int:
     return len(set(_NUMBER.findall(text)) & set(_NUMBER.findall(query)))
 
 
+def _listed_late(context: ReportContext) -> set[str]:
+    """Supported findings that weaker ones listed before them would have crowded out.
+
+    The summary takes them as an addition. Answering in place of those weaker findings, a side
+    remark would lose the reader the list of side effects the question asked for.
+    """
+    limit = REPORT_DEPTH[context.depth].findings_per_question
+    listed: dict[tuple, int] = defaultdict(int)
+    late = set()
+    for claim in context.claims:
+        key = (claim.question_id, tuple(claim.entity_ids), claim.claim_type)
+        if limit is not None and listed[key] >= limit:
+            late.add(claim.id)
+        listed[key] += 1
+    return late
+
+
 def _summary_claims(context: ReportContext) -> list[Claim]:
     """What the summary writer sees: claims answering core questions, best supported first.
 
     The summary is the part most readers take away, so it is held to what the evidence
-    established. A partly supported finding reaches it only where it answers a core question
-    nothing better answers, and a figure that verification could not confirm never does: an
-    exact number reads as settled however the sentence around it is hedged. The exception is
-    a question that asks for a figure and has no supported one: the figure a source states of
-    the subject is then given with its hedge, since without it the reader gets no answer.
+    established. A partly supported finding, or one filed as a single case, reaches it only
+    where it answers a core question nothing better answers, and a figure that verification
+    could not confirm never does: an exact number reads as settled however the sentence around
+    it is hedged. The exception is a question that asks for a figure and has no supported one:
+    the figure a source states of the subject is then given with its hedge, since without it
+    the reader gets no answer.
     """
     ranked = sorted(
         context.claims,
@@ -770,10 +793,13 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
     leads = set() if settled else figures
     awaiting = {claim.question_id for claim in core if claim.id in leads}
     focused_questions = {c.question_id for c in ranked if _focus_score(context, c)}
+    late = _listed_late(context)
     answered = {
         claim.question_id
         for claim in ranked
         if claim.support == SupportStatus.SUPPORTED
+        and AS_STATED_NOTE not in claim.verification_notes
+        and claim.id not in late
         and claim.question_id not in {None, *awaiting}
         and (claim.question_id not in focused_questions or _focus_score(context, claim))
     }
@@ -785,12 +811,14 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
             and claim.id not in figures
         ):
             continue
-        if claim.support != SupportStatus.SUPPORTED:
+        filed_as_a_case = AS_STATED_NOTE in claim.verification_notes and claim.id not in figures
+        if claim.support != SupportStatus.SUPPORTED or filed_as_a_case:
             if (
                 claim.question_id in answered
                 and claim.support != SupportStatus.CONFLICTING_EVIDENCE
             ) or not _answers_core(context, claim):
                 continue
+        if claim.support != SupportStatus.SUPPORTED:
             if _own_figures(context.query, claim.text) and claim.id not in leads:
                 continue
         offered.append(claim)
