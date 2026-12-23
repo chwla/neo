@@ -1490,6 +1490,48 @@ SECTIONS: list[Section] = [
 ]
 
 
+def _sentence(text: str) -> str:
+    return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
+def _parts_left_out(
+    context: ReportContext, offered: dict[str, Claim], written: list[ReportSentence]
+) -> list[Claim]:
+    """The best supported finding for each core question a written opening does not touch.
+
+    Seen live: asked who won a final and where it was played, the writer said both, but its
+    sentence on the winner was withheld for a remark of its own, and the opening gave only the
+    stadium. A reader who asked two things is owed both, so the finding speaks for itself.
+    """
+    said = stem_set(" ".join(s.text for s in written))
+    questions = {context.by_id()[cid].question_id for s in written for cid in s.claim_ids}
+    names = {
+        stem for e in context.plan.understanding.entities for n in e.names() for stem in stem_set(n)
+    }
+    left = []
+    for question in context.plan.top_targets():
+        family = context.emap.family(question)
+        if question.tier != Tier.CORE or questions & family:
+            continue
+        asked = stem_set(question.text) - names
+        answer = next(
+            (
+                claim
+                for claim in offered.values()
+                if claim.question_id in family
+                and claim.support == SupportStatus.SUPPORTED
+                and claim.claim_type != ClaimType.RECOMMENDATION
+                and _names_subject(context.plan, claim.question_id, claim.text) is not False
+                # The plan may ask one thing in two ways: what is said already is not missing.
+                and (asked & stem_set(claim.text)) - said
+            ),
+            None,
+        )
+        if answer is not None:
+            left.append(answer)
+    return left
+
+
 def _summary_prose(
     context: ReportContext, llm_factory: LLMFactory, llm_budget: LLMBudget
 ) -> list[str]:
@@ -1545,10 +1587,28 @@ def _summary_prose(
         for sentence in recorded:
             if not _repeats(sentence.text, [s.text for s in chosen]):
                 chosen.append(sentence)
-        chosen = chosen[: REPORT_DEPTH[context.depth].summary_answers]
-        context.sentences[before:] = chosen
-        context.prose_claim_ids = {cid for s in chosen for cid in s.claim_ids}
-        return [s.text for s in chosen]
+        limit = REPORT_DEPTH[context.depth].summary_answers
+        context.sentences[before:] = chosen[:limit]
+        mentioned = _CLAIM_REF.findall(" ".join(output.sentences))
+        for claim in _parts_left_out(context, claims, chosen[:limit]):
+            if len(context.sentences) - before == limit:
+                break
+            context.record(f"{_sentence(claim.text)} {context.cite(claim)}".strip(), [claim.id])
+            answer = context.sentences.pop()
+            # Where the writer had it, if it did: who won stays ahead of where they played.
+            earlier = mentioned[: mentioned.index(claim.id)] if claim.id in mentioned else mentioned
+            place = next(
+                (
+                    number
+                    for number, sentence in enumerate(context.sentences[before:], before)
+                    if not set(sentence.claim_ids) & set(earlier)
+                ),
+                len(context.sentences),
+            )
+            context.sentences.insert(place, answer)
+        written = context.sentences[before:]
+        context.prose_claim_ids = {cid for s in written for cid in s.claim_ids}
+        return [s.text for s in written]
     del context.sentences[before:]
     context.prose_claim_ids.clear()
     return []
@@ -1796,6 +1856,12 @@ def enforce_claim_references(
             # Brackets or separators wrapped around the references go with them.
             body = normalize_ws(_EMPTY_WRAPPER.sub("", re.sub(_CLAIM_REF_RUN, " ", sentence)))
             body = re.sub(r"\s+([.,;:!?])", r"\1", body)
+            if not re.search(r"\w", body):
+                # The writer only pointed at a finding, which then speaks for itself, once.
+                refs = [ref for ref in refs if ref not in (used or ())][:1]
+                if not refs:
+                    continue
+                body = claims[refs[0]].text
             referenced = " ".join(claims[ref].text for ref in refs)
             if any(number not in referenced for number in re.findall(r"\d+(?:[.,]\d+)?", body)):
                 continue

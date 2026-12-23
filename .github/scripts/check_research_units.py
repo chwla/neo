@@ -1092,23 +1092,78 @@ class ReadingPages(unittest.TestCase):
             self.assertNotRegex(name, r"Mozilla|Chrome|Safari|AppleWebKit|Windows")
 
 
+class PartsAreNotRivals(unittest.TestCase):
+    """Seen live: the page of the 2026 World Cup said who won "the final", and the plan listed
+    the final beside the cup, so the winner was thrown away as a fact about something else."""
+
+    def attribution(self, other, kind, excerpt, *, heading="", passage="", asked_kind="event"):
+        from app.services.research.evidence import _subject_attribution
+        from app.services.research.types import Entity
+
+        plan = plan_for(SimpleNamespace(
+            query="Who won the Halden Cup?", task_type="factual_lookup",
+            entities=[{"id": "e1", "name": "Halden Cup", "type": asked_kind}],
+            dimensions=[{"id": "m1", "name": "Winner", "justification_refs": ["query"]}],
+            targets=[{"id": "t1", "text": "Who won the Halden Cup?", "dimension_id": "m1",
+                      "tier": "core", "form": "single", "subject_ids": ["e1"],
+                      "authority_kind": "consensus", "claim_scope": "general",
+                      "record_form": "other"}]))
+        # Planning leaves out what the question does not name, which is not the point here.
+        plan.understanding.entities.append(Entity(id="e2", name=other, type=kind))
+        chunk = Chunk(id="s1-c1", source_id="s1", text=f"{excerpt} {passage}".strip(),
+                      heading_path=[heading] if heading else [])
+        reason, basis = _subject_attribution(plan, plan.target("t1"), excerpt, chunk)
+        return ("wrong" if reason else "kept"), basis
+
+    def test_a_part_of_the_subject_is_not_another_subject(self):
+        won = "Merrow won the final by one goal."
+        self.assertEqual(self.attribution("Final match", "match", won), ("kept", "inferred"))
+        plain = "Merrow won by one goal."
+        self.assertEqual(self.attribution(
+            "Final match", "match", plain, heading="Final match"), ("kept", "inferred"))
+        self.assertEqual(self.attribution(
+            "Final match", "match", plain, passage="The final match was late."),
+            ("kept", "inferred"))
+
+    def test_a_thing_of_the_same_kind_still_is(self):
+        won, plain = "Merrow won the Osten Trophy by one goal.", "Merrow won by one goal."
+        for kind, asked_kind in (("event", "event"), ("sports event", "event"),
+                                 ("", "event"), ("trophy", "")):
+            with self.subTest(kind=kind, asked_kind=asked_kind):
+                def ask(excerpt, **where):
+                    return self.attribution(
+                        "Osten Trophy", kind, excerpt, asked_kind=asked_kind, **where)
+
+                self.assertEqual(ask(won), ("wrong", "stated"))
+                self.assertEqual(ask(plain, heading="Osten Trophy"), ("wrong", "inferred"))
+                self.assertEqual(ask(plain, passage="The Osten Trophy is old."),
+                                 ("wrong", "inferred"))
+        # Its own name still settles it, whatever else is named.
+        self.assertEqual(self.attribution(
+            "Osten Trophy", "event", "Merrow won the Halden Cup, not the Osten Trophy."),
+            ("kept", "stated"))
+
+
 class TheFigureAskedFor(unittest.TestCase):
     """Seen live: "How many teeth does an adult have?" found 32 and opened with no answer."""
 
     def summary(self, question, *findings, planned=None, reworded=None, excerpt=None,
-                opposed=False, prose=None, subject="Halden Bridge"):
+                opposed=False, prose=None, subject="Halden Bridge", rest=False,
+                advice=False):
         """The summary of a report whose findings are (text, supported, notes...).
 
         ``planned`` is the planner's wording of the question, ``reworded`` a second one of its
         own, which the last finding answers, ``excerpt`` what the source says where that is
         not the finding's own text, ``opposed`` whether another source speaks against it, and
-        ``prose`` the sentences the model writes the summary in.
+        ``prose`` the sentences the model writes the summary in. ``rest`` gives what follows
+        the summary instead, and ``advice`` makes the first finding a recommendation.
         """
         from app.services.research import report, verify
         from app.services.research.evidence_map import EvidenceMap
         from app.services.research.policy import POLICIES
         from app.services.research.types import (
             ClaimFit,
+            ClaimType,
             CompletionStatus,
             Confidence,
             EvidenceItem,
@@ -1144,6 +1199,7 @@ class TheFigureAskedFor(unittest.TestCase):
                 else SupportStatus.PARTIALLY_SUPPORTED,
                 strength="single_source" if supported else "limited",
                 opposing_evidence_ids=["other"] if opposed else [],
+                claim_type=ClaimType.RECOMMENDATION if advice and not number else ClaimType.FACT,
             ))
         before = [claim.model_copy(deep=True) for claim in claims]
 
@@ -1162,7 +1218,7 @@ class TheFigureAskedFor(unittest.TestCase):
             llm_budget=LLMBudget(1 if prose else 0, 0),
         ).text
         self.assertEqual(claims, before, "writing the report changed what was verified")
-        return text.partition("## Summary")[2].partition("\n## ")[0]
+        return text.partition("## Summary")[2].partition("\n## ")[2 if rest else 0]
 
     def test_a_weaker_finding_does_not_take_the_place_of_the_figure(self):
         summary = self.summary(
@@ -1326,6 +1382,73 @@ class TheFigureAskedFor(unittest.TestCase):
             with self.subTest(prose):
                 self.assertIn(prose.partition(" {")[0], self.summary(
                     question, (found, True), prose=[prose]))
+
+    def test_prose_leaves_no_part_of_the_question_out(self):
+        # Seen live: "Who won the 2022 World Cup and where was the final played?" was
+        # answered with the stadium alone, with "Argentina won" among the findings.
+        question = "Who built the Halden Bridge and where does it stand?"
+        builder = ("Merrow masons built the Halden Bridge.", True)
+        place = ("The Halden Bridge stands in Osten.", True)
+
+        def ask(*findings, prose, reworded="Where does the Halden Bridge stand?", **more):
+            return self.summary(question, *findings, planned="Who built the Halden Bridge?",
+                                reworded=reworded, prose=prose, **more)
+
+        self.assertIn(
+            "stands in Osten. [1] Merrow masons built the Halden Bridge. [1]",
+            ask(builder, place, prose=["The Halden Bridge stands in Osten {c1}."]))
+        self.assertIn("Merrow masons built the Halden Bridge. [1]", ask(
+            (builder[0].rstrip("."), True), place, prose=["It stands in Osten {c1}."]))
+        # It has been said, so the findings below do not say it again.
+        self.assertNotIn("Merrow masons", ask(
+            builder, place, prose=["It stands in Osten {c1}."], rest=True).partition("## About")[0])
+        # Withheld for a remark of the writer's own, it comes back where the writer had it.
+        remark = ("Merrow masons built the Halden Bridge, a result supported by evidence that "
+                  "is only partially verified {c0}.")
+        for prose, first in (([remark, "It stands in Osten {c1}."], "Merrow masons"),
+                             (["It stands in Osten {c1}.", remark], "It stands in Osten")):
+            with self.subTest(first=first):
+                summary = ask(builder, place, prose=prose)
+                self.assertTrue(summary.strip().startswith(first), summary)
+                self.assertNotIn("verified", summary)
+                self.assertIn("Merrow masons built the Halden Bridge. [1]", summary)
+        both = ask(builder, place, prose=["Merrow masons built the Halden Bridge {c0}.",
+                                          "The Halden Bridge stands in Osten {c1}."])
+        self.assertEqual(both.count("Merrow masons"), 1)
+        self.assertEqual(both.count("in Osten"), 1)
+        # Only what the evidence established, of the thing asked about, that answers the part.
+        for other in (("Merrow masons built the Halden Bridge.", False),
+                      ("Merrow masons built the Osten Viaduct.", True),
+                      ("The Halden Bridge is painted green.", True)):
+            with self.subTest(other[0], supported=other[1]):
+                self.assertNotIn(other[0], ask(
+                    other, place, prose=["It stands in Osten {c1}."]))
+        # A part answered in other words is answered.
+        self.assertNotIn("built", ask(
+            builder, place, prose=["The Halden Bridge is the work of Merrow masons {c0}."]))
+        # Advice keeps its own section, with the conditions it comes with.
+        self.assertNotIn("Merrow masons", ask(
+            builder, place, prose=["It stands in Osten {c1}."], advice=True))
+        # A second wording of what the opening says already adds nothing.
+        self.assertNotIn("for the old mill", ask(
+            ("Merrow masons built the Halden Bridge.", True),
+            ("The Halden Bridge was built for the old mill by masons.", True),
+            reworded="Which masons built the Halden Bridge?",
+            prose=["Merrow masons built the Halden Bridge {c0}."]))
+        # The opening stays as short as it was.
+        long = ask(builder, ("The Halden Bridge stands in Osten by the mill.", True), prose=[
+            "The Halden Bridge stands in Osten {c1}.", "The Halden Bridge stands by the mill {c1}.",
+            "The mill stands by the Halden Bridge in Osten {c1}."])
+        self.assertNotIn("Merrow masons", long)
+
+    def test_prose_that_only_points_at_a_finding_gives_its_words(self):
+        # Seen live: "What causes earthquakes?" opened with "[1]" and nothing else.
+        self.assertIn("Merrow masons built the Halden Bridge. [1]", self.summary(
+            "Who built the Halden Bridge?", ("Merrow masons built the Halden Bridge.", True),
+            prose=["{c0}"]))
+        self.assertNotIn("built", self.summary(
+            "Who built the Halden Bridge?", ("Merrow masons built the Halden Bridge.", True),
+            prose=["The Halden Bridge is the work of Merrow masons {c0}.", "{c0}"]))
 
     def test_the_planners_wording_does_not_make_it_a_question_about_a_figure(self):
         finding = ("The Halden Bridge has a repair cost of 655 crowns a year.", False)

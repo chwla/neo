@@ -1338,35 +1338,53 @@ def _named_entities(plan: ResearchPlan, text: str) -> tuple[set[str], set[str]]:
     return named, unclear
 
 
+def _rivals(plan: ResearchPlan, asked: set[str]) -> set[str]:
+    """The other entities of the plan a fact could be about instead of what was asked.
+
+    A plan also lists the parts and causes of its subject: the final of a tournament, the fault
+    lines of an earthquake. A fact that names one of those is not about something else. Only a
+    thing of the same kind can be mistaken for what was asked, as another medicine can, and one
+    whose kind the plan does not say is taken for one.
+    """
+    kinds = {entity.id: stem_set(entity.type) for entity in plan.understanding.entities}
+    return {
+        other
+        for other, kind in kinds.items()
+        if other not in asked
+        and any(not kind or not kinds[own] or kind & kinds[own] for own in asked & kinds.keys())
+    }
+
+
 def _subject_attribution(
     plan: ResearchPlan, target: EvidenceTarget, excerpt: str, chunk: Chunk
 ) -> tuple[RejectionReason | None, str]:
     """Whether a fact is about what its question asks, and whether its own words say so.
 
     A fact is evidence for a question when its excerpt names what the question asks about or,
-    when the excerpt names nothing, when nothing else in its section competes: the heading,
-    or else the passage, names no other entity of the research. A heading says what its section
-    is about, so an incidental mention further down the passage does not override it. A
-    passage naming another entity of the research leaves the fact's subject undecided, and the
-    finding is not filed under a question on a guess, however well the rest of it fits.
+    when the excerpt does not, when nothing in its section competes: the heading, or else the
+    passage, names no other entity of the same kind. A heading says what its section is about,
+    so an incidental mention further down the passage does not override it. A passage naming
+    such a rival leaves the fact's subject undecided, and the finding is not filed under a
+    question on a guess, however well the rest of it fits.
     """
     asked = _asked_entities(plan, target)
     if not asked:
         return None, "stated"
+    rivals = _rivals(plan, asked)
     in_excerpt, unclear_excerpt = _named_entities(plan, excerpt)
     if in_excerpt & asked:
         return None, "stated"
-    if in_excerpt - asked:
+    if in_excerpt & rivals:
         return RejectionReason.WRONG_ENTITY, "stated"
     if unclear_excerpt & asked:
         return None, "inferred"
     heading, _ = _named_entities(plan, " ".join(chunk.heading_path))
-    if heading & asked and not heading - asked:
+    if heading & asked and not heading & rivals:
         return None, "inferred"
-    if heading - asked and not heading & asked:
+    if heading & rivals and not heading & asked:
         return RejectionReason.WRONG_ENTITY, "inferred"
     passage, _ = _named_entities(plan, f"{' '.join(chunk.heading_path)} {chunk.text}")
-    if passage - asked:
+    if passage & rivals:
         return RejectionReason.WRONG_ENTITY, "inferred"
     # With no other subject in sight there is nothing to confuse the fact with, whether or not
     # the passage repeats the subject's name: it stands as inferred, which the audit checks.
