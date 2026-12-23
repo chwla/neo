@@ -14,7 +14,7 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 from itertools import zip_longest
@@ -181,6 +181,31 @@ _FURNITURE = re.compile(
 _WORDS = re.compile(r"[^\W\d_]{2,}")
 
 
+#: A facts-box line written without a break between its label and its figure.
+_LABEL_THEN_FIGURE = re.compile(
+    r"([^\W\d_][^\s\d|]*(?: [^\s\d|(]+){0,2}(?: \(\d{4}\))?):? +([~\u2248]?\d.*)"
+)
+
+
+def _facts_row(text: str) -> str:
+    """ "Population 304,079" for a line that is one label and its value, else nothing.
+
+    More than two cells is a line of a wider table, whose columns nobody named here. Without a
+    mark between them, only a line too short to be a sentence is taken for a label and a figure.
+    """
+    line = normalize_ws(_FOOTNOTE_MARK.sub("", text))
+    cells = [cell.strip() for cell in line.split("|") if cell.strip()]
+    is_short = len(_WORDS.findall(line)) < 3 or not is_propositional(line)
+    if len(cells) == 1 and is_short and (joined := _LABEL_THEN_FIGURE.fullmatch(line)):
+        cells = [joined[1].strip(), joined[2]]
+    if len(cells) != 2 or not tokens(cells[0]) or max(map(len, cells)) > 120:
+        return ""
+    if len(cells[0].split()) > 8:
+        return ""
+    figure = cells[1][0].isdigit() or cells[1][0] in "~\u2248"
+    return f"{cells[0].rstrip(':')}{' ' if figure else ': '}{cells[1]}"
+
+
 def _states_nothing(excerpt: str) -> bool:
     """Whether every sentence only asks something, or the text only introduces what follows."""
     text = excerpt.strip()
@@ -325,6 +350,11 @@ class EvidencePool:
         ]
 
 
+#: Places kept for how a page about the very thing asked begins. In 40 factual questions tried on
+#: their own encyclopedia pages, 32 of the answers stood there.
+_OPENING_PARTS = 2
+
+
 def select_candidates(
     plan: ResearchPlan,
     target: EvidenceTarget,
@@ -340,8 +370,10 @@ def select_candidates(
 
     Lexical fit is one signal among several, and a share of the slots goes to chunks from
     other sources and to exploration, so a relevant passage in different words still reaches
-    the judge. ``only_sources`` limits a target that is already established to the pages read
-    for its remaining need, so settled targets are not judged again on everything read.
+    the judge. A page about the very thing asked usually answers before its first heading, so
+    its opening has places of its own, and more of that page may be judged. ``only_sources``
+    limits a target that is already established to the pages read for its remaining need, so
+    settled targets are not judged again on everything read.
     """
     eligible = [
         chunk
@@ -364,7 +396,14 @@ def select_candidates(
         entity = plan.entity(subject_id)
         if entity:
             forms |= name_forms(entity.names())
-    lexical = _bm25(query_tokens, eligible)
+    # The planner's wording and the person's, half each. A planner adds rare words ("current
+    # resident population") that outweigh the ones that matter, and drops plain ones ("live").
+    wordings = (query_tokens, _typed_words(plan, target))
+    lexical: dict[str, float] = defaultdict(float)
+    for scores in _bm25(wordings, eligible):
+        best = max(scores.values(), default=0.0) or 1.0
+        for chunk_id, score in scores.items():
+            lexical[chunk_id] += score / best
     top_lexical = max(lexical.values(), default=0.0) or 1.0
     signature = token_set(f"{target.text} {dimension.name if dimension else ''}")
 
@@ -394,14 +433,21 @@ def select_candidates(
     k_explore = max(0, k - k_priority - k_diverse)
     per_source_count: dict[str, int] = defaultdict(int)
 
+    about_it = _pages_about(plan, target, {chunk.source_id for chunk in eligible}, pool)
+
     def room(chunk: Chunk) -> bool:
-        return per_source_count[chunk.source_id] < per_source
+        return per_source_count[chunk.source_id] < per_source + (chunk.source_id in about_it)
 
     chosen: list[Selection] = []
+    openings = [c for c in ordered if c.source_id in about_it and not c.heading_path]
+    for chunk in openings[: min(_OPENING_PARTS, k_priority)]:
+        chosen.append(Selection(chunk, "opening", priorities[chunk.id]))
+        per_source_count[chunk.source_id] += 1
+    opened = {selection.chunk.id for selection in chosen}
     for chunk in ordered:
         if len(chosen) >= k_priority:
             break
-        if room(chunk):
+        if chunk.id not in opened and room(chunk):
             chosen.append(Selection(chunk, "priority", priorities[chunk.id]))
             per_source_count[chunk.source_id] += 1
     taken = {selection.chunk.id for selection in chosen}
@@ -426,6 +472,47 @@ def select_candidates(
     for chunk in exploration[:k_explore]:
         chosen.append(Selection(chunk, "exploration", priorities[chunk.id]))
     return chosen
+
+
+#: What follows a page's own title: its site, a subtitle, or which of several things is meant.
+_TITLE_REST = re.compile(r"\s+[-\u2013\u2014|\u00b7]\s.*|\s*[:(|].*", re.DOTALL)
+
+
+def _pages_about(
+    plan: ResearchPlan, target: EvidenceTarget, source_ids: set[str], pool: EvidencePool
+) -> set[str]:
+    """The pages whose title names what the target asks about, and nothing it does not ask.
+
+    Asked how many moons Neptune has, "Neptune - Wikipedia" and "Moons of Neptune" are. Asked
+    how many people live in Tokyo, "Tokyo Tower" is not: nobody asked about a tower.
+    """
+    entities = [entity for i in target.subject_ids if (entity := plan.entity(i))]
+    names = [stem_set(name) for entity in entities for name in _own_names(entity)]
+    asked = stem_set(f"{target.text} {plan.query}")
+    titles = {i: stem_set(_TITLE_REST.sub("", pool.sources[i].title)) for i in source_ids}
+    return {
+        source_id
+        for source_id, title in titles.items()
+        if any(name and name <= title and title - name <= asked for name in names)
+    }
+
+
+def _typed_words(plan: ResearchPlan, target: EvidenceTarget) -> list[str]:
+    """The words of the question as typed that can be about this target.
+
+    A question asking several things shares its words out: one that another target uses, or
+    that names a subject this target is not about, says nothing about where this answer is.
+    """
+
+    def words_of(targets: list[EvidenceTarget], subject_ids: set[str]) -> set[str]:
+        names = [n for e in plan.understanding.entities if e.id in subject_ids for n in e.names()]
+        return stem_set(" ".join([*(t.text for t in targets), *names]))
+
+    asked = set(target.subject_ids)
+    others = {entity.id for entity in plan.understanding.entities} - asked
+    own = words_of([target], asked)
+    elsewhere = words_of([t for t in plan.targets if t.id != target.id], others)
+    return [word for word in tokens(plan.query) if stem(word) in own or stem(word) not in elsewhere]
 
 
 def judge_candidates(
@@ -1120,6 +1207,16 @@ def _accept(
     if not claim or _containment(claim, excerpt) < _CLAIM_FIT:
         # What the item states is what its sentences say, never more.
         claim = normalize_ws(excerpt)[:400]
+    # A facts box says what it says about the page's own subject. Seen live: "Population
+    # 304,079" on a city's page, and "Champions | Spain", were dropped as bare labels.
+    row = ""
+    if question is not None and _pages_about(plan, question, {source.id}, pool):
+        row = _facts_row(excerpt)
+    if row:
+        # The page's title says whose value it is, so the quote carries it from here on.
+        title = _TITLE_REST.sub("", source.title)
+        claim, excerpt = f"{title}: {row}"[:400], f"{title}: {excerpt}"[:600]
+        entity_ids = entity_ids or list(question.subject_ids)
 
     reason: RejectionReason | None = None
     if question is None:
@@ -1136,13 +1233,15 @@ def _accept(
         reason = RejectionReason.UNGROUNDED_EXCERPT
     elif _INSTRUCTION.search(excerpt):
         reason = RejectionReason.PLANTED_INSTRUCTION
-    elif _FURNITURE.search(excerpt) or len(_WORDS.findall(excerpt)) < 3 or _states_nothing(
-        excerpt
+    elif not row and (
+        _FURNITURE.search(excerpt)
+        or len(_WORDS.findall(excerpt)) < 3
+        or _states_nothing(excerpt)
     ):
         # Page furniture; a bare date, number or label; only questions; or a line that only
         # introduces what follows ("The table below compares ...:"). None states a fact.
         reason = RejectionReason.NON_PROPOSITIONAL
-    elif not is_propositional(excerpt):
+    elif not row and not is_propositional(excerpt):
         reason = RejectionReason.NON_PROPOSITIONAL
     elif source.rejection_reason is not None:
         reason = source.rejection_reason
@@ -1150,9 +1249,9 @@ def _accept(
         reason = RejectionReason.WRONG_ENTITY
 
     attribution = "stated"
-    if reason is None:
+    if reason is None and not row:
         reason, attribution = _subject_attribution(plan, question, quoted, chunk)
-    if reason is None and entity_ids:
+    if reason is None and entity_ids and not row:
         context_text = f"{' '.join(chunk.heading_path)} {chunk.text}"
         named = all(
             mentions_any(context_text, name_forms(entity.names()))
@@ -1452,34 +1551,38 @@ def _conflict(left: EvidenceItem, right: EvidenceItem) -> str | None:
 
 
 def _bm25(
-    query_tokens: list[str], chunks: list[Chunk], k1: float = 1.2, b: float = 0.75
-) -> dict[str, float]:
-    # Stemmed, so a question about "photo sharing" reaches a passage about sharing photos.
-    query_tokens = [stem(token) for token in query_tokens]
+    wordings: Iterable[list[str]], chunks: list[Chunk], k1: float = 1.2, b: float = 0.75
+) -> list[dict[str, float]]:
+    """How well each chunk fits each wording. The chunks are read once for all of them."""
     documents = {
         chunk.id: [stem(t) for t in tokens(f"{' '.join(chunk.heading_path)} {chunk.text}")]
         for chunk in chunks
     }
     if not documents:
-        return {}
+        return []
     average = sum(len(words) for words in documents.values()) / len(documents) or 1.0
     frequency: Counter[str] = Counter()
     for words in documents.values():
         frequency.update(set(words))
     total = len(documents)
-    scores: dict[str, float] = {}
-    unique_query = set(query_tokens)
-    for chunk_id, words in documents.items():
-        counts = Counter(words)
-        score = 0.0
-        for term in unique_query:
-            if term not in counts:
-                continue
-            idf = math.log(1 + (total - frequency[term] + 0.5) / (frequency[term] + 0.5))
-            tf = counts[term]
-            score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len(words) / average))
-        scores[chunk_id] = score
-    return scores
+    counted = {chunk_id: Counter(words) for chunk_id, words in documents.items()}
+    results: list[dict[str, float]] = []
+    for wording in wordings:
+        # Stemmed, so a question about "photo sharing" reaches a passage about sharing photos.
+        unique_query = {stem(token) for token in wording}
+        scores: dict[str, float] = {}
+        for chunk_id, counts in counted.items():
+            length = len(documents[chunk_id]) / average
+            score = 0.0
+            for term in unique_query:
+                if term not in counts:
+                    continue
+                idf = math.log(1 + (total - frequency[term] + 0.5) / (frequency[term] + 0.5))
+                tf = counts[term]
+                score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length))
+            scores[chunk_id] = score
+        results.append(scores)
+    return results
 
 
 def _question_payload(plan: ResearchPlan, target_id: str) -> dict:

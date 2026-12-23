@@ -991,7 +991,7 @@ class ChunkSelection(BaseModel):
     round: int
     question_id: str
     chunk_id: str
-    slot: Literal["priority", "source_diverse", "exploration"]
+    slot: Literal["opening", "priority", "source_diverse", "exploration"]
     priority: float = 0.0
 
 

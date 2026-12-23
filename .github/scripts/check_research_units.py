@@ -4,6 +4,7 @@ import json
 import unittest
 from datetime import date
 from types import SimpleNamespace
+from typing import get_args
 from unittest.mock import patch
 
 import requests
@@ -14,6 +15,7 @@ from app.services.research.planner import PlanDraft, validate_plan
 from app.services.research.types import (
     Action,
     Chunk,
+    ChunkSelection,
     Claim,
     ClaimType,
     DepthMode,
@@ -297,6 +299,168 @@ class AnotherThing(unittest.TestCase):
         self.assertEqual(len(asked), 3)
         self.assertEqual({s for s, i in items.items() if i.status == "accepted"},
                          {"s2", "s3", "s5"})
+
+
+class PartsOfAPage(unittest.TestCase):
+    """Seen live: Neo read Ljubljana's own page and judged its parts on cycling, cinema and sports
+    clubs, never the one with the population."""
+
+    FILLER = "The city keeps its old bridges and its market open all through the year."
+
+    def chosen(self, query, target, pages, *, name, k=6, other=None):
+        """The ids of the parts judged. ``pages`` is title: [(heading, text), ...]."""
+        from app.services.research.evidence import EvidencePool, select_candidates
+
+        plan = plan_for(f.EIFFEL)
+        plan.query = query
+        plan.understanding.entities = [plan.understanding.entities[0].model_copy(
+            update={"name": name, "aliases": []})]
+        wanted = plan.targets[0].model_copy(update={"text": target, "dimension_id": ""})
+        plan.targets = [wanted]
+        if other:
+            plan.targets.append(wanted.model_copy(update={"id": "t2", "text": other}))
+        pool = EvidencePool()
+        for number, (title, parts) in enumerate(pages.items(), 1):
+            pool.add(source(f"s{number}", f"https://s{number}.org/p", title=title), [
+                Chunk(id=f"s{number}-c{n}", source_id=f"s{number}", text=text,
+                      heading_path=[heading] if heading else [])
+                for n, (heading, text) in enumerate(parts, 1)])
+        self.slots = select_candidates(plan, wanted, pool, k, seed="x")
+        # The run's record names the kinds of place, and refusing one ends the whole run.
+        kinds = get_args(ChunkSelection.model_fields["slot"].annotation)
+        self.assertLessEqual({selection.slot for selection in self.slots}, set(kinds))
+        return [selection.chunk.id for selection in self.slots]
+
+    def test_the_opening_of_the_page_about_the_thing_is_judged(self):
+        ids = self.chosen(
+            "How many people live in Ljubljana?",
+            "What is the current resident population of Ljubljana?",
+            {"Ljubljana - Wikipedia": [
+                ("", "Capital of Slovenia. 290,903 inhabitants."),
+                ("Cycling", "Current resident cyclists of Ljubljana rent bicycles; a resident card."),
+                ("Clubs", "Resident clubs of Ljubljana: the current resident population of fans."),
+                ("Cinema", "Ljubljana has a current resident film theatre.")]},
+            name="Ljubljana")
+        self.assertIn("s1-c1", ids)
+
+    def test_the_words_of_the_question_as_typed_count(self):
+        ids = self.chosen(
+            "How long do hamsters live?",
+            "What is the typical lifespan range under standard care conditions?",
+            {"Pets": [("Care", "Standard care conditions: a typical range of standard bedding."),
+                      ("Food", "Typical conditions of care and a standard range of seeds."),
+                      ("Years", "Hamsters live two to three years."),
+                      ("Cages", "A typical cage in standard care conditions.")]},
+            name="rodents", k=3)
+        self.assertIn("s1-c3", ids)
+
+    def test_words_that_belong_to_another_question_do_not_count(self):
+        from app.services.research.evidence import _typed_words
+
+        plan = plan_for(f.EIFFEL)
+        plan.query = "How tall is Mount Elbrus and who first climbed it?"
+        plan.understanding.entities = [plan.understanding.entities[0].model_copy(
+            update={"id": "e1", "name": "Mount Elbrus", "aliases": []})]
+        height = plan.targets[0].model_copy(update={
+            "id": "t1", "text": "What is the height of Mount Elbrus?", "subject_ids": ["e1"]})
+        climb = height.model_copy(update={"id": "t2", "text": "Who first climbed Mount Elbrus?"})
+        plan.targets = [height, climb]
+        self.assertEqual(_typed_words(plan, height), ["tall", "mount", "elbrus"])
+        self.assertIn("climbed", _typed_words(plan, climb))
+        # Nor does the name of a subject this one is not about.
+        plan.query = "Is Rust faster than Go?"
+        rust = plan.understanding.entities[0].model_copy(update={"name": "Rust"})
+        plan.understanding.entities = [rust, rust.model_copy(update={"id": "e2", "name": "Go"})]
+        plan.targets = [height.model_copy(update={"text": "How quick are its programs?"})]
+        self.assertNotIn("go", _typed_words(plan, plan.targets[0]))
+        self.assertIn("rust", _typed_words(plan, plan.targets[0]))
+
+    def test_a_namesake_has_no_places_kept(self):
+        pages = {"Tokyo Tower - Wikipedia": [("", "A steel mast."), ("Visits", "Tickets."),
+                                             ("Lights", self.FILLER)],
+                 "Travel notes": [("Trip", "The population of Tokyo is large, Tokyo people say.")]}
+        self.chosen("How many people live in Tokyo?", "What is the population of Tokyo?", pages,
+                    name="Tokyo")
+        self.assertNotIn("opening", [selection.slot for selection in self.slots])
+        pages = {"Tokyo - Wikipedia": pages.pop("Tokyo Tower - Wikipedia"), **pages}
+        self.chosen("How many people live in Tokyo?", "What is the population of Tokyo?", pages,
+                    name="Tokyo")
+        self.assertEqual([s.chunk.id for s in self.slots if s.slot == "opening"], ["s1-c1"])
+
+    def test_a_page_on_what_is_asked_about_the_thing_has_places_kept(self):
+        self.chosen("How many moons does Neptune have?", "How many moons orbit Neptune?",
+                    {"Moons of Neptune - Wikipedia": [("", "Sixteen are known."), ("Names", "Triton.")],
+                     "Neptune (planet)": [("", "It is the eighth one."), ("Rings", "Five.")]},
+                    name="Neptune")
+        self.assertEqual(sorted(s.chunk.id for s in self.slots if s.slot == "opening"),
+                         ["s1-c1", "s2-c1"])
+
+    def test_one_page_does_not_take_every_place(self):
+        about = [("", f"Tokyo population fact {n}.") for n in range(9)]
+        ids = self.chosen(
+            "How many people live in Tokyo?", "What is the population of Tokyo?",
+            {"Tokyo - Wikipedia": about, "Japan": about, "Asia": about}, name="Tokyo")
+        per_page = [sum(i.startswith(f"s{n}-") for i in ids) for n in (1, 2, 3)]
+        self.assertEqual(per_page[0], 3)
+        self.assertTrue(all(count <= 2 for count in per_page[1:]) and per_page[1], per_page)
+        self.assertLessEqual(len(ids), 6)
+        self.assertEqual(len(ids), len(set(ids)))
+
+
+class FactsBoxes(unittest.TestCase):
+    """Seen live: "Champions | Spain", "Population 304,079" and "The Colosseum opened in 80 AD" were
+    found, and dropped as if they were menus or headings."""
+
+    def accept(self, text, *, title="Eiffel Tower - Wikipedia", numbers=(1,)):
+        from app.services.research.evidence import EvidencePool, _accept, _Finding
+
+        plan = plan_for(f.EIFFEL)
+        chunk = Chunk(id="s1-c1", source_id="s1", text=text)
+        pool = EvidencePool()
+        pool.add(source("s1", "https://www.example.org/p", title=title), [chunk])
+        item, _ = _accept(plan, _Finding(question_id="t1", relevance="high", support="direct",
+                                         sentence_ids=list(numbers)),
+                          chunk, pool, item_id="ev1", round_no=1, today=date(2026, 11, 11),
+                          accepted_by_excerpt={}, existing_ids=set())
+        return item
+
+    def test_a_row_on_the_things_own_page_is_a_fact_about_it(self):
+        for text, claim in {
+            "Height | 330 m [ 1 ]": "Eiffel Tower: Height 330 m",
+            "Visitors 6,207,303": "Eiffel Tower: Visitors 6,207,303",
+            "Visitors (2025) 6,207,303": "Eiffel Tower: Visitors (2025) 6,207,303",
+            "Architect | Stephen Sauvestre": "Eiffel Tower: Architect: Stephen Sauvestre",
+        }.items():
+            with self.subTest(text=text):
+                item = self.accept(text)
+                self.assertEqual((item.status, item.claim), ("accepted", claim))
+                self.assertEqual((item.attribution, item.entity_ids), ("stated", ["e1"]))
+                # The quote is the page's own words: its title, then the line.
+                self.assertEqual(item.excerpt, f"Eiffel Tower: {text}")
+
+    def test_the_same_row_on_another_page_is_not(self):
+        for title in ("Tokyo Tower - Wikipedia", "Towers of the world", ""):
+            with self.subTest(title=title):
+                self.assertEqual(self.accept("Height | 330 m", title=title).status, "rejected")
+
+    def test_menus_dates_and_wide_tables_are_still_dropped(self):
+        for text in ("07.13.2016", "1889", "Home | News | Sport", "Adults | 800 | 4,000",
+                     "On 14 May 1889", "Tickets", "Eiffel Tower Paris France Tickets 2026"):
+            with self.subTest(text=text):
+                self.assertEqual(self.accept(text).status, "rejected")
+
+    def test_a_sentence_keeps_its_own_words(self):
+        text = "The tower has 1,665 steps in all."
+        self.assertEqual(self.accept(text).claim, text)
+
+    def test_a_short_sentence_with_a_year_is_not_a_heading(self):
+        from app.services.research.textutil import is_propositional
+
+        self.assertTrue(is_propositional("The Colosseum opened in 80 AD"))
+        for heading in ("The Lord of the Rings", "Red Dead Redemption 2",
+                        "2026 FIFA World Cup Final Tickets", "Eiffel Tower Tickets refunded"):
+            with self.subTest(heading=heading):
+                self.assertFalse(is_propositional(heading))
 
 
 class SourceStanding(unittest.TestCase):

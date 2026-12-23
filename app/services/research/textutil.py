@@ -223,6 +223,8 @@ _ITEM_BREAK = re.compile(r"\s*(?:[,;|\u2022\u00b7\u203a\u00bb\n]|\s[/>\u2013\u20
 #: A label introducing a value, as metadata writes "Published: ..." or "Keywords: ...".
 _LABEL = re.compile(r"(?:^|(?<=\s))[A-Z][A-Za-z]*(?:\s[A-Za-z]+){0,2}:(?=\s|$)")
 _LINKING = frozenset({"and", "or", "nor", "but"})
+#: A verb a sentence is built on. Names and titles write theirs with a capital, if at all.
+_STATES = re.compile(r"\b(?:is|are|was|were|has|had|have|became|began|[a-z]{3,}ed)\b")
 
 
 def is_propositional(text: str) -> bool:
@@ -254,6 +256,7 @@ def is_propositional(text: str) -> bool:
         len(alphabetic) >= 3
         and not re.search(r"[.!?:][\"')\]]*$", value)
         and sum(word[0].isupper() for word in alphabetic) >= 0.6 * len(alphabetic)
+        and not (_STATES.search(value) and re.search(r"\d", value))
     ):
         return False
     return True
