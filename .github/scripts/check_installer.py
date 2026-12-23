@@ -1,0 +1,131 @@
+"""Install Neo the way a person does, into a throwaway folder, then start, update and stop it.
+
+    python .github/scripts/check_installer.py [--dist FOLDER]
+
+Builds the release from the committed files, runs install.sh or install.ps1 against it, and
+checks: the interface is served, a second start finds the first, a port somebody else holds is
+avoided, an update keeps the data, a damaged download changes nothing, and stopping works.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WINDOWS = os.name == "nt"
+PORT = 8471
+
+
+def get(port: int, path: str = "/", body: dict | None = None) -> str:
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data,
+                                     {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as reply:
+        return reply.read().decode("utf-8", "replace")
+
+
+class Installed:
+    def __init__(self, home: Path, release: Path) -> None:
+        self.home, self.release = home, release
+        self.env = {**os.environ, "NEO_INSTALL_ROOT": str(home), "NEO_INSTALL_FROM": str(release),
+                    "NEO_PORT": str(PORT), "PYTHONUNBUFFERED": "1"}
+        self.env.pop("NEO_DATA_DIR", None)
+
+    def install(self) -> subprocess.CompletedProcess:
+        # On Windows as the README has it: the script's text goes straight to PowerShell.
+        command = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                    f"Get-Content -Raw -LiteralPath '{self.release / 'install.ps1'}' | iex"]
+                   if WINDOWS else ["sh", str(self.release / "install.sh")])
+        done = subprocess.run(command, env=self.env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=900)
+        print(done.stdout + done.stderr, flush=True)
+        return done
+
+    def versions(self) -> list[str]:
+        return sorted(p.name for p in self.home.glob("app-*"))
+
+    def start(self) -> tuple[subprocess.Popen, str]:
+        entry = str(self.home / ("neo.cmd" if WINDOWS else "neo"))
+        options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS
+                   else {"start_new_session": True})
+        process = subprocess.Popen([entry, "--no-browser"], env=self.env, text=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, **options)
+        said = ""
+        while "http://" not in said:
+            line = process.stdout.readline()
+            if not line:
+                raise AssertionError(f"Neo did not start: {said}")
+            said += line
+        return process, said
+
+
+def stop(process: subprocess.Popen, port: int) -> None:
+    if WINDOWS:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+    else:
+        process.send_signal(signal.SIGINT)
+    process.wait(60)
+    with socket.socket() as probe:
+        assert probe.connect_ex(("127.0.0.1", port)) != 0, "Neo still answers after it was stopped"
+
+
+def main() -> None:
+    dist = sys.argv[sys.argv.index("--dist") + 1:][:1] if "--dist" in sys.argv else []
+    # A space and an accent: both are common in the names of people and folders.
+    work = Path(tempfile.mkdtemp(prefix="neo installér "))
+    try:
+        release, home = work / "release", work / "Neo"
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "build_release.py"), str(release),
+                        *(["--dist", *dist] if dist else [])], check=True)
+        neo = Installed(home, release)
+        assert neo.install().returncode == 0 and len(neo.versions()) == 1, "the install failed"
+
+        first, _ = neo.start()
+        page = get(PORT)
+        script = re.search(r'/assets/[^"]+\.js', page)
+        assert "<title>Neo" in page and script and get(PORT, script[0]), "the interface is missing"
+        get(PORT, "/api/account-profiles", {"username": "kept", "password": "correct horse staple"})
+        second, said = neo.start()
+        assert second.wait(30) == 0 and "already running" in said, said
+
+        # An update while Neo runs: the running one goes on, the data stays.
+        assert neo.install().returncode == 0 and len(neo.versions()) == 2, neo.versions()
+        assert "alive" in get(PORT, "/api/health/live")
+        stop(first, PORT)
+        updated, _ = neo.start()
+        assert "kept" in get(PORT, "/api/account-profiles"), "the profile was lost in the update"
+        stop(updated, PORT)
+
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", PORT))
+            other.listen()
+            moved, said = neo.start()
+            assert f":{PORT + 1}" in said and "<title>Neo" in get(PORT + 1), said
+            stop(moved, PORT + 1)
+
+        packed, before = release / "neo.tar.gz", neo.versions()
+        packed.write_bytes(packed.read_bytes()[:-100])
+        damaged = neo.install()
+        assert "damaged" in damaged.stdout + damaged.stderr and neo.versions() == before
+        again, _ = neo.start()
+        stop(again, PORT)
+        print("Installer: installed, started, updated with its data kept, and stopped.")
+    finally:
+        time.sleep(1 if WINDOWS else 0)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

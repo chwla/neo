@@ -167,6 +167,29 @@ untouched, on every platform.
 
 ## Quick start
 
+### Install
+
+One command installs Neo for you alone; no administrator, Python or Node.js is needed. On macOS
+or Linux, in a terminal:
+
+```bash
+curl -LsSf https://github.com/chwla/neo/releases/latest/download/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/chwla/neo/releases/latest/download/install.ps1 | iex"
+```
+
+Then start **Neo** from Spotlight, your applications menu or the Start menu; it opens in your
+browser. To run models on your computer, install [Ollama](https://ollama.com/download) as well.
+
+Run the same command again to update. The program and your data are kept apart, in
+`~/Library/Application Support/Neo` (macOS), `~/.local/share/neo` (Linux) or
+`%LOCALAPPDATA%\Neo` (Windows): an update replaces the `app-*` folder and never touches `data`.
+To remove Neo, delete that folder; that deletes your data too.
+
 ### Local development
 
 Requirements:

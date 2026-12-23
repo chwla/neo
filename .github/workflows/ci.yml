@@ -87,6 +87,13 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # Claim: the one-line installer works here, for a folder with a space and an accent.
+      - name: Install Neo as a person does, then start, update and stop it
+        working-directory: .
+        run: python .github/scripts/check_installer.py --dist frontend/dist
 
   docker:
     # Claim: the image builds, starts, answers health checks, ships no runtime
