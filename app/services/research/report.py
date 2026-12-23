@@ -46,6 +46,7 @@ from app.services.research.types import (
     ContradictionGroup,
     DepthMode,
     EvidenceItem,
+    EvidenceTarget,
     NeedKind,
     Provenance,
     ReportSentence,
@@ -506,7 +507,7 @@ def _header(context: ReportContext) -> list[str]:
         f"{_count(context.metrics.sources_used, 'source')} cited",
     ]
     if core:
-        facts.append(f"{established} of {_count(core, 'core question')} answered")
+        facts.append(f"{established} of {_count(core, 'core question')} confirmed")
     return [f"# {_title(context)}", "", f"*{' · '.join(facts)}*"]
 
 
@@ -844,6 +845,16 @@ def _summary(context: ReportContext) -> list[str]:
     return [*lead, *lines, *caveat]
 
 
+def _has_findings(context: ReportContext, target: EvidenceTarget) -> bool:
+    """Whether the report states something its evidence supports on a question left open."""
+    family = context.emap.family(target)
+    return any(
+        claim.question_id in family
+        and claim.support in (SupportStatus.SUPPORTED, SupportStatus.PARTIALLY_SUPPORTED)
+        for claim in context.claims
+    )
+
+
 def _summary_boundary(context: ReportContext) -> tuple[list[str], bool]:
     """The answer's limits, so narrow findings never read as an overall verdict.
 
@@ -862,9 +873,12 @@ def _summary_boundary(context: ReportContext) -> tuple[list[str], bool]:
     )
     if not unanswered:
         return [], False
+    if not contested:
+        # What nothing was found on is the bigger caveat, whatever its place in the plan.
+        unanswered = sorted(unanswered, key=lambda t: _has_findings(context, t))
     names = list(
         dict.fromkeys(
-            dimension.name
+            _aspect_name(context, dimension)
             if (dimension := context.plan.dimension(t.dimension_id))
             and dimension.name != _ANCHOR_DIMENSION
             else t.text
@@ -883,11 +897,12 @@ def _summary_boundary(context: ReportContext) -> tuple[list[str], bool]:
         named = f"{names[0]} (and {_count(others, 'other open question')})"
     else:
         named = "; ".join(names)
-    return [
-        "",
-        f"> **Still open:** the evidence found does not settle {named}. "
-        "See *Open questions* below.",
-    ], False
+    if _has_findings(context, unanswered[0]):
+        # "Does not settle", right after the answer, reads as if nothing had been found.
+        limit = f"**Not fully confirmed:** the sources found are not enough to be sure of {named}"
+    else:
+        limit = f"**Still open:** the evidence found does not settle {named}"
+    return ["", f"> {limit}. See *Open questions* below."], False
 
 
 _QUESTION_WORD = re.compile(
@@ -925,6 +940,8 @@ def _row_has_content(context: ReportContext, row: ComparisonDimension) -> bool:
 
 #: Past this, a table cell is a paragraph squeezed into a column: compare in blocks instead.
 _TABLE_CELL_CHARS = 140
+_NO_FINDING = "no verified finding"
+_SEE_TAKEAWAY = "See takeaway"
 
 
 def _comparison(context: ReportContext) -> list[str]:
@@ -935,7 +952,13 @@ def _comparison(context: ReportContext) -> list[str]:
     names = [context.entity_name(e) for e in entity_ids]
     table = _comparison_cells(context, rows, entity_ids, with_takeaway)
     longest = max((len(cell) for cells in table for cell in cells[1:]), default=0)
-    if longest <= _TABLE_CELL_CHARS:
+
+    def only_takeaway(cells: list[str]) -> bool:
+        """Whether all there is to say here is how the subjects compare."""
+        unsaid = (f"Not established ({_NO_FINDING})", _SEE_TAKEAWAY)
+        return with_takeaway and all(cell in unsaid for cell in cells[1 : 1 + len(names)])
+
+    if longest <= _TABLE_CELL_CHARS and not all(only_takeaway(cells) for cells in table):
         header = ["", *names, *(["Takeaway"] if with_takeaway else [])]
         lines = [
             "| " + " | ".join(_cell(h) for h in header) + " |",
@@ -949,9 +972,10 @@ def _comparison(context: ReportContext) -> list[str]:
     for cells in table:
         if len(table) > 1 or cells[0] != _ANCHOR_DIMENSION:
             lines.extend([f"### {_heading(cells[0])}", ""])
-        for name, cell in zip(names, cells[1 : 1 + len(names)], strict=True):
-            lines.append(_labelled(f"**{name}**", cell))
-        lines.append("")
+        if not only_takeaway(cells):
+            for name, cell in zip(names, cells[1 : 1 + len(names)], strict=True):
+                lines.append(_labelled(f"**{name}**", cell))
+            lines.append("")
         if with_takeaway:
             lines.extend([f"**Takeaway:** {cells[-1]}", ""])
     return lines[:-1]
@@ -959,6 +983,20 @@ def _comparison(context: ReportContext) -> list[str]:
 
 def _heading(name: str) -> str:
     return "Overview" if name == _ANCHOR_DIMENSION else name
+
+
+def _aspect_name(context: ReportContext, dimension) -> str:
+    """An aspect's name as a reader should see it.
+
+    Small planners also name one "milk_type", or just "D1": that one goes by its question.
+    """
+    if re.fullmatch(r"[A-Za-z]{1,2}\W?\d+", dimension.name):
+        asked = (t.text for t in context.plan.targets if t.dimension_id == dimension.id)
+        return next(asked, dimension.name)
+    if "_" in dimension.name:
+        words = dimension.name.replace("_", " ").strip()
+        return words[:1].upper() + words[1:]
+    return dimension.name
 
 
 def _comparison_cells(
@@ -971,7 +1009,8 @@ def _comparison_cells(
     by_id = {claim.id: claim for claim in context.claims}
     table = []
     for row in rows:
-        cells = [row.name]
+        dimension = context.plan.dimension(row.dimension_id)
+        cells = [_aspect_name(context, dimension) if dimension else row.name]
         takeaway = next((by_id[i] for i in row.comparison_claim_ids if i in by_id), None)
         row_claims = [by_id[i] for ids in row.entity_claim_ids.values() for i in ids if i in by_id]
         focused = any(
@@ -986,7 +1025,7 @@ def _comparison_cells(
                 cells.append(" ".join(context.line(claim) for claim in claims))
             elif takeaway is not None and entity_id in takeaway.entity_ids:
                 # What is known about this entity here is stated by the comparison itself.
-                cells.append("See takeaway")
+                cells.append(_SEE_TAKEAWAY)
             elif entity_id in row.entity_claim_ids:
                 cells.append(f"Not established ({_absence_cause(context, row, entity_id)})")
             else:
@@ -1008,7 +1047,7 @@ def _absence_cause(context: ReportContext, row: ComparisonDimension, entity_id: 
     }
     if NeedKind.CONFLICT_MATERIAL in kinds:
         return "sources conflict"
-    return "no verified finding"
+    return _NO_FINDING
 
 
 def _findings_applies(context: ReportContext) -> bool:
@@ -1039,7 +1078,7 @@ def _findings(context: ReportContext) -> list[str]:
     for dimension, own in grouped:
         # A heading per aspect only when there is more than one to tell apart.
         if len(grouped) > 1:
-            lines.extend([f"### {_heading(dimension.name)}", ""])
+            lines.extend([f"### {_heading(_aspect_name(context, dimension))}", ""])
         if context.depth == DepthMode.DEEP:
             for supported, heading in ((True, "Supported findings"), (False, "Qualified findings")):
                 group = [c for c in own if (c.support == SupportStatus.SUPPORTED) == supported]
@@ -1238,17 +1277,35 @@ _NEED_PHRASES = {
 def _gaps(context: ReportContext) -> list[str]:
     """The questions still open, and why. How the run went belongs to "About this research"."""
     lines: list[str] = []
+    unconfirmed: list[str] = []
     for target, state, needs in _open_questions(context)[:10]:
+        found = _has_findings(context, target)
         if state.sufficiency == Sufficiency.HEDGED:
             phrases = ["only individual reports support a general answer"]
         else:
             phrases = list(
                 dict.fromkeys(_NEED_PHRASES[n.kind] for n in needs if n.kind in _NEED_PHRASES)
             )
+            if found and _NEED_PHRASES[NeedKind.INSUFFICIENT] in phrases:
+                phrases.remove(_NEED_PHRASES[NeedKind.INSUFFICIENT])
         if state.status == TargetStatus.UNRESOLVABLE:
             phrases.append("every route to the original record was unreadable")
+        if found and not phrases:
+            unconfirmed.append(f"- {target.text}")
+            continue
         lines.append(
             _labelled(f"**{target.text}**", f"{'; '.join(phrases) or 'not established'}.")
+        )
+    if unconfirmed:
+        # Said once: a list that repeats it for every question reads as a list of failures.
+        lines.extend(
+            [
+                *([""] if lines else []),
+                "The findings above bear on these, but there are not enough strong, independent "
+                "sources to be sure:",
+                "",
+                *unconfirmed,
+            ]
         )
     return lines
 
@@ -1326,7 +1383,7 @@ def _run_notes(context: ReportContext) -> list[str]:
 def _about(context: ReportContext) -> list[str]:
     """The method, after the answer: confidence and why, how the run went, what it left out."""
     established, core = _core_standing(context)
-    standing = f"{established} of {_count(core, 'core question')} established." if core else ""
+    standing = f"{established} of {_count(core, 'core question')} confirmed." if core else ""
     lines = [f"**Confidence: {context.confidence.value}.** {standing}".strip()]
     if reasons := _confidence_reasons(context):
         lines.extend(["", *reasons])

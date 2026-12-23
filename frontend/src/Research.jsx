@@ -45,9 +45,9 @@ const PHASES = {
 };
 
 const SUFFICIENCY = {
-  established: ["Established", ""],
-  hedged: ["Reported, not established", "warn"],
-  insufficient: ["Not established", "warn"],
+  established: ["Confirmed", ""],
+  hedged: ["Reported, not confirmed", "warn"],
+  insufficient: ["Not confirmed", "warn"],
 };
 const BASIS = {
   decisive: "by the original record",
@@ -153,7 +153,7 @@ export function heroFacts(run, metrics, states) {
     facts.push(`${plural(metrics.sources_used, "source")} cited`);
     if (metrics.independent_domains) facts.push(`${metrics.independent_domains} independent`);
   }
-  if (core.length) facts.push(`${established.length} of ${plural(core.length, "question")} answered`);
+  if (core.length) facts.push(`${established.length} of ${plural(core.length, "question")} confirmed`);
   return facts;
 }
 
@@ -741,7 +741,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
                   </div>
                   <p className="rs-progress-note">
                     {latest?.core_targets
-                      ? `${latest.core_established} of ${latest.core_targets} core questions established`
+                      ? `${latest.core_established} of ${latest.core_targets} core questions confirmed`
                       : run.current_step || "Queued"}
                   </p>
                   <div className="rs-stats">

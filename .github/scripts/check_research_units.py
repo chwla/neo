@@ -1478,6 +1478,141 @@ class TheFigureAskedFor(unittest.TestCase):
             ("The Halden Bridge collapse involved 655 loose rivets.", False)))
 
 
+class WhatIsLeftOpen(unittest.TestCase):
+    """Seen in 209 of 245 main questions of saved reports: a finding was given, and the next
+    line said the evidence "does not settle" it, as if nothing had been found."""
+
+    def report(self, *questions, comparison=None, claims=(), names=None):
+        """A report on (question, finding or None, support, needs) rows."""
+        from app.services.research import report, verify
+        from app.services.research.evidence_map import EvidenceMap
+        from app.services.research.policy import POLICIES
+        from app.services.research.types import (
+            ClaimFit,
+            CompletionStatus,
+            Confidence,
+            EvidenceItem,
+            NeedKind,
+            ResearchMetrics,
+            Support,
+            SupportStatus,
+            TargetNeed,
+        )
+
+        plan = plan_for(SimpleNamespace(
+            query="Tell me about the Halden Bridge and the Osten Bridge",
+            task_type="factual_lookup",
+            entities=[{"id": "e1", "name": "Halden Bridge"}, {"id": "e2", "name": "Osten Bridge"}],
+            dimensions=[{"id": f"m{n}", "name": (names or {}).get(n, f"Aspect {'abc'[n]}"),
+                         "justification_refs": ["query"]} for n in range(len(questions))],
+            targets=[{"id": f"t{n}", "text": text, "dimension_id": f"m{n}", "tier": "core",
+                      "form": "single", "subject_ids": ["e1"], "authority_kind": "consensus",
+                      "claim_scope": "general", "record_form": "other"}
+                     for n, (text, *_) in enumerate(questions)],
+        ))
+        targets = {target.text: target for target in plan.top_targets()}
+        emap = EvidenceMap(plan, POLICIES[DepthMode.QUICK])
+        evidence, found = [], list(claims)
+        for number, (question, finding, support, needs) in enumerate(questions):
+            emap.state(targets[question].id).needs = [
+                TargetNeed(kind=NeedKind(kind), material=True, reason="") for kind in needs]
+            if finding:
+                evidence.append(EvidenceItem(
+                    id=f"ev{number}", chunk_id="c", source_id="s1",
+                    question_id=targets[question].id, entity_ids=["e1"], claim=finding,
+                    excerpt=finding, support=Support.DIRECT, status="accepted",
+                    claim_fit=ClaimFit.SUPPORTS))
+                found.append(Claim(
+                    id=f"c{number}", text=finding, question_id=targets[question].id,
+                    entity_ids=["e1"], evidence_ids=[f"ev{number}"],
+                    support=SupportStatus(support), strength="single_source"))
+        return report.render(
+            query=plan.query, depth=DepthMode.QUICK, plan=plan,
+            verified=verify.VerifiedClaimSet(found, [], [], _token=verify._FACTORY_TOKEN),
+            evidence=evidence, sources=[source("s1", "https://halden.example/a")], emap=emap,
+            groups=[], comparison=comparison(plan) if comparison else [],
+            confidence=Confidence.LOW, confidence_reasons=[],
+            completion=CompletionStatus.CEILING_REACHED, stop_detail="",
+            metrics=ResearchMetrics(open_gaps=len(questions)), llm_factory=None,
+            llm_budget=LLMBudget(0, 0),
+        ).text
+
+    BUILT = ("Who built the Halden Bridge?", "Merrow masons built the Halden Bridge.")
+    COST = "What did the Halden Bridge cost?"
+
+    def test_a_finding_is_unconfirmed_and_not_missing(self):
+        for support in ("supported", "partially_supported"):
+            with self.subTest(support):
+                text = self.report((*self.BUILT, support, ["insufficient"]))
+                self.assertIn("> **Not fully confirmed:** the sources found are not enough to be "
+                              "sure of", text)
+                self.assertNotIn("does not settle", text)
+                self.assertNotIn("do not establish", text)
+                self.assertIn("The findings above bear on these, but there are not enough strong, "
+                              "independent sources to be sure:\n\n- Who built the Halden", text)
+                self.assertIn("0 of 1 core question confirmed*", text)
+                self.assertNotIn("answered", text)
+
+    def test_what_was_not_found_is_still_said_and_comes_first(self):
+        text = self.report((*self.BUILT, "supported", ["insufficient"]),
+                           (self.COST, None, "", ["insufficient"]), names={1: "Building cost"})
+        self.assertIn("> **Still open:** the evidence found does not settle building cost (and 1 "
+                      "other open question)", text)
+        self.assertIn(f"- **{self.COST}** The sources found do not establish it.\n\n"
+                      "The findings above bear on these", text)
+        # An answer in dispute is no answer the report vouches for.
+        self.assertIn("**Still open:**", self.report(
+            (*self.BUILT, "inherently_uncertain", ["insufficient"])))
+
+    def test_a_closer_reason_is_given_where_there_is_one(self):
+        text = self.report((*self.BUILT, "supported", ["insufficient", "stale"]))
+        self.assertIn("**Who built the Halden Bridge?** Only outdated evidence was found.", text)
+        self.assertNotIn("bear on these", text)
+
+    def test_the_planners_labels_stay_out_of_the_report(self):
+        rows = ((*self.BUILT, "supported", ["insufficient"]),
+                (self.COST, "The Halden Bridge cost nine barrels of salt.", "supported",
+                 ["insufficient"]))
+        text = self.report(*rows, names={0: "main_builder", 1: "D2"})
+        self.assertIn("sure of main builder (and", text)
+        self.assertNotIn("main_builder", text)
+        text = self.report(*reversed(rows), names={0: "D2", 1: "Builder of 1931"})
+        self.assertIn(f"sure of \u201c{self.COST}\u201d (and", text)
+        self.assertNotIn("D2", text)
+        self.assertIn("sure of builder of 1931.", self.report(
+            rows[0], names={0: "Builder of 1931"}))
+
+    def test_headings_and_comparisons_use_readable_names_too(self):
+        from app.services.research.types import ComparisonDimension, Importance, SupportStatus
+
+        plan_ids = {}
+
+        def rows(plan):
+            plan_ids.update({t.text: t for t in plan.top_targets()})
+            return [ComparisonDimension(
+                dimension_id=plan_ids[self.COST].dimension_id, name="total_cost",
+                importance=Importance.CORE, entity_claim_ids={"e1": []},
+                comparison_claim_ids=["cmp"])]
+
+        both = Claim(id="cmp", text="The Halden Bridge cost more than its neighbour did.",
+                     question_id="t0", entity_ids=["e1"], evidence_ids=["ev0"],
+                     claim_type=ClaimType.COMPARISON, support=SupportStatus.SUPPORTED,
+                     strength="single_source")
+        text = self.report((self.COST, None, "", ["insufficient"]), comparison=rows,
+                           claims=[both], names={0: "total_cost"})
+        part = text.partition("## Comparison")[2].partition("\n## ")[0]
+        self.assertIn("cost more than its neighbour", part)
+        # Rows of "Not established" beside the one thing that is known only bury it.
+        self.assertNotIn("Not established", part)
+        self.assertNotIn("See takeaway", part)
+        self.assertNotIn("total_cost", text)
+        # That sources disagree is worth its line.
+        text = self.report((self.COST, None, "", ["conflict_material"]), comparison=rows,
+                           claims=[both.model_copy(update={"entity_ids": []})],
+                           names={0: "total_cost"})
+        self.assertIn("Not established (sources conflict)", text)
+
+
 class Limits(unittest.TestCase):
     def test_unmeasured_cpu_machine_gets_a_ceiling_for_its_speed(self):
         from app.services.research import engine
