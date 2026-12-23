@@ -1673,6 +1673,32 @@ class FiledAsOneCase(unittest.TestCase):
         self.assertEqual(self.offered(why, sure, *weak), [0])
 
 
+class AnotherFormOfTheVerb(unittest.TestCase):
+    """Seen live: "When did the Berlin Wall fall?" had "fell on 9 November 1989" from two sources
+    and opened with a partly supported remark on "the Wall's rapid fall" instead."""
+
+    def test_the_date_asked_for_is_offered_in_any_form_of_the_verb(self):
+        for verb, answer in (
+            ("fall", "The Halden Bridge fell on 9 November 1989."),
+            ("sink", "The Halden Bridge had sunk by 15 April 1912."),
+            ("begin", "Work on the Halden Bridge began on 1 September 1939."),
+            ("die", "The Halden Bridge's builder died on 18 April 1955."),
+            ("close", "The Halden Bridge closed on 29 June 2007."),
+            ("stop", "The Halden Bridge stopped swaying on 2 May 1961."),
+            ("carry", "The Halden Bridge carried its first train on 3 May 1961."),
+        ):
+            with self.subTest(verb):
+                remark = f"Many still speak of the {verb} of the Halden Bridge."
+                self.assertIn(0, FiledAsOneCase.offered(
+                    self, f"When did the Halden Bridge {verb}?", (answer, True), (remark, False)))
+
+    def test_another_verb_is_not_the_answer(self):
+        self.assertEqual(FiledAsOneCase.offered(
+            self, "When did the Halden Bridge fall?",
+            ("The Halden Bridge was painted on 3 May 1961.", True),
+            ("Many still speak of the fall of the Halden Bridge.", False)), [1])
+
+
 class WhatIsLeftOpen(unittest.TestCase):
     """Seen in 209 of 245 main questions of saved reports: a finding was given, and the next
     line said the evidence "does not settle" it, as if nothing had been found."""

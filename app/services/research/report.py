@@ -33,8 +33,10 @@ from app.services.research.textutil import (
     names_entity,
     normalize_ws,
     scope_tokens,
+    stem,
     stem_set,
     token_set,
+    tokens,
 )
 from app.services.research.types import (
     Claim,
@@ -596,6 +598,41 @@ _QUESTION = re.compile(
 _BESIDE = 12
 
 
+#: Verbs whose past is another word, so that "the wall fell" answers "when did it fall?".
+_IRREGULAR = {
+    past: verb
+    for verb, *pasts in map(
+        str.split,
+        """arise arose arisen/become became/begin began begun/blow blew blown/break broke broken
+        /bring brought/build built/buy bought/catch caught/choose chose chosen/come came/die died
+        /draw drew drawn/drink drank drunk/drive drove driven/eat ate eaten/fall fell fallen
+        /fight fought/find found/fly flew flown/freeze froze frozen/get got gotten/give gave given
+        /go went gone/grow grew grown/hold held/keep kept/know knew known/leave left/lose lost
+        /make made/meet met/pay paid/rise rose risen/run ran/sell sold/send sent/shoot shot
+        /sing sang sung/sink sank sunk/sleep slept/speak spoke spoken/spend spent/stand stood
+        /strike struck/swim swam swum/take took taken/teach taught/think thought/throw threw thrown
+        /wear wore worn/win won/write wrote written""".split("/"),
+    )
+    for past in pasts
+}
+
+
+def _same_word(word: str) -> str:
+    """One form for "fall", "fell" and "falling", or "release" and "released".
+
+    For choosing what a report opens with. Whether a source supports a finding is judged on
+    the words as they stand.
+    """
+    word = stem(_IRREGULAR.get(word, word))
+    if len(word) > 4 and word.endswith("i"):
+        return word[:-1] + "y"
+    return re.sub(r"(?<=\w{3})e$|(?<=([bdgmnprt]))\1$", "", word)
+
+
+def _words(text: str) -> set[str]:
+    return {_same_word(token) for token in tokens(text)}
+
+
 def _strength_order(context: ReportContext, claim: Claim) -> tuple[int, int, int]:
     """Sort key: better supported first, then better suited sources, then more of them."""
     cited = [item for e in claim.evidence_ids if (item := context.evidence_by_id.get(e))]
@@ -678,12 +715,12 @@ def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
     kinds = [kind for question in asked if (kind := _ASKS_FIGURE.search(question))]
     if not kinds or _names_subject(plan, claim.question_id, claim.text) is False:
         return 0
-    names = {stem for e in plan.understanding.entities for n in e.names() for stem in stem_set(n)}
+    names = {word for e in plan.understanding.entities for n in e.names() for word in _words(n)}
     wanted = [
-        (stem_set(question) | _measured_as(question))
+        (_words(question) | _measured_as(question))
         - names
         # "How long do hamsters live" is not answered by how long their bodies are.
-        - (stem_set("long length") if _ASKS_TIME.search(question) else set())
+        - (_words("long length") if _ASKS_TIME.search(question) else set())
         for question in asked
     ]
     best = 0
@@ -691,14 +728,14 @@ def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
         for found in figure.finditer(claim.text):
             before = claim.text[: found.start()].split()[-_BESIDE:]
             after = claim.text[found.end() :].split()[:_BESIDE]
-            beside = stem_set(" ".join([*before, *after]))
+            beside = _words(" ".join([*before, *after]))
             best = max(best, *(len(words & beside) for words in wanted))
     return best
 
 
 def _measured_as(question: str) -> set[str]:
     words = re.findall(r"[a-z]+", question.lower())
-    return stem_set(" ".join(_MEASURED_AS.get(word, "") for word in words))
+    return _words(" ".join(_MEASURED_AS.get(word, "") for word in words))
 
 
 def _states_figure(context: ReportContext, claim: Claim) -> bool:
