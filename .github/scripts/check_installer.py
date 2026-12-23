@@ -60,6 +60,7 @@ class Installed:
         options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS
                    else {"start_new_session": True})
         process = subprocess.Popen([entry, "--no-browser"], env=self.env, text=True,
+                                   encoding="utf-8", errors="replace",
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, **options)
         said = ""
@@ -82,13 +83,16 @@ def stop(process: subprocess.Popen, port: int) -> None:
 
 
 def main() -> None:
+    # Windows writes to a log in a code page without every letter these programs print.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     dist = sys.argv[sys.argv.index("--dist") + 1:][:1] if "--dist" in sys.argv else []
-    # A space and an accent: both are common in the names of people and folders.
-    work = Path(tempfile.mkdtemp(prefix="neo installér "))
+    # A space, an accent and a letter no Western code page has: all are in people's names.
+    work = Path(tempfile.mkdtemp(prefix="neo installér ł "))
     try:
         release, home = work / "release", work / "Neo"
         subprocess.run([sys.executable, str(ROOT / "scripts" / "build_release.py"), str(release),
-                        *(["--dist", *dist] if dist else [])], check=True)
+                        *(["--dist", *dist] if dist else [])],
+                       check=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         neo = Installed(home, release)
         assert neo.install().returncode == 0 and len(neo.versions()) == 1, "the install failed"
 
@@ -109,6 +113,8 @@ def main() -> None:
         stop(updated, PORT)
 
         with socket.socket() as other:
+            if not WINDOWS:  # as a server binds: the Neo just stopped leaves the port in TIME_WAIT
+                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             other.bind(("127.0.0.1", PORT))
             other.listen()
             moved, said = neo.start()

@@ -17,7 +17,12 @@
     function Get-File($Source, $Path) {
         if ($Source -like "http*") { Invoke-WebRequest -UseBasicParsing -Uri $Source -OutFile $Path } else { Copy-Item -LiteralPath $Source -Destination $Path }
     }
-    function Get-Sum($Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+    # .NET's own, here and for the zip: started from PowerShell 7 by way of another program,
+    # Windows PowerShell finds 7's modules in place of its own, and has no Get-FileHash.
+    function Get-Sum($Path) {
+        $Stream = [IO.File]::OpenRead($Path)
+        try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($Stream)).Replace("-", "").ToLowerInvariant() } finally { $Stream.Dispose() }
+    }
     # Runs a program; its error output is text to show, not a reason for PowerShell to stop.
     function Invoke-Program($What, $Exe, [string[]]$Arguments) {
         $ErrorActionPreference = "Continue"
@@ -36,8 +41,9 @@
             $Zip = Join-Path $New "uv.zip"
             Get-File "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-$Uv.zip" $Zip
             if ((Get-Sum $Zip) -ne $Sum) { throw "the package installer is damaged; run this again" }
-            Expand-Archive -LiteralPath $Zip -DestinationPath (Join-Path $New "uv") -Force
-            Move-Item -Force -LiteralPath (Get-ChildItem -Recurse -Path (Join-Path $New "uv") -Filter "uv.exe")[0].FullName -Destination $UvExe
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($Zip, (Join-Path $New "uv"))
+            Move-Item -Force -LiteralPath (Get-ChildItem -Recurse -LiteralPath (Join-Path $New "uv") -Filter "uv.exe" | Select-Object -First 1).FullName -Destination $UvExe
         }
 
         Write-Host "Fetching Neo..."
@@ -47,8 +53,10 @@
         if ((Get-Sum $Packed) -ne ((Get-Content -LiteralPath "$Packed.sha256" -TotalCount 1) -split " ")[0]) { throw "the download is damaged; run this again" }
         $Unpacked = Join-Path $Root ("app-" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-$PID")
         New-Item -ItemType Directory -Path $Unpacked | Out-Null; $App = $Unpacked
-        # Windows's own tar: another one on PATH (Git's) reads C: as the name of a computer.
-        Invoke-Program "Neo could not be unpacked" (Join-Path $Env:SystemRoot "System32\tar.exe") @("-xzf", $Packed, "-C", $App, "--strip-components", "1")
+        # Windows's own tar: another one on PATH (Git's) reads C: as the name of a computer. It cannot
+        # read every letter a user name may have, so it runs in the folder and gets a short path.
+        Push-Location -LiteralPath $App
+        try { Invoke-Program "Neo could not be unpacked" (Join-Path $Env:SystemRoot "System32\tar.exe") @("-xzf", "..\tools\$(Split-Path -Leaf $New)\neo.tar.gz", "--strip-components", "1") } finally { Pop-Location }
 
         Write-Host "Installing Neo's packages (a few minutes the first time)..."
         $Env:UV_PYTHON_INSTALL_DIR = Join-Path $Tools "python"
@@ -70,9 +78,11 @@
         Get-ChildItem -Directory -Path $Root -Filter "app-*" | Where-Object { $_.Name -ne $Folder } | Sort-Object Name -Descending | Select-Object -Skip 1 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
         if (-not $Env:NEO_INSTALL_ROOT) {
-            $Link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Neo.lnk"))
-            $Link.TargetPath = Join-Path $Root "neo.cmd"; $Link.WorkingDirectory = $Root; $Link.Description = "Your local AI assistant"; $Link.Save()
-            Write-Host "Neo is installed. Start it from the Start menu: Neo"
+            try {
+                $Link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Neo.lnk"))
+                $Link.TargetPath = Join-Path $Root "neo.cmd"; $Link.WorkingDirectory = $Root; $Link.Description = "Your local AI assistant"; $Link.Save()
+                Write-Host "Neo is installed. Start it from the Start menu: Neo"
+            } catch { Write-Host "Neo is installed, but could not be added to the Start menu." }
         }
         Write-Host "Or run:  $(Join-Path $Root "neo.cmd")"
         if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) { Write-Host "Neo needs Ollama to run models on this computer. Get it from https://ollama.com/download" }
