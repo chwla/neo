@@ -1096,7 +1096,7 @@ class TheFigureAskedFor(unittest.TestCase):
     """Seen live: "How many teeth does an adult have?" found 32 and opened with no answer."""
 
     def summary(self, question, *findings, planned=None, reworded=None, excerpt=None,
-                opposed=False, prose=None):
+                opposed=False, prose=None, subject="Halden Bridge"):
         """The summary of a report whose findings are (text, supported, notes...).
 
         ``planned`` is the planner's wording of the question, ``reworded`` a second one of its
@@ -1119,7 +1119,7 @@ class TheFigureAskedFor(unittest.TestCase):
 
         plan = plan_for(SimpleNamespace(
             query=question, task_type="factual_lookup",
-            entities=[{"id": "e1", "name": "Halden Bridge"}],
+            entities=[{"id": "e1", "name": subject}],
             dimensions=[{"id": "m1", "name": "Answer", "justification_refs": ["query"]}],
             targets=[{"id": f"t{n}", "text": text, "dimension_id": "m1", "tier": "core",
                       "form": "single", "subject_ids": ["e1"], "authority_kind": "consensus",
@@ -1263,6 +1263,37 @@ class TheFigureAskedFor(unittest.TestCase):
             ("Calls for the Halden Bridge to be opened to carts as well as to walkers grew "
              "louder among the farmers and traders of both towns after a petition of 1899.",
              False)))
+
+    def test_a_number_in_the_question_is_a_name_not_a_figure(self):
+        # Seen live: "What changed in Python 3.14?" opened with two sentences about TensorFlow,
+        # as every partly supported finding with "3.14" in it was taken for a loose figure.
+        for question in ("What happened at the 2026 Halden Bridge festival?",
+                         "what happened at the 2026 halden bridge festival"):
+            with self.subTest(question):
+                summary = self.summary(
+                    question, ("The 2026 Halden Bridge festival closed the road to carts.", False))
+                self.assertIn("closed the road", summary)
+                self.assertIn("limited support", summary)
+                self.assertNotIn("9,000", self.summary(
+                    question, ("The 2026 Halden Bridge festival drew 9,000 people.", False)))
+        # Nothing else tells these two apart, and only one repeats the number asked with.
+        self.assertIn("saved settings", self.summary(
+            "What changed in Halden 3.14?", ("Merrow only gets repairs from now on.", False),
+            ("Halden 3.14 reads saved settings.", False), subject="Halden 3.14"))
+        # A number the person did not ask with is still a figure.
+        self.assertNotIn("closed the road", self.summary(
+            "What happened at the Halden Bridge festival?",
+            ("The 2026 Halden Bridge festival closed the road to carts.", False)))
+
+    def test_how_long_it_lives_is_not_how_long_it_is(self):
+        # Seen live: "How long do hamsters live?" opened with the length of their bodies.
+        question = "How long does the Halden Bridge stay closed?"
+        body = ("The Halden Bridge is 412 metres long.", False)
+        self.assertNotIn("412", self.summary(question, body))
+        self.assertIn("nine weeks", self.summary(
+            question, body, ("The Halden Bridge stays closed for nine weeks.", False)))
+        # Where nothing else is asked, the measure's own word is what there is to go by.
+        self.assertIn("412", self.summary("How long is the Halden Bridge?", body))
 
     def test_prose_does_not_give_a_date_to_something_else(self):
         # Seen live: "the first country to recognize Finland's independence on 4 January 1918"

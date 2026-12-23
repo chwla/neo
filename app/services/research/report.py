@@ -574,6 +574,11 @@ _ASKS_FIGURE = re.compile(
     r")\b(?!-)",
     re.IGNORECASE,
 )
+#: "How long does it", unlike "how long is it", asks for a time and not for a length.
+_ASKS_TIME = re.compile(
+    r"\bhow\s+long\s+(?:do|does|did|can|could|will|would|should|must|may|has|have|had)\b",
+    re.IGNORECASE,
+)
 #: How any question opens. A person's question that asks for something else is not turned
 #: into one about a figure by the planner's wording of it.
 _QUESTION = re.compile(
@@ -668,7 +673,13 @@ def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
     if not kinds or _names_subject(plan, claim.question_id, claim.text) is False:
         return 0
     names = {stem for e in plan.understanding.entities for n in e.names() for stem in stem_set(n)}
-    wanted = [(stem_set(question) | _measured_as(question)) - names for question in asked]
+    wanted = [
+        (stem_set(question) | _measured_as(question))
+        - names
+        # "How long do hamsters live" is not answered by how long their bodies are.
+        - (stem_set("long length") if _ASKS_TIME.search(question) else set())
+        for question in asked
+    ]
     best = 0
     for figure in {_DATE if kind["date"] else _AMOUNT for kind in kinds}:
         for found in figure.finditer(claim.text):
@@ -712,6 +723,20 @@ def _figure_order(context: ReportContext, claim: Claim) -> tuple[bool, bool]:
     return not states, states and claim.support != SupportStatus.SUPPORTED
 
 
+def _own_figures(query: str, text: str) -> set[str]:
+    """The numbers ``text`` states, without those the person asked with.
+
+    The number in "Python 3.14" or "the 2026 World Cup" is part of a name. It is no more a
+    figure the report vouches for than the rest of the question is.
+    """
+    return set(_NUMBER.findall(text)) - set(_NUMBER.findall(query))
+
+
+def _asked_numbers(query: str, text: str) -> int:
+    """How many of the numbers in the question ``text`` repeats: "Python 3.14", not TensorFlow."""
+    return len(set(_NUMBER.findall(text)) & set(_NUMBER.findall(query)))
+
+
 def _summary_claims(context: ReportContext) -> list[Claim]:
     """What the summary writer sees: claims answering core questions, best supported first.
 
@@ -728,6 +753,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
             not _answers_core(context, claim),
             *_figure_order(context, claim),
             -_focus_score(context, claim),
+            -_asked_numbers(context.query, claim.text),
             *_strength_order(context, claim),
         ),
     )
@@ -764,7 +790,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
                 and claim.support != SupportStatus.CONFLICTING_EVIDENCE
             ) or not _answers_core(context, claim):
                 continue
-            if _NUMBER.search(claim.text) and claim.id not in leads:
+            if _own_figures(context.query, claim.text) and claim.id not in leads:
                 continue
         offered.append(claim)
     return offered[:SUMMARY_CLAIMS]
@@ -803,6 +829,7 @@ def _summary(context: ReportContext) -> list[str]:
             key=lambda claim: (
                 *_figure_order(context, claim),
                 -_focus_score(context, claim),
+                -_asked_numbers(context.query, claim.text),
                 *_strength_order(context, claim),
             ),
             default=None,
