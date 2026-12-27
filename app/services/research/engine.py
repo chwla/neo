@@ -39,6 +39,7 @@ from app.services.research.evidence import (
     judge_candidates,
     resolve_restatements,
     select_candidates,
+    share_passages,
 )
 from app.services.research.evidence_map import EvidenceMap
 from app.services.research.extraction import (
@@ -936,12 +937,15 @@ class _Run:
             phase=phase,
         )
         selections = {}
+        unanswered: set[str] = set()
         for target_id in targets:
             target = self.plan.target(target_id)
             if target is None:
                 continue
             state = self.emap.state(target_id)
             improving = state.sufficiency != Sufficiency.INSUFFICIENT
+            if not improving:
+                unanswered.add(target_id)
             chunks = select_candidates(
                 self.plan,
                 target,
@@ -953,6 +957,7 @@ class _Run:
             )
             if chunks:
                 selections[target_id] = chunks
+        share_passages(self.plan, selections, self.pool, unanswered)
         judged = judge_candidates(
             self.plan,
             selections,

@@ -479,6 +479,40 @@ def select_candidates(
     return chosen
 
 
+#: Passages picked for another question that a question may have judged for it as well.
+_SHARED = 2
+
+
+def share_passages(
+    plan: ResearchPlan,
+    selections: dict[str, list[Selection]],
+    pool: EvidencePool,
+    open_ids: set[str],
+) -> None:
+    """Judge a passage picked for one question for each open one a sentence of it speaks to.
+
+    Seen live: "Canberra is the capital city of Australia" stood in a passage picked for how many
+    people live there, was filed under that, and left "What is the capital city of Australia?"
+    without a source. A passage is read once however many questions it is judged for.
+    """
+    picked = {s.chunk.id: s for chosen in selections.values() for s in chosen}
+    sentences = {i: [stem_set(x) for x in split_sentences(s.chunk.text)] for i, s in picked.items()}
+    for question_id in sorted(open_ids):
+        target = plan.target(question_id)
+        asked = stem_set(target.text) if target else set()
+        own = {selection.chunk.id for selection in selections.get(question_id, [])}
+        shared = [
+            Selection(selection.chunk, "shared", selection.priority)
+            for chunk_id, selection in picked.items()
+            if len(asked) > 1
+            and chunk_id not in own
+            and (question_id, chunk_id) not in pool.judged
+            and any(asked <= sentence for sentence in sentences[chunk_id])
+        ]
+        if shared:
+            selections[question_id] = [*selections.get(question_id, []), *shared[:_SHARED]]
+
+
 #: What follows a page's own title: its site, a subtitle, or which of several things is meant.
 _TITLE_REST = re.compile(r"\s+[-\u2013\u2014|\u00b7]\s.*|\s*[:(|].*", re.DOTALL)
 

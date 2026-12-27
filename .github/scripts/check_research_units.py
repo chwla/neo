@@ -403,6 +403,56 @@ class PartsOfAPage(unittest.TestCase):
         self.assertEqual({s.chunk.id for s in self.slots if s.slot == "opening"},
                          {"s2-c1", "s2-c2"})
 
+    def shared(self, *texts, open_ids=("t1", "t2"), judged=(), capital="What is the capital of Kiribati?"):
+        """What the question on the capital is given of the parts picked for the population."""
+        from app.services.research.evidence import EvidencePool, Selection, share_passages
+
+        plan = plan_for(f.EIFFEL)
+        first = plan.targets[0].model_copy(update={"id": "t1", "text": capital})
+        plan.targets = [first, first.model_copy(
+            update={"id": "t2", "text": "What is the population of Tarawa?"})]
+        parts = [Chunk(id=f"c{n}", source_id="s1", text=text) for n, text in enumerate(texts)]
+        pool = EvidencePool()
+        pool.add(source("s1", "https://s1.org/p", title="Tarawa"), parts)
+        pool.judged.update(judged)
+        own = Selection(Chunk(id="own", source_id="s1", text="The capital of Kiribati."),
+                        "priority", 1.0)
+        picked = {"t1": [own], "t2": [Selection(part, "opening", 0.5) for part in parts]}
+        share_passages(plan, picked, pool, set(open_ids))
+        self.assertEqual([s.chunk.id for s in picked["t2"]], [part.id for part in parts])
+        self.assertEqual(picked["t1"][0], own)
+        kinds = get_args(ChunkSelection.model_fields["slot"].annotation)
+        self.assertLessEqual({selection.slot for selection in picked["t1"]}, set(kinds))
+        return [selection.chunk.id for selection in picked["t1"][1:]]
+
+    def test_a_part_picked_for_one_question_is_judged_for_the_other_it_answers(self):
+        # Seen live: "Canberra is the capital city of Australia", read for its population only.
+        says = "Tarawa has 70,480 people. Tarawa is the capital of Kiribati."
+        self.assertEqual(self.shared(self.FILLER, says), ["c1"])
+        self.assertEqual(self.shared(says, open_ids={"t2"}), [])
+        self.assertEqual(self.shared(says, judged=[("t1", "c0")]), [])
+        # Every word of the question, and in one sentence.
+        self.assertEqual(self.shared("Tarawa is an atoll of Kiribati. Its capital is Bairiki."), [])
+        # One word alone, "Kiribati", picks nothing out.
+        self.assertEqual(self.shared(says, capital="What is Kiribati?"), [])
+        # Each one costs the judge an answer.
+        self.assertEqual(self.shared(says, says + " It is.", says + " Yes."), ["c0", "c1"])
+
+    def test_a_run_judges_a_shared_part_for_the_question_nothing_was_picked_for(self):
+        from app.services.research import engine
+
+        def pick(plan, target, *args, real=engine.select_candidates, **kwargs):
+            return [] if target.text.startswith("Who designed") else real(
+                plan, target, *args, **kwargs)
+
+        with patch.object(engine, "select_candidates", pick):
+            outcome = f.run(f.EIFFEL, f.GPU_DESKTOP).outcome
+        designed = next(t.id for t in outcome.plan.targets if t.text.startswith("Who designed"))
+        self.assertEqual({s.slot for s in outcome.trace.chunk_selections
+                          if s.question_id == designed}, {"shared"})
+        accepted = f.accepted_evidence(outcome).values()
+        self.assertIn(designed, {item.question_id for item in accepted})
+
     def test_a_page_on_what_is_asked_about_the_thing_has_places_kept(self):
         self.chosen("How many moons does Neptune have?", "How many moons orbit Neptune?",
                     {"Moons of Neptune - Wikipedia": [("", "Sixteen are known."), ("Names", "Triton.")],
