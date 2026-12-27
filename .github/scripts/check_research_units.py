@@ -1276,7 +1276,7 @@ class PartsAreNotRivals(unittest.TestCase):
     the final beside the cup, so the winner was thrown away as a fact about something else."""
 
     def attribution(self, other, kind, excerpt, *, heading="", passage="", asked_kind="event"):
-        from app.services.research.evidence import _subject_attribution
+        from app.services.research.evidence import EvidencePool, _subject_attribution
         from app.services.research.types import Entity
 
         plan = plan_for(SimpleNamespace(
@@ -1291,7 +1291,10 @@ class PartsAreNotRivals(unittest.TestCase):
         plan.understanding.entities.append(Entity(id="e2", name=other, type=kind))
         chunk = Chunk(id="s1-c1", source_id="s1", text=f"{excerpt} {passage}".strip(),
                       heading_path=[heading] if heading else [])
-        reason, basis = _subject_attribution(plan, plan.target("t1"), excerpt, chunk)
+        pool = EvidencePool()
+        pool.add(source("s1", "https://s1.org/p", title="Halden Cup"), [chunk])
+        reason, basis = _subject_attribution(
+            plan, plan.target("t1"), excerpt, chunk, pool.sources["s1"], pool)
         return ("wrong" if reason else "kept"), basis
 
     def test_a_part_of_the_subject_is_not_another_subject(self):
@@ -1321,6 +1324,86 @@ class PartsAreNotRivals(unittest.TestCase):
         self.assertEqual(self.attribution(
             "Osten Trophy", "event", "Merrow won the Halden Cup, not the Osten Trophy."),
             ("kept", "stated"))
+
+
+class AnotherThingOfTheSameKind(unittest.TestCase):
+    """Seen live: "At least 293 moons orbit the planet", from the page on Saturn, was counted as
+    Jupiter's, and the report said its sources disagreed."""
+
+    SATURN = "Saturn is the sixth planet from the Sun and the second largest."
+
+    def verdict(self, excerpt, *, heading="", begins=SATURN, title="Saturn - Wikipedia",
+                query="How many moons does Jupiter have?", name="Jupiter", kind="planet", also=(),
+                question="How many moons orbit Jupiter?"):
+        """What becomes of a sentence deep in a page that begins with ``begins``."""
+        from app.services.research.evidence import EvidencePool, _subject_attribution
+        from app.services.research.types import Entity
+
+        plan = plan_for(f.EIFFEL)
+        plan.query = query
+        plan.understanding.entities = [Entity(
+            id="e1", name=name, type=kind, aliases=["the red planet"]), *(
+            Entity(id=f"e{n}", name=other, type=sort) for n, (other, sort) in enumerate(also, 2))]
+        target = plan.targets[0].model_copy(update={
+            "id": "t1", "text": question, "parent_id": None,
+            "subject_ids": [entity.id for entity in plan.understanding.entities]})
+        plan.targets = [target]
+        pool = EvidencePool()
+        page = source("s1", "https://s1.org/p", title=title)
+        deep = Chunk(id="c9", source_id="s1", text=f"Jupiter is bigger. {excerpt}",
+                     heading_path=[heading] if heading else [])
+        pool.add(page, [Chunk(id="c1", source_id="s1", text=f"For the god, see below.\n{begins}"),
+                        deep])
+        reason, _ = _subject_attribution(plan, target, excerpt, deep, page, pool)
+        return "wrong" if reason else "kept"
+
+    def test_what_a_page_says_of_its_own_subject_is_not_the_other_ones(self):
+        for said in ("At least 293 moons orbit the planet.", "It has 293 known moons.",
+                     "Saturn has 293 known moons."):
+            for begins in (self.SATURN, "Saturn (from Latin) was one of the known planets.",
+                           "Saturn is a ringed and distant planet known for its colour."):
+                with self.subTest(said, begins=begins):
+                    self.assertEqual(self.verdict(said, begins=begins), "wrong")
+        self.assertEqual(self.verdict("The Saturnine has 293 moons.", title="Saturnine",
+                                      begins="The Saturnine is a planet."), "wrong")
+
+    def test_what_it_says_of_the_one_asked_about_stands(self):
+        for said, where in (("Jupiter has more moons than Saturn.", {}),
+                            ("The Red Planet has 115 moons.", {}),
+                            ("Elbrus is higher than the mountain.", {
+                                "name": "Mount Elbrus", "kind": "mountain",
+                                "begins": "Saturn is a mountain in Alaska."}),
+                            ("The planet has 115 moons.", {"heading": "Compared with Jupiter"}),
+                            ("The planet has 115 moons.", {"title": "Moons of Jupiter",
+                                                           "begins": "Moons of Jupiter is a planet."})):
+            with self.subTest(said):
+                self.assertEqual(self.verdict(said, **where), "kept")
+
+    def test_a_page_on_something_of_another_kind_is_no_rival(self):
+        moons = "There are at least 115 moons around it."
+        for begins, kind in (("Saturn is a car of a planet-sized brand.", "planet"),
+                             ("Saturn is a system of planets.", "planet"),
+                             ("Saturn, seen from a planet. It is the sixth planet.", "planet"),
+                             ("Saturn shines.", "planet"), (self.SATURN, ""),
+                             (self.SATURN, "moon"), ("The god is a planet.", "planet")):
+            with self.subTest(begins, kind=kind):
+                self.assertEqual(self.verdict(moons, begins=begins, kind=kind), "kept")
+
+    def test_one_of_the_things_asked_about_is_no_rival(self):
+        for name in ("planets", "ringed planet"):
+            with self.subTest(name):
+                self.assertEqual(self.verdict("It has 293 known moons.", name=name,
+                                              query=f"Which of the {name} has most moons?"), "kept")
+
+    def test_two_things_asked_about_do_not_stand_in_for_each_other(self):
+        # Seen live: "between Jupiter and the Sun" was taken for how far Mars is from the Sun.
+        far = "The distance between Saturn and the Sun is 1,434 million km."
+        sun = {"also": [("Sun", "star")], "question": "How far is Jupiter from the Sun?"}
+        self.assertEqual(self.verdict(far, query="How far is Jupiter from the Sun?", **sun), "wrong")
+        # The planner's own guess is not enough to throw out a fact that names what was asked.
+        self.assertEqual(self.verdict(far, query="Which planet is far from the Sun?", **sun), "kept")
+        self.assertEqual(self.verdict("Saturn has 293 moons.",
+                                      query="Which planet is far from the Sun?", **sun), "wrong")
 
 
 class TheFigureAskedFor(unittest.TestCase):

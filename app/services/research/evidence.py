@@ -1362,7 +1362,7 @@ def _accept(
 
     attribution = "stated"
     if reason is None and not row:
-        reason, attribution = _subject_attribution(plan, question, quoted, chunk)
+        reason, attribution = _subject_attribution(plan, question, quoted, chunk, source, pool)
     if reason is None and entity_ids and not row:
         context_text = f"{' '.join(chunk.heading_path)} {chunk.text}"
         named = all(
@@ -1468,8 +1468,55 @@ def _rivals(plan: ResearchPlan, asked: set[str]) -> set[str]:
     }
 
 
+#: What ends the words that say what kind of thing something is: "the sixth planet | from the Sun".
+_KIND_ENDS = re.compile(
+    r"[^\w\s'\u2019-]|\b(?:(?:used|located|situated|known|made|found|written)\s+)?"
+    r"(?:of|from|in|on|at|by|with|for|to|as|near|that|which|who|whose|where|called|and\s+(?:is|has))\b",
+    re.IGNORECASE,
+)
+
+
+def _page_on_a_rival(
+    plan: ResearchPlan, asked: set[str], source: ResearchSource, pool: EvidencePool
+) -> tuple[str, str, set[str]]:
+    """The other thing a page is about, its kind, and which of ``asked`` are of that kind too.
+
+    A plan lists what was asked and seldom what else there is of its kind. A page does: how it
+    begins, "Saturn is the sixth planet from the Sun", says it is about a planet, and not Jupiter.
+    Asked about planets, it is one of them.
+    """
+    title = normalize_ws(_TITLE_REST.sub("", source.title))
+    entities = plan.understanding.entities
+    if not title or any(names_entity(title, e.names(), []) is not False for e in entities):
+        return title, "", set()
+    begins = "\n".join(
+        c.text for c in pool.chunks.values() if c.source_id == source.id and not c.heading_path
+    )
+    said = re.search(
+        rf"^\s*(?:the\s+)?{re.escape(title)}\b[^.\n]{{0,200}}?\b(?:is|was|are|were)\s+"
+        r"(?:one\s+of\s+)?(?:an?|the)\s+([^\n]{3,120})",
+        begins,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    # The last word is the kind: "sixth planet", "capital and most populous city".
+    words = tokens(_KIND_ENDS.split(said.group(1), maxsplit=1)[0]) if said else []
+    kind = stem(words[-1]) if words else ""
+    return title, kind, {
+        entity.id
+        for entity in entities
+        if entity.id in asked
+        and stem_set(entity.type.split(" ")[-1]) == {kind}
+        and kind not in stem_set(entity.name)
+    }
+
+
 def _subject_attribution(
-    plan: ResearchPlan, target: EvidenceTarget, excerpt: str, chunk: Chunk
+    plan: ResearchPlan,
+    target: EvidenceTarget,
+    excerpt: str,
+    chunk: Chunk,
+    source: ResearchSource,
+    pool: EvidencePool,
 ) -> tuple[RejectionReason | None, str]:
     """Whether a fact is about what its question asks, and whether its own words say so.
 
@@ -1478,20 +1525,40 @@ def _subject_attribution(
     passage, names no other entity of the same kind. A heading says what its section is about,
     so an incidental mention further down the passage does not override it. A passage naming
     such a rival leaves the fact's subject undecided, and the finding is not filed under a
-    question on a guess, however well the rest of it fits.
+    question on a guess, however well the rest of it fits. A page about another thing of the same
+    kind is a rival of its own. Seen live: "At least 293 moons orbit the planet", from the page
+    on Saturn, was counted as Jupiter's and set the sources against each other.
     """
     asked = _asked_entities(plan, target)
     if not asked:
         return None, "stated"
     rivals = _rivals(plan, asked)
     in_excerpt, unclear_excerpt = _named_entities(plan, excerpt)
+    heading, _ = _named_entities(plan, " ".join(chunk.heading_path))
+    title, kind, alike = _page_on_a_rival(plan, asked, source, pool)
+
+    def names_alike(text: str) -> bool:
+        # "The planet" is no name of Mars, "the Red Planet" though it is called.
+        bare = " ".join(word for word in _WORDS.findall(text) if stem(word.lower()) != kind)
+        return bool(alike & set().union(*_named_entities(plan, bare))) or any(
+            mentions_any(text, name_forms(e.names())) for i in alike if (e := plan.entity(i))
+        )
+
+    if alike and not names_alike(excerpt):
+        besides = (in_excerpt | unclear_excerpt) & asked - alike
+        names_it = mentions_any(excerpt, name_forms([title]))
+        # What only the planner named may be its wrong guess at the answer, so a fact that names
+        # another thing asked about stands: "Canberra is the capital of Australia".
+        if names_it and names_alike(plan.query):
+            return RejectionReason.WRONG_ENTITY, "stated"
+        if not besides and not heading & alike:
+            return RejectionReason.WRONG_ENTITY, "stated" if names_it else "inferred"
     if in_excerpt & asked:
         return None, "stated"
     if in_excerpt & rivals:
         return RejectionReason.WRONG_ENTITY, "stated"
     if unclear_excerpt & asked:
         return None, "inferred"
-    heading, _ = _named_entities(plan, " ".join(chunk.heading_path))
     if heading & asked and not heading & rivals:
         return None, "inferred"
     if heading & rivals and not heading & asked:
