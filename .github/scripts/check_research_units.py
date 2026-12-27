@@ -826,6 +826,19 @@ class StructuredOutput(unittest.TestCase):
         self.assertIn("format", body)
         self.assertNotIn("$ref", json.dumps(body["format"]))
 
+    def test_a_field_called_title_stays_in_the_schema(self):
+        # Pydantic labels every field with a "title". Dropping those dropped a cited record's own
+        # title as well: a model told to give it lost its way, and wrote on for 120 seconds.
+        from app.services.llm import inline_schema
+        from app.services.research.evidence import _JudgeOutput
+        from app.services.research.llm_json import structured_schema
+
+        shape = inline_schema(structured_schema(_JudgeOutput))
+        finding = shape["properties"]["chunks"]["items"]["properties"]["findings"]["items"]
+        lead = next(kind for kind in finding["properties"]["lead"]["anyOf"] if "properties" in kind)
+        self.assertEqual(list(lead["properties"]), ["title", "issuer", "year"])
+        self.assertNotIn('"title": "', json.dumps(shape))
+
     def test_rejected_format_is_retried_without_it(self):
         from app.services.llm import OllamaClient
 

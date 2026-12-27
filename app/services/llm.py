@@ -522,7 +522,10 @@ def inline_schema(schema: dict[str, Any]) -> dict[str, Any]:
             merged = {**target, **{k: v for k, v in node.items() if k != "$ref"}}
             return resolve(merged, depth + 1)
         return {
-            key: resolve(value, depth)
+            # The keys under ``properties`` are field names: a field may well be called "title".
+            key: {name: resolve(field, depth) for name, field in value.items()}
+            if key == "properties"
+            else resolve(value, depth)
             for key, value in node.items()
             if key not in ("$defs", "definitions", "title")
         }
