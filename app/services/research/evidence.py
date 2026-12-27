@@ -175,7 +175,10 @@ _INSTRUCTION = re.compile(
 _FURNITURE = re.compile(
     r"^\s*(?:view|download|read|open|cite|share|print|save|subscribe|sign in|log in|"
     r"register|click)\b[^.]{0,60}\b(?:pdf|paper|article|this page|full text|citation|here)\b"
-    r"|\bpaper titled\b",
+    r"|\bpaper titled\b"
+    # What an encyclopedia says of its own page: "This article is about the capital of Canada".
+    r"|^\s*this (?:article|page|section) is about\b|^\s*for (?:other uses|the [^.]{1,60}), see\b"
+    r"|^\s*not to be confused with\b|\bredirects here\b",
     re.IGNORECASE,
 )
 _WORDS = re.compile(r"[^\W\d_]{2,}")
@@ -206,11 +209,18 @@ def _facts_row(text: str) -> str:
     return f"{cells[0].rstrip(':')}{' ' if figure else ': '}{cells[1]}"
 
 
+_HAS_VERB = re.compile(r"\b(?:is|are|was|were|has|have|had)\b")
+
+
 def _states_nothing(excerpt: str) -> bool:
-    """Whether every sentence only asks something, or the text only introduces what follows."""
+    """Whether every sentence only asks something, or the text only introduces what follows.
+
+    "Jupiter has 115 confirmed satellites, which can be sorted into three groups:" does both.
+    """
     text = excerpt.strip()
     if text.endswith(":"):
-        return True
+        states = text.rpartition(", ")[0]
+        return len(_WORDS.findall(states)) < 3 or not _HAS_VERB.search(states)
     sentences = [s for s in split_sentences(text) if s.strip(" +-")]
     return bool(sentences) and all(s.rstrip(" +").endswith("?") for s in sentences)
 #: How much of a claim's wording its cited sentences must contain for the claim to stand as
@@ -1349,6 +1359,10 @@ def _accept(
         _FURNITURE.search(excerpt)
         or len(_WORDS.findall(excerpt)) < 3
         or _states_nothing(excerpt)
+        # A fact that ends by introducing a list counts for what it names, as "Jupiter has 115
+        # confirmed satellites, in three groups:". The same page says it of Neptune, too.
+        or (excerpt.endswith(":")
+            and not _named_entities(plan, excerpt)[0] & _asked_entities(plan, question))
     ):
         # Page furniture; a bare date, number or label; only questions; or a line that only
         # introduces what follows ("The table below compares ...:"). None states a fact.

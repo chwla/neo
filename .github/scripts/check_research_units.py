@@ -110,6 +110,40 @@ class SentenceReferences(unittest.TestCase):
         item = self.accept(sentence_ids=[42], claim="The tower is painted gold every year.")
         self.assertEqual(item.status, "rejected")
 
+    def about(self, text):
+        self.chunk.text = text
+        return self.accept(sentence_ids=[1]).rejection_reason
+
+    def test_a_fact_that_also_introduces_a_list(self):
+        # Seen live: "Jupiter has 115 confirmed satellites, which can be sorted into three
+        # groups:" was refused, and the report never said how many moons there are.
+        self.assertIsNone(self.about(
+            "The Eiffel Tower has 1,665 steps , which can be split into three flights:"))
+        for text in ("The parts of the Eiffel Tower are as follows:",
+                     "The Eiffel Tower was built by these engineers:",
+                     "In the year 1889, the Eiffel Tower was built by:",
+                     "It is, for the Eiffel Tower:",
+                     "The height of the Eiffel Tower, and its weight can be calculated by:",
+                     # Seen live: ", Neptune has 16 confirmed satellites , divided into two
+                     # groups:" among the findings on Jupiter.
+                     "The Osten Viaduct has 412 steps , divided into two flights:"):
+            with self.subTest(text):
+                self.assertEqual(self.about(text), "non_propositional")
+
+    def test_what_a_page_says_of_itself_is_no_fact(self):
+        for text in ("This article is about the Eiffel Tower in Paris.",
+                     "This section is about how the Eiffel Tower was built.",
+                     "For the Eiffel Tower in Las Vegas, see Paris Las Vegas.",
+                     "For other uses, see Eiffel Tower and other towers.",
+                     "Not to be confused with the Eiffel Tower of Las Vegas.",
+                     '"La dame de fer" redirects here, to the Eiffel Tower.'):
+            with self.subTest(text):
+                self.assertEqual(self.about(text), "non_propositional")
+        for text in ("The Eiffel Tower is about 330 metres tall.",
+                     "For the Eiffel Tower, seeing two million guests a year is normal."):
+            with self.subTest(text):
+                self.assertIsNone(self.about(text))
+
     def test_instruction_is_not_a_fact(self):
         from app.services.research.evidence import EvidencePool
 
