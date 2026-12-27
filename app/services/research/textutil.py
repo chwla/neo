@@ -61,6 +61,26 @@ def tokens(text: str) -> list[str]:
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?\u3002\uff01\uff1f])\s+")
+#: A full stop that shortens a word: "designed by D. Freshfield", "[ O.S. 3 May ]", "in St. Mary's".
+_SHORTENED = re.compile(
+    r"(?:^|[\s(\[,.])(?:[^\W\d_]|St|Dr|Mrs?|Ms|Prof|vs|ca|cf|[Ff]igs?|spp?|approx|e\.g|i\.e)\.$"
+)
+#: Words no name and no unit begins with, so the full stop before one did end a sentence.
+_BEGINS = re.compile(
+    r"(?:the|an?|it|its|this|these|those|in|on|at|for|from|he|she|they|we|there|but|and|however|"
+    r"as|if|when|while|after|by|to|with|some|many|most|all|no|one)\b",
+    re.IGNORECASE,
+)
+
+
+def _runs_on(sentence: str, following: str) -> bool:
+    """Whether the full stop at the end of ``sentence`` stands inside it."""
+    if sentence.count("(") + sentence.count("[") > sentence.count(")") + sentence.count("]"):
+        # Up to the bracket that closes it: "Titus ( r. 79-81 )", "(see Smith et al. 2020)".
+        closes = following.count(")") + following.count("]")
+        if closes > following.count("(") + following.count("["):
+            return True
+    return bool(_SHORTENED.search(sentence)) and not _BEGINS.match(following)
 
 
 def split_sentences(text: str) -> list[str]:
@@ -72,9 +92,12 @@ def split_sentences(text: str) -> list[str]:
     """
     units: list[str] = []
     for line in (text or "").split("\n"):
+        begun = len(units)
         for piece in _SENTENCE_END.split(line.strip()):
             piece = normalize_ws(piece)
-            if piece:
+            if len(units) > begun and piece and _runs_on(units[-1], piece):
+                units[-1] = f"{units[-1]} {piece}"
+            elif piece:
                 units.append(piece)
     return units
 

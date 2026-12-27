@@ -14,6 +14,7 @@ import research_fakes as f
 from app.services.llm import LLMChatResult, LLMMessage
 from app.services.research.llm_json import LLMBudget
 from app.services.research.planner import PlanDraft, validate_plan
+from app.services.research.textutil import split_sentences
 from app.services.research.types import (
     Action,
     Chunk,
@@ -187,6 +188,49 @@ class RefusedLead(unittest.TestCase):
     def test_a_lead_that_keeps_to_its_finding_stands_as_written(self):
         kept = self.opening("On 31 March 1889 the Eiffel Tower was finished {c1}.")
         self.assertEqual(kept, ["On 31 March 1889 the Eiffel Tower was finished. [1]"])
+
+
+class WholeSentences(unittest.TestCase):
+    """A full stop inside a sentence does not end it.
+
+    Seen live: "15 May [ O.S. 3 May ] 1891" was quoted from "3 May ] 1891" on, and a report said
+    its sources disagreed about when Bulgakov was born.
+    """
+
+    def test_one_sentence(self):
+        for text in (
+            "He ( 15 May [ O.S. 3 May ] 1891 - 10 March 1940) was a Russian novelist.",
+            "The first ascent was made by D. W. Freshfield in 1868.",
+            "It is a crude extract of P. rubens .",
+            "He worked at St. Mary's Hospital in London.",
+            "It was completed under his heir, Titus ( r. 79-81 AD ).",
+            "Bread spoils (see the review by Smith et al. 2020) within days.",
+            "Oats ( Avena spp. ) are a cereal.",
+            "A grant from the U.S. National Science Foundation paid for it.",
+        ):
+            with self.subTest(text):
+                self.assertEqual(split_sentences(text), [text])
+
+    def test_two_sentences(self):
+        for first, second in (
+            ("It boils at 100 °C.", "Salt raises that."),
+            ("Oranges hold vitamin C.", "It is lost when they are cooked."),
+            ("Rents are higher in the U.S.", "However, wages are too."),
+            ("It rained.", "Snow fell (in the north)."),
+            ("It rained (heavily.", "Snow fell later."),
+            ("It rained (heavily.", "Snow fell later (in the north)."),
+            ("It rained.", "2) Snow fell."),
+            ("The tower opened in 1889.", "Mr Eiffel climbed it."),
+            ("They met at the bus.", "Lena was late."),
+        ):
+            with self.subTest(first):
+                self.assertEqual(split_sentences(f"{first} {second}"), [first, second])
+
+    def test_lines_stay_apart(self):
+        self.assertEqual(split_sentences("Built by D.\nFinished ( 1868"),
+                         ["Built by D.", "Finished ( 1868"])
+        self.assertEqual(split_sentences("Kinds (of oats\nand of rye) are grown"),
+                         ["Kinds (of oats", "and of rye) are grown"])
 
 
 class AnotherThing(unittest.TestCase):
