@@ -2045,7 +2045,7 @@ def enforce_claim_references(
 
     Each sentence needs its own valid claim references, may add no numbers, and its content
     words must come mostly from the referenced claims, so connective prose cannot smuggle in
-    new assertions or editorial judgement.
+    new assertions or editorial judgement. An opening that starts so starts with the claim itself.
     """
     kept: list[str] = []
     withheld = False
@@ -2069,14 +2069,22 @@ def enforce_claim_references(
                     continue
                 body = claims[refs[0]].text
             referenced = " ".join(claims[ref].text for ref in refs)
-            if any(number not in referenced for number in re.findall(r"\d+(?:[.,]\d+)?", body)):
-                continue
             content = _words(body)
             unexplained = content - _words(referenced)
-            if content and len(unexplained) > max(1, len(content) // 3):
-                continue
-            if _adds_a_subject(body, [claims[ref] for ref in refs], context.plan):
-                continue
+            own_words = (
+                any(number not in referenced for number in re.findall(r"\d+(?:[.,]\d+)?", body))
+                or len(unexplained) > max(1, len(content) // 3)
+                or _adds_a_subject(body, [claims[ref] for ref in refs], context.plan)
+            )
+            if own_words:
+                # Seen live: "the longest river flowing entirely within Europe" said more than the
+                # finding on the Volga, and the opening began "The Danube is also among the
+                # longest". What the finding says still comes first, in its own words. Further
+                # on a finding the writer strayed from adds little.
+                refs = [r for r in refs if claims[r].support == SupportStatus.SUPPORTED][:1]
+                if kept or not refs:
+                    continue
+                body = referenced = claims[refs[0]].text
             if (date := _moved_date(body, referenced)) is not None:
                 # The finding's own words say what happened then.
                 refs = [ref for ref in refs if date in claims[ref].text][:1]
@@ -2104,7 +2112,7 @@ def enforce_claim_references(
             )
             line = f"{body}{_HEDGE.get(weakest, '')} {citations}".strip()
             kept.append(line)
-            withheld = False
+            withheld = own_words
             context.record(line, list(dict.fromkeys(refs)))
             if used is not None:
                 used.update(refs)

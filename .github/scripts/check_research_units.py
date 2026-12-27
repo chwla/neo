@@ -122,6 +122,73 @@ class SentenceReferences(unittest.TestCase):
         self.assertEqual(self.accept(sentence_ids=[2]).status, "rejected")
 
 
+class RefusedLead(unittest.TestCase):
+    """An opening whose first sentence says too much starts with the finding, not with a gap."""
+
+    CLAIMS = {
+        "c1": ("The Eiffel Tower was finished on 31 March 1889.", "supported"),
+        "c2": ("The Eiffel Tower and the Garabit Viaduct are works of iron.", "supported"),
+        "c3": ("The Eiffel Tower was repainted by hand.", "partially_supported"),
+        "c4": ("The Garabit Viaduct is an iron railway arch bridge in southern France near "
+               "Ruynes.", "supported"),
+    }
+    SECOND = "The Eiffel Tower and the Garabit Viaduct are both works of iron {c2}."
+
+    def opening(self, *sentences):
+        from app.services.research.report import enforce_claim_references
+        from app.services.research.types import SupportStatus
+
+        claims = {
+            cid: SimpleNamespace(id=cid, text=text, support=SupportStatus(support),
+                                 entity_ids=[] if cid == "c4" else ["e1"], question_id="t1")
+            for cid, (text, support) in self.CLAIMS.items()
+        }
+        context = SimpleNamespace(plan=plan_for(f.EIFFEL), cite=lambda claim: "[1]",
+                                  record=lambda line, refs: self.recorded.append(refs))
+        self.recorded, self.used = [], set()
+        return enforce_claim_references(list(sentences), claims, context, self.used)
+
+    def test_the_finding_speaks_where_the_lead_said_too_much(self):
+        own = "The Eiffel Tower was finished on 31 March 1889. [1]"
+        for lead in (
+            "The Eiffel Tower was finished amid wild public celebrations across France {c1}.",
+            "The Eiffel Tower was finished on 31 March 1889 after 26 months {c1}.",
+            "The Eiffel Tower was finished amid wild public celebrations everywhere {c3}{c1}.",
+        ):
+            with self.subTest(lead):
+                kept = self.opening(lead, self.SECOND)
+                self.assertEqual(kept[0], own)
+                self.assertEqual(len(kept), 2)
+                self.assertEqual(self.recorded[0], ["c1"])
+                self.assertIn("c1", self.used)
+
+    def test_a_lead_that_adds_the_subject_loses_it(self):
+        kept = self.opening("The Eiffel Tower and the Garabit Viaduct are iron railway arch "
+                            "bridges in southern France near Ruynes {c4}.")
+        self.assertEqual(kept, [f"{self.CLAIMS['c4'][0]} [1]"])
+
+    def test_only_the_lead(self):
+        kept = self.opening(
+            self.SECOND, "The Eiffel Tower was finished amid wild public celebrations {c1}.")
+        self.assertEqual(len(kept), 1)
+
+    def test_not_a_finding_that_is_only_partly_supported(self):
+        kept = self.opening(
+            "The Eiffel Tower was repainted amid wild public celebrations {c3}.", self.SECOND)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Garabit", kept[0])
+
+    def test_nothing_points_back_at_what_was_not_said(self):
+        kept = self.opening(
+            "The Eiffel Tower was finished amid wild public celebrations across France {c1}.",
+            "These works of iron are the Eiffel Tower and the Garabit Viaduct {c2}.")
+        self.assertEqual(kept[1], "The Eiffel Tower and the Garabit Viaduct are works of iron. [1]")
+
+    def test_a_lead_that_keeps_to_its_finding_stands_as_written(self):
+        kept = self.opening("On 31 March 1889 the Eiffel Tower was finished {c1}.")
+        self.assertEqual(kept, ["On 31 March 1889 the Eiffel Tower was finished. [1]"])
+
+
 class AnotherThing(unittest.TestCase):
     """Seen live: asked about ibuprofen, a report gave paracetamol's and celecoxib's effects."""
 
