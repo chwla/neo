@@ -603,15 +603,45 @@ def _ns_to_ms(value: Any) -> int | None:
     return int(value / 1_000_000) if isinstance(value, (int, float)) and value > 0 else None
 
 
+#: A structured answer whose last ``_STUCK_TAIL`` characters are one piece of at most
+#: ``_STUCK_PIECE`` characters over and over is not going to end by itself.
+_STUCK_TAIL = 320
+_STUCK_PIECE = 40
+
+
+class _Stuck:
+    """Notices a structured answer that repeats itself for ever.
+
+    Seen live: a 4B model opened a text field, never closed it and wrote "}}]}" inside it until
+    its limit of 4,096 tokens. The shape an answer is held to allows any text in a text field,
+    so nothing ended it, and one step of a report took 114 seconds instead of five.
+    """
+
+    def __init__(self, structured: bool) -> None:
+        self.structured = structured
+        self.tail = ""
+
+    def after(self, piece: str) -> bool:
+        """Whether the answer is stuck once ``piece`` has been added to it."""
+        if not self.structured:
+            return False
+        tail = self.tail = (self.tail + piece)[-_STUCK_TAIL:]
+        return len(tail) == _STUCK_TAIL and any(
+            tail[size:] == tail[:-size] for size in range(1, _STUCK_PIECE + 1)
+        )
+
+
 def _collect_ollama_stream(
-    response: Any, should_stop: Callable[[], bool] | None = None
+    response: Any, should_stop: Callable[[], bool] | None = None, structured: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read a streamed ``/api/chat`` reply into what the non-streamed one would have been.
 
     Returns the final chunk (token counts, timings, ``done_reason``) and the whole message:
     content and thinking joined, tool calls from whichever chunks carried them -- recent
-    Ollama streams them as they are produced, older versions send them in one piece.
+    Ollama streams them as they are produced, older versions send them in one piece. A
+    ``structured`` answer that gets stuck ends there, as one that ran out of room.
     """
+    stuck = _Stuck(structured)
     content: list[str] = []
     thinking: list[str] = []
     tool_calls: list[Any] = []
@@ -631,6 +661,9 @@ def _collect_ollama_stream(
             message = chunk.get("message") or {}
             if message.get("content"):
                 content.append(str(message["content"]))
+                if stuck.after(content[-1]):
+                    final = {"done_reason": "length", "eval_count": len(content)}
+                    break
             piece = message.get("thinking") or message.get("reasoning")
             if piece:
                 thinking.append(str(piece))
@@ -881,7 +914,9 @@ class OllamaClient(BaseLLMClient):
                     f"{self.base_url}/api/chat", should_stop,
                     json=body, stream=True, timeout=self.timeout,
                 ) as response:
-                    payload, message = _collect_ollama_stream(response, should_stop)
+                    payload, message = _collect_ollama_stream(
+                        response, should_stop, structured=bool(json_schema)
+                    )
             except requests.HTTPError as exc:
                 if "format" in body and _rejected_structured_output(exc):
                     _downgrade_structured(self.base_url, self.model)
@@ -1300,7 +1335,9 @@ class OpenAICompatibleClient(BaseLLMClient):
                 body["response_format"] = response_format
             try:
                 if should_stop is not None and not tools:
-                    return self._streamed_result(body, messages, started, should_stop)
+                    return self._streamed_result(
+                        body, messages, started, should_stop, structured=bool(json_schema)
+                    )
                 response = self._checked(
                     self._http_post(
                         f"{self.base_url}/chat/completions",
@@ -1348,9 +1385,12 @@ class OpenAICompatibleClient(BaseLLMClient):
         messages: list[LLMMessage],
         started: float,
         should_stop: Callable[[], bool],
+        structured: bool = False,
     ) -> LLMChatResult:
         """One answer read as a stream, so the caller can stop it, and a slow server is waited
-        for piece by piece rather than for its whole answer at once."""
+        for piece by piece rather than for its whole answer at once. A ``structured`` answer
+        that gets stuck ends there, as one that ran out of room."""
+        stuck = _Stuck(structured)
         response = self._open_stream(body)
         content: list[str] = []
         reasoning: list[str] = []
@@ -1369,11 +1409,15 @@ class OpenAICompatibleClient(BaseLLMClient):
                     delta = choice.get("delta") or {}
                     if delta.get("content"):
                         content.append(str(delta["content"]))
+                        complete = stuck.after(content[-1])
                     piece = delta.get("reasoning") or delta.get("reasoning_content")
                     if piece:
                         reasoning.append(str(piece))
                     if choice.get("finish_reason"):
                         finish_reason = str(choice["finish_reason"])
+                if complete:
+                    finish_reason = "length"
+                    break
         finally:
             response.close()
         if not complete:

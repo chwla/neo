@@ -1,5 +1,6 @@
 """Targeted checks for the pieces Research Mode's reliability rests on."""
 
+import contextlib
 import json
 import unittest
 from datetime import date
@@ -747,6 +748,57 @@ class StructuredOutput(unittest.TestCase):
             client.chat_with_metadata([LLMMessage(role="user", content="hi")],
                                       json_schema=self.schema())
         self.assertIn("response_format", post.call_args.kwargs["json"])
+
+    #: Seen live, from the 4B: a text field opened and never closed.
+    OPENED = '{"chunks": [{"chunk_id": "c1", "lead": {"year": "'
+
+    def answer(self, pieces, *, schema=True):
+        """What each kind of client makes of a streamed answer, and how many pieces it read."""
+        from app.services.llm import OllamaClient, OpenAICompatibleClient
+
+        class Read(self.Reply):
+            headers, is_redirect, is_permanent_redirect, read = {}, False, False, 0
+
+            def iter_lines(self):
+                for line in self.lines:
+                    self.read += 1
+                    yield line
+
+        ollama = Read([*({"message": {"content": p}} for p in pieces),
+                       {"done": True, "done_reason": "stop", "message": {}}])
+        other = Read([{}])
+        other.lines = [b"data: " + json.dumps({"choices": [{"delta": {"content": p}}]}).encode()
+                       for p in pieces] + [b"data: [DONE]"]
+        more = {"json_schema": self.schema()} if schema else {}
+        for client, reply in ((OllamaClient("m", "http://127.0.0.1:11434", 240, 100), ollama),
+                              (OpenAICompatibleClient("m", "http://127.0.0.1:1234/v1", 240, 100,
+                                                      api_key=""), other)):
+            with patch("app.services.llm._stoppable_post", return_value=contextlib.nullcontext(
+                    reply)), patch.object(type(client), "_open_stream", create=True,
+                                          return_value=reply), \
+                    patch("app.services.llm.ollama_model_is_gguf", return_value=False), \
+                    patch.object(OllamaClient, "supports_thinking", return_value=False):
+                result = client.chat_with_metadata([LLMMessage(role="user", content="hi")],
+                                                   should_stop=lambda: False, **more)
+            self.assertTrue(reply.closed)
+            yield result, reply.read
+
+    def test_a_structured_answer_that_repeats_itself_for_ever_is_ended(self):
+        for piece in ("}}]}", " ", "\\n", "0", '{"id": "", "findings": []}, '):
+            with self.subTest(piece):
+                for result, read in self.answer([self.OPENED, *[piece] * 4000]):
+                    self.assertLess(read, 400)
+                    self.assertEqual(result.finish_reason, "length")
+                    self.assertTrue(result.content.startswith(self.OPENED))
+
+    def test_an_answer_that_is_getting_somewhere_is_left_alone(self):
+        many = [f'{{"chunk_id": "c{n}", "findings": []}}, ' for n in range(400)]
+        dashes = [self.OPENED, "-" * 200, " and on", "}}]}" * 60, " it goes"]
+        for pieces, schema in ((many, True), (dashes, True), (["}}]}"] * 400, False)):
+            for result, read in self.answer(pieces, schema=schema):
+                self.assertGreater(read, len(pieces))
+                self.assertEqual(result.finish_reason, "stop")
+                self.assertEqual(result.content, "".join(pieces).strip())
 
     def test_cancel_stops_a_stream_mid_answer(self):
         from app.services.llm import GenerationCancelled, OllamaClient
