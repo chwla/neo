@@ -263,12 +263,12 @@ def _select_findings(
     claims: tuple[Claim, ...],
     depth: DepthMode,
     evidence_by_id: dict[str, EvidenceItem] | None = None,
-    figure_words: Callable[[Claim], int] = lambda claim: 0,
+    answers: Callable[[Claim], int] = lambda claim: 0,
 ) -> tuple[Claim, ...]:
     """Vary detail, never the qualifications that determine whether an answer holds.
 
-    ``figure_words`` says how well a claim gives the figure its question asks for. The best
-    supported such claim of a question is kept whatever else was found.
+    ``answers`` says how well a claim gives the figure or the cause its question asks for. The
+    best supported such claim of a question is kept whatever else was found.
     """
     limit = REPORT_DEPTH[depth].findings_per_question
     counts: dict[tuple, int] = defaultdict(int)
@@ -282,12 +282,12 @@ def _select_findings(
         ClaimType.TRADEOFF,
         ClaimType.RECOMMENDATION,
     }
-    figures: dict[str | None, tuple[int, str]] = {}
+    best: dict[str | None, tuple[int, str]] = {}
     for claim in claims:
-        words = figure_words(claim) if claim.support == SupportStatus.SUPPORTED else 0
-        if words > figures.get(claim.question_id, (0, ""))[0]:
-            figures[claim.question_id] = words, claim.id
-    kept = {claim_id for _, claim_id in figures.values()}
+        fit = answers(claim) if claim.support == SupportStatus.SUPPORTED else 0
+        if fit > best.get(claim.question_id, (0, ""))[0]:
+            best[claim.question_id] = fit, claim.id
+    kept = {claim_id for _, claim_id in best.values()}
     for claim in claims:
         text = normalize_ws(claim.text).casefold()
         # Scope and attribution matter even when two findings have identical wording.
@@ -364,7 +364,7 @@ def render(
             verified.claims,
             depth,
             {e.id: e for e in evidence},
-            lambda claim: _figure_words(plan, query, claim),
+            lambda claim: _figure_words(plan, query, claim) or _states_cause(plan, query, claim),
         ),
         removed_count=len(verified.removed),
         evidence_by_id={item.id: item for item in evidence},
@@ -825,6 +825,57 @@ def _listed_late(context: ReportContext) -> set[str]:
     return late
 
 
+#: A question that asks for a cause, up to the thing whose cause it asks for.
+_ASKS_CAUSE = re.compile(
+    r"\s*(?:why\b"
+    r"|(?:what|which)(?:\s+\w+)?\s+(?:cause[sd]?|trigger(?:s|ed)?|le(?:ads?|d)\s+to|ma(?:kes?|de))\b"
+    r"|what\s+(?:is|are|was|were)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:causes?|reasons?|triggers?)\s+"
+    r"(?:of|for|behind)\b)",
+    re.IGNORECASE,
+)
+_CAUSED_BY = (
+    r"(?:caused|triggered|induced|provoked|brought\s+on|set\s+off)\s+by|due\s+to|because|"
+    r"owing\s+to|(?:results?|resulted|arises?|arose)\s+from"
+)
+_CAUSES = (
+    r"causes?|caused|triggers?|triggered|induces?|induced|provokes?|provoked|"
+    r"leads?\s+to|led\s+to|results?\s+in|resulted\s+in"
+)
+_DENIES = re.compile(r"\b(?:not|never|no)\b|n['\u2019]t\b", re.IGNORECASE)
+#: What a question says of its subject without asking for more than the cause of it.
+_COMES_ABOUT = _words("happen occur get exist form start begin appear develop arise people")
+
+
+def _states_cause(plan: ResearchPlan, query: str, claim: Claim) -> int:
+    """How plainly a supported finding gives the cause the reader asks for, else 0.
+
+    "Hiccups can be triggered by rapid eating" says what the question asks, "a stroke can cause
+    hiccups" names one cause. Seen live: a report had both, and opened with the phases of a
+    reflex arc, because the plan had asked for "the physiological mechanism". A question that
+    says more of its subject ("why is the sky blue?") asks for the cause of that.
+    """
+    asks = _ASKS_CAUSE.match(query)
+    if not asks or claim.support != SupportStatus.SUPPORTED or _DENIES.search(claim.text):
+        return 0
+    names = [
+        name
+        for entity in plan.understanding.entities
+        if mentions_any(query, name_forms(entity.names()))
+        for name in entity.names()
+    ]
+    said = _words(query[asks.end() :]) - _words(" ".join(names)) - _COMES_ABOUT
+    if not names or (said and not said & _words(claim.text)):
+        return 0
+    subject = rf"\b(?:{'|'.join(map(re.escape, names))})(?:s|es)?\b"
+    for plainness, first, second in (
+        (2, subject, rf"\b(?:{_CAUSED_BY})\b"),
+        (1, rf"\b(?:{_CAUSES})\b", subject),
+    ):
+        if re.search(rf"{first}[^.;]{{0,60}}?{second}", claim.text, re.IGNORECASE):
+            return plainness
+    return 0
+
+
 def _summary_claims(context: ReportContext) -> list[Claim]:
     """What the summary writer sees: claims answering core questions, best supported first.
 
@@ -841,6 +892,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
         key=lambda claim: (
             not _answers_core(context, claim),
             *_figure_order(context, claim),
+            -_states_cause(context.plan, context.query, claim),
             -_focus_score(context, claim),
             -_asked_numbers(context.query, claim.text),
             *_strength_order(context, claim),
@@ -874,6 +926,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
             claim.question_id in focused_questions
             and not _focus_score(context, claim)
             and claim.id not in figures
+            and not _states_cause(context.plan, context.query, claim)
         ):
             continue
         filed_as_a_case = AS_STATED_NOTE in claim.verification_notes and claim.id not in figures
@@ -922,6 +975,7 @@ def _summary(context: ReportContext) -> list[str]:
             (claim for claim in eligible if claim.question_id in family),
             key=lambda claim: (
                 *_figure_order(context, claim),
+                -_states_cause(context.plan, context.query, claim),
                 -_focus_score(context, claim),
                 -_asked_numbers(context.query, claim.text),
                 *_strength_order(context, claim),

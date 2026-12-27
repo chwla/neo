@@ -1712,7 +1712,7 @@ class FiledAsOneCase(unittest.TestCase):
         self.assertEqual(shown(("sure", True), ("one", True, AS_STATED_NOTE),
                                ("two", True, AS_STATED_NOTE)), ["sure", "one", "two"])
 
-    def offered(self, question, *findings):
+    def offered(self, question, *findings, in_order=False, **more):
         """Which findings the opening is written from, by their place in ``findings``."""
         from app.services.research import report
 
@@ -1723,8 +1723,8 @@ class FiledAsOneCase(unittest.TestCase):
             return real(context)
 
         with patch.object(report, "_summary_claims", summary_claims):
-            TheFigureAskedFor.summary(self, question, *findings)
-        return sorted(seen[0])
+            TheFigureAskedFor.summary(self, question, *findings, **more)
+        return seen[0] if in_order else sorted(seen[0])
 
     def test_the_opening_prefers_a_finding_that_is_not_one_case(self):
         from app.services.research.verify import AS_STATED_NOTE
@@ -1806,6 +1806,72 @@ class AnotherFormOfTheVerb(unittest.TestCase):
                     excerpt="It weighs 230 tonnes on average.")
                 self.assertEqual("230" in opening, given)
 
+
+
+class TheCauseAskedFor(unittest.TestCase):
+    """Seen live: "What causes hiccups?" had "can be triggered by gastric distention, rapid eating"
+    and opened with the phases of a reflex arc, for the plan had asked for "the mechanism"."""
+
+    PLANNED = "What is the physical mechanism?"
+    ON_TOPIC = ("The physical mechanism has three phases.", True)
+    WHY = "Why does the Halden Bridge sway?"
+
+    def offered(self, query, *findings, **more):
+        return FiledAsOneCase.offered(self, query, *findings, in_order=True,
+                                      planned=self.PLANNED, **more)
+
+    def test_a_finding_that_states_the_cause_is_offered_first(self):
+        for query in (self.WHY, "What causes the Halden Bridge to sway?",
+                      "What usually makes the Halden Bridge sway?",
+                      "Which winds cause the Halden Bridge to sway?",
+                      "What are the main causes of the Halden Bridge swaying?"):
+            for cause in ("The Halden Bridge can sway, a motion triggered by strong wind.",
+                          "The Halden Bridge swayed because of strong wind.",
+                          "Strong wind causes the deck of the Halden Bridge to sway.",
+                          "Strong wind led to a swaying Halden Bridge."):
+                with self.subTest(query, cause=cause):
+                    self.assertEqual(self.offered(query, self.ON_TOPIC, (cause, True)), [1, 0])
+
+    def test_the_cause_of_the_thing_itself_needs_no_other_word(self):
+        cause = ("The Halden Bridge was brought on by a flood of new traffic. "
+                 "The Halden Bridge is due to a gift.", True)
+        for query in ("What caused the Halden Bridge?", "Why did the Halden Bridge happen?",
+                      "What was the reason for the Halden Bridge?"):
+            with self.subTest(query):
+                self.assertEqual(self.offered(query, self.ON_TOPIC, cause), [1, 0])
+
+    def test_nothing_else_is_taken_for_the_cause(self):
+        for remark in ("The Halden Bridge is older than the town, and may sway.",
+                       "The town may sway because of heavy rain.",
+                       "The Halden Bridge is old. The trees sway because of wind.",
+                       # The cause of something else about it.
+                       "The Halden Bridge is closed because of repairs.",
+                       # Where it comes from is no cause, and a denial names none.
+                       "The Halden Bridge, known for its sway, comes from a local workshop.",
+                       "The Halden Bridge does not sway because of trains."):
+            with self.subTest(remark):
+                self.assertEqual(self.offered(self.WHY, self.ON_TOPIC, (remark, True)), [0])
+        cause = "The Halden Bridge sways because of strong wind."
+        # A weak one waits for a question nothing better answers, and never goes first.
+        self.assertEqual(self.offered(self.WHY, self.ON_TOPIC, (cause, False)), [0])
+        self.assertEqual(self.offered(self.WHY, self.ON_TOPIC, (cause, False),
+                                      reworded="What moves the deck?"), [0, 1])
+        # Seen live: what makes the faults, on a question about earthquakes.
+        self.assertEqual(self.offered("Why does the deck sway?", self.ON_TOPIC, (cause, True)),
+                         [0])
+        self.assertEqual(self.offered("How does the Halden Bridge sway?", self.ON_TOPIC,
+                                      (cause, True)), [0])
+
+    def test_the_plainest_statement_of_the_cause_goes_first(self):
+        # Seen live: "lesions in the brain can induce hiccups" is one cause among many.
+        one = ("A passing train can cause the Halden Bridge to sway.", True)
+        plain = ("The Halden Bridge sways because of strong wind.", True)
+        self.assertEqual(self.offered(self.WHY, self.ON_TOPIC, one, plain), [2, 0])
+
+    def test_without_a_writer_the_cause_still_leads(self):
+        cause = ("The Halden Bridge sways because of strong wind.", True)
+        self.assertIn("strong wind", TheFigureAskedFor.summary(
+            self, self.WHY, self.ON_TOPIC, cause, planned=self.PLANNED))
 
 class WhatTheWriterMaySay(unittest.TestCase):
     WHY = "Why does the Halden Bridge sway?"
