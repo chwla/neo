@@ -1130,6 +1130,50 @@ def _cited_for(chunk: Chunk, finding: _Finding) -> tuple[list[str], list[int]]:
     return [], []
 
 
+#: A sentence whose subject is a word standing for something named before it.
+_STANDS_FOR = re.compile(r"(?:it|he|she|they|its|his|her|their)\b", re.IGNORECASE)
+_POINTS_BACK = re.compile(rf"{_STANDS_FOR.pattern}|(?:this|these|those|such(?!\s+as))\b", re.I)
+#: Longest quote the claim writer is shown, in characters.
+_QUOTE_SHOWN = 300
+
+
+def _with_what_it_is(
+    source: ResearchSource, chunk: Chunk, cited: list[str], numbers: list[int]
+) -> tuple[str, list[str], list[int]]:
+    """The cited sentences, with what an opening "it" stands for.
+
+    Seen live: "It is the highest mountain in Africa, at 5,895 m", quoted alone from the page
+    "Mount Kilimanjaro", became a report that gave the height and never named the mountain.
+    The sentence before is quoted too. Where both are too long to show, and that sentence is
+    how the page begins on its own subject, the page's title goes before the quote, as it does
+    before a row of a facts box.
+    """
+    if not cited or not _POINTS_BACK.match(cited[0]):
+        return "", cited, numbers
+    sentences = split_sentences(chunk.text)
+    first = before = min(numbers)
+    while before > 1 and first - before < 2:
+        before -= 1
+        if not _POINTS_BACK.match(sentences[before - 1]):
+            break
+    else:
+        return "", cited, numbers
+    told, led_by = sentences[before - 1], sentences[before - 1 : first - 1]
+    says = told.endswith((".", "!", "?")) and len(_WORDS.findall(told)) >= 4
+    if says and len(" ".join([*led_by, *cited])) <= _QUOTE_SHOWN:
+        return "", [*led_by, *cited], [*range(before, first), *numbers]
+    title = normalize_ws(_TITLE_REST.sub("", source.title))
+    begins = rf"(?:the\s+)?{re.escape(title)}\s*(?:[(,]|(?:is|are|was|were|has|have|had)\b)"
+    if (
+        title
+        and not chunk.heading_path
+        and _STANDS_FOR.match(cited[0])
+        and re.match(begins, told, re.IGNORECASE)
+    ):
+        return f"{title}: ", cited, numbers
+    return "", cited, numbers
+
+
 def _question_for(
     plan: ResearchPlan, raw: str, chunk_questions: list[str]
 ) -> EvidenceTarget | None:
@@ -1206,7 +1250,8 @@ def _accept(
     cited, numbers = _cited_for(chunk, finding)
     # Sentence numbers make the excerpt the chunk's own words; a model that quoted text
     # instead is held to the verbatim check.
-    quoted = " ".join(cited) if cited else finding.excerpt
+    named, cited, numbers = _with_what_it_is(source, chunk, cited, numbers)
+    quoted = f"{named}{' '.join(cited)}" if cited else finding.excerpt
     excerpt = grounding_form(quoted)[:600]
     if not entity_ids and not finding.entity_ids and question is not None:
         # The judge named no subject (llama3.2:3b named none in a whole live run), so every
@@ -1235,6 +1280,8 @@ def _accept(
         if parent is not None and set(entity_ids) <= set(parent.subject_ids):
             question = parent
     claim = normalize_ws(finding.claim)[:400]
+    if named and _STANDS_FOR.match(claim):
+        claim = f"{named}{claim}"[:400]
     if not claim or _containment(claim, excerpt) < _CLAIM_FIT:
         # What the item states is what its sentences say, never more.
         claim = normalize_ws(excerpt)[:400]

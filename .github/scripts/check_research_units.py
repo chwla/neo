@@ -479,6 +479,68 @@ class FactsBoxes(unittest.TestCase):
                 self.assertFalse(is_propositional(heading))
 
 
+class QuotedWithWhatItIs(unittest.TestCase):
+    """Seen live: "It is the highest mountain in Africa, at 5,895 m", quoted alone from the page
+    "Mount Kilimanjaro", became a report that gave the height and never named the mountain."""
+
+    TOLD = "The Halden Bridge is a stone bridge in Osten."
+    IT = "It is the longest bridge in the valley, at 330 m."
+    LONG = f"The Halden Bridge ({'called the Old Crossing by all, ' * 9}once) stands in Osten."
+
+    def accept(self, *sentences, numbers=None, title="Halden Bridge - Wikipedia", heading=(),
+               claim=""):
+        from app.services.research.evidence import EvidencePool, _accept, _Finding
+
+        chunk = Chunk(id="s1-c1", source_id="s1", text="\n".join(sentences),
+                      heading_path=list(heading))
+        pool = EvidencePool()
+        pool.add(source("s1", "https://www.example.org/p", title=title), [chunk])
+        item, _ = _accept(plan_for(f.EIFFEL), _Finding(
+            question_id="t1", relevance="high", support="direct", claim=claim,
+            sentence_ids=list(numbers or [len(sentences)])), chunk, pool, item_id="ev1",
+            round_no=1, today=date(2026, 11, 11), accepted_by_excerpt={}, existing_ids=set())
+        return item
+
+    def test_the_sentence_before_is_quoted_too(self):
+        item = self.accept("Osten lies in a valley.", self.TOLD, self.IT)
+        self.assertEqual((item.excerpt, item.sentence_ids), (f"{self.TOLD} {self.IT}", [2, 3]))
+        for pointing in ("They were built of stone from Merrow.", "Its arches are 12 m wide.",
+                         "This makes it the longest in the valley."):
+            with self.subTest(pointing):
+                self.assertEqual(self.accept(self.TOLD, pointing).excerpt,
+                                 f"{self.TOLD} {pointing}")
+
+    def test_two_sentences_back_is_as_far_as_it_looks(self):
+        item = self.accept(self.TOLD, "It has nine arches.", self.IT)
+        self.assertEqual(item.sentence_ids, [1, 2, 3])
+        far = self.accept(self.TOLD, "It has nine arches.", "It has two towers.", self.IT)
+        self.assertEqual((far.excerpt, far.sentence_ids), (self.IT, [4]))
+
+    def test_a_long_beginning_gives_way_to_the_pages_title(self):
+        item = self.accept(self.LONG, self.IT, claim=self.IT)
+        named = f"Halden Bridge: {self.IT}"
+        self.assertEqual((item.excerpt, item.claim, item.sentence_ids), (named, named, [2]))
+        for change in ({"heading": ("History",)}, {"title": "Bridges of the valley"},
+                       {"title": ""}):
+            with self.subTest(change):
+                self.assertEqual(self.accept(self.LONG, self.IT, **change).excerpt, self.IT)
+        # "Coffee wilt disease kills the plant. It is caused by a fungus" is not about coffee.
+        other = self.LONG.replace("Bridge (", "Bridge Society (", 1)
+        self.assertEqual(self.accept(other, self.IT).excerpt, self.IT)
+        untitled = self.LONG.removeprefix("The Halden Bridge ")
+        self.assertEqual(self.accept(untitled, self.IT, title="").excerpt, self.IT)
+        this = "This was the longest bridge in the valley for years."
+        self.assertEqual(self.accept(self.LONG, this).excerpt, this)
+
+    def test_what_names_its_own_subject_or_follows_no_sentence_stands_alone(self):
+        whole = "The Halden Bridge is 330 m long."
+        self.assertEqual(self.accept(self.TOLD, whole).excerpt, whole)
+        for before in ("Longest bridges of the whole valley", "ISBN 978-1-58834-517-2 ."):
+            with self.subTest(before):
+                self.assertEqual(self.accept(before, self.IT).excerpt, self.IT)
+        self.assertEqual(self.accept(self.IT).excerpt, self.IT)
+
+
 class SourceStanding(unittest.TestCase):
     """Ownership is decided conservatively from signals, never from a name alone."""
 
