@@ -1699,7 +1699,10 @@ def _sentence(text: str) -> str:
 
 
 def _parts_left_out(
-    context: ReportContext, offered: dict[str, Claim], written: list[ReportSentence]
+    context: ReportContext,
+    offered: dict[str, Claim],
+    written: list[ReportSentence],
+    proposed: list[str],
 ) -> list[Claim]:
     """The best supported finding for each core question a written opening does not touch.
 
@@ -1708,6 +1711,14 @@ def _parts_left_out(
     stadium. A reader who asked two things is owed both, so the finding speaks for itself.
     """
     said = stem_set(" ".join(s.text for s in written))
+    # What the writer itself took for the answer: "born in Scotland" for a nationality.
+    chosen = {
+        ref
+        for sentence in proposed
+        for part in re.split(r"(?<=[.!?])\s+(?!\{)", sentence)
+        if not _FOUND_NOTHING.search(part)
+        for ref in _CLAIM_REF.findall(part)
+    }
     questions = {context.by_id()[cid].question_id for s in written for cid in s.claim_ids}
     names = {
         stem for e in context.plan.understanding.entities for n in e.names() for stem in stem_set(n)
@@ -1727,7 +1738,7 @@ def _parts_left_out(
                 and claim.claim_type != ClaimType.RECOMMENDATION
                 and _names_subject(context.plan, claim.question_id, claim.text) is not False
                 # The plan may ask one thing in two ways: what is said already is not missing.
-                and (asked & stem_set(claim.text)) - said
+                and (claim.id in chosen or (asked & stem_set(claim.text)) - said)
             ),
             None,
         )
@@ -1794,7 +1805,7 @@ def _summary_prose(
         limit = REPORT_DEPTH[context.depth].summary_answers
         context.sentences[before:] = chosen[:limit]
         mentioned = _CLAIM_REF.findall(" ".join(output.sentences))
-        for claim in _parts_left_out(context, claims, chosen[:limit]):
+        for claim in _parts_left_out(context, claims, chosen[:limit], output.sentences):
             if len(context.sentences) - before == limit:
                 break
             context.record(f"{_sentence(claim.text)} {context.cite(claim)}".strip(), [claim.id])
@@ -2048,6 +2059,7 @@ def enforce_claim_references(
     new assertions or editorial judgement. An opening that starts so starts with the claim itself.
     """
     kept: list[str] = []
+    subject = ""
     withheld = False
     for raw in sentences:
         text = normalize_ws(raw)
@@ -2075,6 +2087,7 @@ def enforce_claim_references(
                 any(number not in referenced for number in re.findall(r"\d+(?:[.,]\d+)?", body))
                 or len(unexplained) > max(1, len(content) // 3)
                 or _adds_a_subject(body, [claims[ref] for ref in refs], context.plan)
+                or _means_another(body, subject, [claims[ref] for ref in refs])
             )
             if own_words:
                 # Seen live: "the longest river flowing entirely within Europe" said more than the
@@ -2112,6 +2125,7 @@ def enforce_claim_references(
             )
             line = f"{body}{_HEDGE.get(weakest, '')} {citations}".strip()
             kept.append(line)
+            subject = subject if _STANDS_FOR.match(body) else body
             withheld = own_words
             context.record(line, list(dict.fromkeys(refs)))
             if used is not None:
@@ -2123,10 +2137,33 @@ def enforce_claim_references(
 _POINTS_BACK = re.compile(
     r"(?:it|its|he|his|she|her|they|their|this|these|those|such)\b", re.IGNORECASE
 )
+_STANDS_FOR = re.compile(r"(?:it|its|he|his|she|her|they|their)\b", re.IGNORECASE)
+#: A writer saying that its findings do not tell.
+_FOUND_NOTHING = re.compile(
+    r"\b(?:not|no|cannot|without)\b.{0,60}\b(?:provided?|available|stated?|specif\w+|given|found|"
+    r"mention\w*|known|claims?|evidence|information|sources?)\b",
+    re.IGNORECASE,
+)
 #: Where one statement in a sentence ends and the next begins.
 _CLAUSE_END = re.compile(
     r"\s*[,;:()]\s+|\s+(?:when|while|after|before|and|but|though|although|which|where)\s+"
 )
+
+
+def _means_another(body: str, subject: str, claims: list[Claim]) -> bool:
+    """Whether "it" stands for the thing just told of, and the findings are about another.
+
+    Seen live: after "Jupiter is the largest planet" the writer went on "It has seven natural
+    satellites, including Earth's Moon". The finding was on the largest moons of all planets.
+    """
+    if not subject or not _STANDS_FOR.match(body):
+        return False
+    about = {stem(token) for token in tokens(subject)[:1]}
+    return not any(
+        _POINTS_BACK.match(claim.text)
+        or about & {stem(token) for token in tokens(claim.text)[:4]}
+        for claim in claims
+    )
 
 
 def _moved_date(body: str, referenced: str) -> str | None:

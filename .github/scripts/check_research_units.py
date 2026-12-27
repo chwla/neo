@@ -2233,6 +2233,50 @@ class WhatTheWriterMaySay(unittest.TestCase):
         self.assertNotIn("Storms", self.opening(
             "Storms bend the cable, forcing heavy lorries into queueing {c0}."))
 
+    def test_it_is_the_thing_just_told_of(self):
+        # Seen live: "Jupiter is the largest planet. It has seven natural satellites, including
+        # Earth's Moon", from a finding on the largest moons of all planets.
+        first, it = "Any irritant leads the cable to sway {c0}.", "It has six oil cylinders {c1}."
+        for found, kept in (
+            ("Any irritant meets six oil cylinders.", True),
+            ("It has six oil cylinders.", True),
+            ("The two largest bridges, the Halden Bridge and another, have six oil cylinders.",
+             False),
+            ("The largest bridges of the whole valley sway where any irritant meets their six oil "
+             "cylinders.", False),
+        ):
+            with self.subTest(found):
+                summary = TheFigureAskedFor.summary(
+                    self, self.WHY, self.CAUSE, (found, True), prose=[first, it],
+                    reworded="How is the sway of the Halden Bridge damped?")
+                self.assertEqual("It has six" in summary, kept, summary)
+        # Without a sentence before it, there is nothing it could be mistaken for.
+        self.assertIn("It is damped by six", self.opening(
+            "It is damped by six oil cylinders {c1}."))
+        # Still of the first sentence's subject, two sentences on.
+        self.assertIn("It is built by Merrow masons", self.opening(
+            "The sway is damped {c1}.", "It is cylinders of oil that damp it {c1}.",
+            "It is built by Merrow masons {c1}."))
+
+    def test_the_writers_own_answer_to_a_part_comes_back(self):
+        # Seen live: "Fleming was born in Scotland, indicating his nationality" was withheld for
+        # its last words, and an opening asked for a nationality gave none.
+        def ask(remark):
+            return TheFigureAskedFor.summary(
+                self, "Who built the Halden Bridge and what is their nationality?",
+                ("Merrow masons built the Halden Bridge.", True),
+                ("The masons of the Halden Bridge were born in Osten.", True),
+                planned="Who built the Halden Bridge?",
+                reworded="What nationality were the masons of the Halden Bridge?",
+                prose=["Merrow masons built the Halden Bridge {c0}.", remark])
+
+        self.assertIn("were born in Osten", ask(
+            "They came from Osten, strongly indicating a shared Ostian nationality {c1}."))
+        for nothing in ("Their exact nationality is not provided in the available claims {c1}.",
+                        "No evidence settles exactly which nationality they shared {c1}."):
+            with self.subTest(nothing):
+                self.assertNotIn("were born in Osten", ask(nothing))
+
     def test_no_sentence_points_at_one_that_was_withheld(self):
         # Seen live: an opening began "This thermal energy is converted", and never said which.
         told = "Irritant invading the cable leads the Halden Bridge to sway {c0}."
