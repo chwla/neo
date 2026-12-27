@@ -308,7 +308,7 @@ class PartsOfAPage(unittest.TestCase):
 
     FILLER = "The city keeps its old bridges and its market open all through the year."
 
-    def chosen(self, query, target, pages, *, name, k=6, other=None):
+    def chosen(self, query, target, pages, *, name, k=6, other=None, also=None):
         """The ids of the parts judged. ``pages`` is title: [(heading, text), ...]."""
         from app.services.research.evidence import EvidencePool, select_candidates
 
@@ -317,6 +317,10 @@ class PartsOfAPage(unittest.TestCase):
         plan.understanding.entities = [plan.understanding.entities[0].model_copy(
             update={"name": name, "aliases": []})]
         wanted = plan.targets[0].model_copy(update={"text": target, "dimension_id": ""})
+        if also:
+            plan.understanding.entities.append(plan.understanding.entities[0].model_copy(
+                update={"id": "e9", "name": also}))
+            wanted.subject_ids = [*wanted.subject_ids, "e9"]
         plan.targets = [wanted]
         if other:
             plan.targets.append(wanted.model_copy(update={"id": "t2", "text": other}))
@@ -387,6 +391,17 @@ class PartsOfAPage(unittest.TestCase):
         self.chosen("How many people live in Tokyo?", "What is the population of Tokyo?", pages,
                     name="Tokyo")
         self.assertEqual([s.chunk.id for s in self.slots if s.slot == "opening"], ["s1-c1"])
+
+    def test_what_is_asked_about_comes_before_what_is_only_mentioned(self):
+        pages = {"Solar System - Wikipedia": [
+                     ("", "Moons orbit planets in the Solar System."),
+                     ("", "The Solar System has many moons orbiting planets.")],
+                 "Jupiter - Wikipedia": [("", "It is a gas giant."), ("", "It has 115.")]}
+        self.chosen("How many moons orbit Jupiter in the Solar System?",
+                    "How many moons orbit Jupiter in the Solar System?", pages, name="Jupiter",
+                    also="Solar System")
+        self.assertEqual({s.chunk.id for s in self.slots if s.slot == "opening"},
+                         {"s2-c1", "s2-c2"})
 
     def test_a_page_on_what_is_asked_about_the_thing_has_places_kept(self):
         self.chosen("How many moons does Neptune have?", "How many moons orbit Neptune?",
@@ -1755,6 +1770,84 @@ class WhatTheWriterMaySay(unittest.TestCase):
         alone = self.opening("Storms, lorries and queueing crowds are its enemies {c0}.", pointing)
         self.assertNotIn("This sway", alone)
         self.assertIn(self.SECOND[0].rstrip("."), alone)
+
+
+
+class OneQuestionAboutTwoThings(unittest.TestCase):
+    """Seen in 45 of 225 plans: "how long does rice keep in a refrigerator" was researched once
+    "for cooked rice" and once "for the refrigerator", which nothing on any page can settle."""
+
+    def plan(self, *questions, form="single", declared=("e1",), kinds=("bridge", "town"),
+             names=("Halden Bridge", "Osten")):
+        return validate_plan(PlanDraft.model_validate({
+            "task_type": "factual_lookup",
+            "entities": [{"id": f"e{n}", "name": name, "type": kind}
+                         for n, (name, kind) in enumerate(zip(names, kinds, strict=True), 1)],
+            "dimensions": [{"id": "d1", "name": "answer", "justification_refs": ["query"]}],
+            "targets": [{"id": f"t{n}", "text": text, "dimension_id": "d1", "tier": "core",
+                         "form": form, "subject_ids": list(declared)}
+                        for n, text in enumerate(questions, 1)],
+        }), questions[0], DepthMode.QUICK)
+
+    def asked_for(self, *questions, **more):
+        plan = self.plan(*questions, **more)
+        return [plan.entity(t.subject_ids[0]).name for t in plan.targets if t.parent_id]
+
+    def test_a_thing_named_in_passing_is_not_asked_about_on_its_own(self):
+        for text in ("How long has the Halden Bridge carried traffic into Osten?",
+                     "What is the distance between the Halden Bridge and Osten?",
+                     "How did Osten pay for the Halden Bridge?"):
+            for declared in (("e1",), ("e1", "e2")):
+                with self.subTest(text, declared=declared):
+                    self.assertEqual(self.asked_for(text, declared=declared), [])
+                    subjects = self.plan(text, declared=declared).targets[0].subject_ids
+                    self.assertEqual(subjects, ["e1", "e2"], "a fact naming either is no stray")
+
+    def test_things_asked_about_alike_are_each_asked_about(self):
+        both = ["Halden Bridge", "Osten"]
+        for text in ("How old are the Halden Bridge and Osten?",
+                     "Is the Halden Bridge older than Osten?",
+                     "Which is older, the Halden Bridge or Osten?",
+                     "What is the difference between the Halden Bridge and Osten?"):
+            with self.subTest(text):
+                self.assertEqual(self.asked_for(text), both)
+        self.assertEqual(self.asked_for("How old is each landmark?", declared=("e1", "e2")), both)
+        self.assertEqual(self.asked_for(
+            "How has the Halden Bridge served Osten?", form="per_subject"), both)
+        three = {"names": ("Osten", "Merrow", "Halden"), "kinds": ("town",) * 3}
+        self.assertEqual(self.asked_for("How old are Osten, Merrow and Halden?", **three),
+                         ["Osten", "Merrow", "Halden"])
+
+    def test_where_a_thing_is_is_not_a_subject(self):
+        # Seen live: "the population of Canberra, Australia" was left open "for Australia".
+        for text in ("How old is the Halden Bridge, Osten?", "How old is Halden Bridge (Osten)?"):
+            with self.subTest(text):
+                self.assertEqual(self.plan(text).targets[0].subject_ids, ["e1"])
+        self.assertEqual(self.plan(
+            "How old is the Halden Bridge, Osten, and what is Osten?").targets[0].subject_ids,
+            ["e1", "e2"])
+        self.assertEqual(self.plan(
+            "How old are Halden Bridge, Osten and Merrow?", names=("Halden Bridge", "Osten", "Merrow"),
+            kinds=("bridge", "town", "town")).targets[0].subject_ids, ["e1", "e2", "e3"])
+        self.assertEqual(self.plan("How old are Halden Bridge, Osten?", kinds=("town", "town"))
+                         .targets[0].subject_ids, ["e1", "e2"])
+
+    def test_the_same_question_of_another_subject_is_asked_of_both(self):
+        plan = self.plan("How many people cross the Halden Bridge into Osten each day?",
+                         "How many people cross the Halden Bridge into Osten every day?")
+        self.assertEqual([t.id for t in plan.targets], ["t1"])
+        draft = {"names": ("Osten", "Merrow"), "kinds": ("town", "town")}
+        merged = validate_plan(PlanDraft.model_validate({
+            "task_type": "factual_lookup",
+            "entities": [{"id": f"e{n}", "name": name, "type": "town"}
+                         for n, name in enumerate(draft["names"], 1)],
+            "dimensions": [{"id": "d1", "name": "answer", "justification_refs": ["query"]}],
+            "targets": [{"id": f"t{n}", "text": f"How many people live or work in the old walled harbour town of {name}?",
+                         "dimension_id": "d1", "tier": "core", "form": "single",
+                         "subject_ids": [f"e{n}"]} for n, name in enumerate(draft["names"], 1)],
+        }), "How many people live in the old towns of Osten and Merrow?", DepthMode.QUICK)
+        self.assertEqual([t.subject_ids for t in merged.targets if t.parent_id], [["e1"], ["e2"]])
+        self.assertEqual(len(merged.top_targets()), 1)
 
 
 class WhatIsLeftOpen(unittest.TestCase):

@@ -1182,6 +1182,49 @@ def _resolve_entity_ids(raw_ids: list[str], lookup: dict[str, str]) -> list[str]
     return resolved
 
 
+#: Words that hold two things against each other.
+_HELD_AGAINST = re.compile(
+    r"\b(?:vs|versus|than|compar\w+|differ(?:s|ences?)?|similar\w*|alike)\b", re.IGNORECASE
+)
+
+
+def _only_a_place(text: str, entity: Entity, declared: list[Entity]) -> bool:
+    """Whether ``entity`` only says where a question's subject is, as in "Canberra, Australia".
+
+    Two of a kind are a list instead ("Norway, Sweden").
+    """
+    kind = token_set(entity.type)
+    others = [one for one in declared if not kind & token_set(one.type)]
+    if not others or _HELD_AGAINST.search(text):
+        return False
+    place = "|".join(re.escape(name) for name in entity.names())
+    subject = "|".join(re.escape(name) for one in others for name in one.names())
+    placed = rf"\b(?:{subject})(?:,\s*|\s*\()(?:{place})\b(?!\s*,?\s*(?:and|or)\b)"
+    without = re.sub(placed, " ", text, flags=re.IGNORECASE)
+    return without != text and not mentions_any(without, name_forms(entity.names()))
+
+
+def _asks_of_each(text: str, subjects: list[Entity]) -> bool:
+    """Whether one wording asks the same thing of each of its subjects.
+
+    "How long do cats and dogs live" does, and so does any comparison, or a wording that names
+    none of them. "How long does rice keep in a refrigerator" and "how far is it between the
+    Moon and Earth" are one question each. Asked once more "for the refrigerator", it costs
+    twice the reading and is never settled.
+    """
+    if _HELD_AGAINST.search(text) or not any(
+        mentions_any(text, name_forms(subject.names())) for subject in subjects
+    ):
+        return True
+    marked = text
+    for subject in subjects:
+        for name in sorted(subject.names(), key=len, reverse=True):
+            marked = re.sub(rf"\b{re.escape(name)}(?:s|es)?(?!\w)", "\x00", marked, flags=re.I)
+    marked = re.sub(r"\bbetween\s+(?:the\s+)?\x00", " ", marked, flags=re.IGNORECASE)
+    listed = r"\x00(?:\s*,\s*(?:the\s+)?\x00)*,?\s*(?:\band\b|\bor\b|[&/])\s*(?:the\s+|an?\s+)?\x00"
+    return re.search(listed, marked, re.IGNORECASE) is not None
+
+
 def _criterion_grounded(raw: DraftRef, query: str, task_type: TaskType, note) -> bool:
     """Whether a decision criterion is the user's, not one the planner made up.
 
@@ -1332,13 +1375,19 @@ def _targets(
         subject_ids = _resolve_entity_ids(raw.subject_ids, entity_lookup)
         if len(subject_ids) < len(raw.subject_ids):
             note("target_subject_unknown", text)
-        for entity in entities:
-            if entity.id not in subject_ids and mentions_any(text, name_forms(entity.names())):
-                subject_ids.append(entity.id)
-                note("target_subjects_completed", f"{text} +{entity.name}")
-
         form = _coerce(TargetForm, raw.form, TargetForm.SINGLE, note, "target_form")
-        if form == TargetForm.SINGLE and len(subject_ids) > 1:
+        declared = [entity for entity in entities if entity.id in subject_ids]
+        for entity in entities:
+            if entity.id in subject_ids or not mentions_any(text, name_forms(entity.names())):
+                continue
+            if form == TargetForm.SINGLE and _only_a_place(text, entity, declared):
+                note("target_place_named", f"{text} ({entity.name})")
+                continue
+            subject_ids.append(entity.id)
+            note("target_subjects_completed", f"{text} +{entity.name}")
+
+        subjects = [entity for entity in entities if entity.id in subject_ids]
+        if form == TargetForm.SINGLE and len(subjects) > 1 and _asks_of_each(text, subjects):
             form = TargetForm.PER_SUBJECT
             note("single_target_with_several_subjects", text)
         if form != TargetForm.SINGLE and len(subject_ids) < 2:
@@ -1388,6 +1437,7 @@ def _targets(
         if duplicate is not None:
             if list(Tier).index(candidate.tier) < list(Tier).index(duplicate.tier):
                 duplicate.tier = candidate.tier
+            asked_before = set(duplicate.subject_ids)
             for field_name in ("subject_ids", "constraint_ids", "criterion_ids"):
                 merged = list(
                     dict.fromkeys(
@@ -1395,7 +1445,7 @@ def _targets(
                     )
                 )
                 setattr(duplicate, field_name, merged)
-            if duplicate.form == TargetForm.SINGLE and len(duplicate.subject_ids) > 1:
+            if duplicate.form == TargetForm.SINGLE and asked_before != set(duplicate.subject_ids):
                 # The same question asked of different subjects: one target, answered per subject.
                 duplicate.form = TargetForm.PER_SUBJECT
             note("duplicate_target", text)

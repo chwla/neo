@@ -440,6 +440,11 @@ def select_candidates(
 
     chosen: list[Selection] = []
     openings = [c for c in ordered if c.source_id in about_it and not c.heading_path]
+    if len(target.subject_ids) > 1:
+        # What a question is about comes before what it only mentions.
+        first = target.model_copy(update={"subject_ids": target.subject_ids[:1]})
+        leading = _pages_about(plan, first, about_it, pool)
+        openings.sort(key=lambda chunk: chunk.source_id not in leading)
     for chunk in openings[: min(_OPENING_PARTS, k_priority)]:
         chosen.append(Selection(chunk, "opening", priorities[chunk.id]))
         per_source_count[chunk.source_id] += 1
