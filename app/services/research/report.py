@@ -673,6 +673,9 @@ def _focus_score(context: ReportContext, claim: Claim) -> int:
     words = scope_tokens(re.sub(r"(?<=[a-z])-(?=[a-z])", " ", claim.text.lower())) - subjects
     aspect = _aspect_words(context, dimension) - subjects
     question = scope_tokens(target.text if target else context.query) - subjects
+    if question & scope_tokens("win won winner"):
+        # Sports pages have more words for it: "Seattle defeated New England 29-13".
+        question |= scope_tokens("defeated beat")
     return 3 * len(words & aspect) + len(words & question)
 
 
@@ -839,10 +842,31 @@ def _states_figure(context: ReportContext, claim: Claim) -> bool:
     )
 
 
-def _figure_order(context: ReportContext, claim: Claim) -> tuple[bool, bool]:
-    """Sort key: the figure asked for first, supported before partly supported."""
+def _figure_order(context: ReportContext, claim: Claim) -> tuple[bool, bool, int]:
+    """Sort key: the figure asked for first, supported before partly supported, newest first."""
     states = _states_figure(context, claim)
-    return not states, states and claim.support != SupportStatus.SUPPORTED
+    return (
+        not states,
+        states and claim.support != SupportStatus.SUPPORTED,
+        -_told_of(context, claim) if states else 0,
+    )
+
+
+def _told_of(context: ReportContext, claim: Claim) -> int:
+    """The year a figure asked for as it is now is of; this one where its source names none.
+
+    Seen live: Kenya's census of 2019 came before the 54.2 million of mid-2026.
+    """
+    target = context.plan.target(claim.question_id)
+    if not context.today or not target or target.profile.recency.kind != RecencyKind.CURRENT:
+        return 0
+    now = context.today.year
+    cited = [item for e in claim.evidence_ids if (item := context.evidence_by_id.get(e))]
+    years = [
+        max((y for y in named_years(f"{item.excerpt} {item.as_of or ''}") if y <= now), default=now)
+        for item in cited
+    ]
+    return max(years, default=now)
 
 
 def _own_figures(query: str, text: str) -> set[str]:

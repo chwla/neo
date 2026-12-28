@@ -1043,6 +1043,101 @@ class AgreeingPassages(unittest.TestCase):
                     self.assertEqual(cause(*passages) == "time", explained)
         self.assertIsNone(cause(("47 million", None), ("It was 41 million in 2009.", None)))
 
+    def now_plan(self, query, name):
+        plan = plan_for(f.EIFFEL)
+        plan.query, plan.understanding.entities[0].name = query, name
+        plan.understanding.entities[0].aliases = []
+        plan.targets = [plan.targets[0]]
+        plan.targets[0].text = query
+        plan.targets[0].subject_ids = [plan.understanding.entities[0].id]
+        plan.targets[0].profile.recency.kind = "current"
+        return plan
+
+    def told(self, plan, *passages, attribution="inferred"):
+        from app.services.research.types import EvidenceItem
+
+        return [EvidenceItem.model_validate({
+            "id": f"ev{n}", "chunk_id": f"s{n}-c1", "source_id": f"s{n}", "claim": text,
+            "question_id": plan.targets[0].id, "excerpt": text, "status": "accepted",
+            "attribution": attribution}) for n, text in enumerate(passages, 1)]
+
+    def test_an_earlier_edition_gives_way_to_the_latest(self):
+        # Seen live: "Who won the last Super Bowl?" offered the winners of LII, LV and LX.
+        from app.services.research.evidence_map import mark_earlier_editions
+
+        def given_way(*titles, query="Who won the last Halden Cup?", kind="current", to_come=()):
+            plan = self.now_plan(query, "Halden Cup")
+            plan.targets[0].profile.recency.kind = kind
+            items = self.told(plan, *(
+                "It will be played in May." if n in to_come else "Merrow won it."
+                for n in range(len(titles))))
+            mark_earlier_editions(plan, items, {
+                f"s{n}": source(f"s{n}", f"https://s{n}.org/p", title=title)
+                for n, title in enumerate(titles, 1)})
+            return [item.superseded_by for item in items]
+
+        for old, new in (("Halden Cup LV", "Halden Cup LX - Wikipedia"),
+                         ("Halden Cup XLIX", "Halden Cup L"), ("Halden Cup IX", "Halden Cup XIV"),
+                         ("2022 Halden Cup", "2026 Halden Cup"),
+                         ("99th Halden Cup", "101st Halden Cup")):
+            with self.subTest(new):
+                self.assertEqual(given_way(old, new), ["ev2", None])
+        for titles in (("Halden Cup", "2026 Halden Cup"), ("2022 Halden Cup", "Halden Cup LX"),
+                       ("2022 Halden Cup final", "2026 Halden Cup"),
+                       ("2026 Halden Cup", "2026 Halden Cup | Orrin News")):
+            with self.subTest(titles):
+                self.assertEqual(given_way(*titles), [None, None])
+        both = ("2022 Halden Cup", "2026 Halden Cup")
+        self.assertEqual(given_way(*both, query="Who won the Halden Cup?"), [None, None])
+        self.assertEqual(given_way(*both, kind="historical"), [None, None])
+        # The next one is no answer to who won the last.
+        self.assertEqual(given_way(*both, "2030 Halden Cup", to_come=(2,)), ["ev2", None, None])
+
+    def test_what_is_said_of_a_namesake_is_no_disagreement(self):
+        # Seen live: "Current champions | Italy", from the page on the under-17 cup, was set
+        # against Spain, who won the World Cup.
+        from app.services.research.evidence import detect_contradictions
+
+        plan = self.now_plan("Who won the last Halden Cup?", "Halden Cup")
+
+        def disagree(title, attribution="inferred", asked=None):
+            plan.query = asked or "Who won the last Halden Cup?"
+            items = self.told(plan, "Merrow won it.", "Orrin won it.", attribution=attribution)
+            pages = [source("s1", "https://s1.org/p", title="Halden Cup"),
+                     source("s2", "https://s2.org/p", title=title)]
+            return len(detect_contradictions(items, [], [("ev1", "ev2")], plan, pages))
+
+        for title in ("Halden U-17 Cup - Wikipedia", "Junior Halden Cup"):
+            with self.subTest(title):
+                self.assertEqual(disagree(title), 0)
+                self.assertEqual(disagree(title, attribution="stated"), 1)
+        for title in ("Halden Cup", "2026 Halden Cup", "List of Halden Cup finals",
+                      "Winners of the Halden Cup", "Merrow News"):
+            with self.subTest(title):
+                self.assertEqual(disagree(title), 1)
+        self.assertEqual(disagree("Junior Halden Cup", asked="Who won the junior Halden Cup?"), 1)
+
+    def test_two_years_are_no_disagreement_about_now(self):
+        from app.services.research.evidence_map import classify_conflicts
+        from app.services.research.types import ContradictionGroup
+
+        def status(query, left, right, kind="current"):
+            plan = self.now_plan(query, "Halden Cup")
+            plan.targets[0].profile.recency.kind = kind
+            group = ContradictionGroup(
+                id="g1", question_id=plan.targets[0].id, evidence_ids=["ev1", "ev2"],
+                pairs=[("ev1", "ev2")], detail="d", detected_by="model")
+            classify_conflicts([group], self.told(plan, left, right), 1, plan)
+            return group.status == "explained"
+
+        old, new = "It was played on 4 February 2018.", "It was played on 8 February 2026."
+        who = "Who won the last Halden Cup?"
+        self.assertTrue(status(who, old, new))
+        self.assertFalse(status("When was the last Halden Cup played?", old, new))
+        self.assertFalse(status(who, old, new, kind="timeless"))
+        self.assertFalse(status(who, old, "It was played in May."))
+        self.assertFalse(status(who, new, "Merrow won it in 2026."))
+
     def test_only_a_real_disagreement_is_recorded(self):
         from app.services.research.evidence import detect_contradictions
         from app.services.research.types import EvidenceItem
@@ -1885,6 +1980,15 @@ class AnotherThingOfTheSameKind(unittest.TestCase):
         reason, _ = _subject_attribution(plan, target, excerpt, deep, page, pool)
         return "wrong" if reason else "kept"
 
+    def test_the_page_on_what_the_question_names_is_no_other_things(self):
+        # Seen live: Saturn's moons were refused, for the plan said "second largest planet".
+        for said in ("Saturn has 293 known moons.", "At least 293 moons orbit the planet."):
+            for question, verdict in (("How many moons does Saturn have?", "kept"),
+                                      ("How many moons does it have?", "wrong")):
+                with self.subTest(said, question=question):
+                    self.assertEqual(self.verdict(
+                        said, name="second largest", question=question), verdict)
+
     def test_what_a_page_says_of_its_own_subject_is_not_the_other_ones(self):
         for said in ("At least 293 moons orbit the planet.", "It has 293 known moons.",
                      "Saturn has 293 known moons."):
@@ -2175,6 +2279,27 @@ class TheFigureAskedFor(unittest.TestCase):
             with self.subTest(elsewhere):
                 self.assertNotIn("9,900", self.summary(
                     question, listed, (elsewhere, False, inferred), **more))
+
+    def test_the_newest_figure_comes_first_when_asked_about_now(self):
+        # Seen live: Kenya's census of 2019 came before the 54.2 million of mid-2026.
+        question = "How many people live in Halden?"
+        old = ("The census of 2019 gave Halden a population of 47,500.", False)
+        for new in ("The population of Halden is 54,200 as of mid-2026.",
+                    "The population of Halden is 54,200."):
+            with self.subTest(new):
+                for now, first in ((True, "54,200"), (False, "47,500")):
+                    self.assertIn(first, self.summary(
+                        question, old, (new, False), subject="Halden", now=now))
+
+    def test_defeated_is_another_word_for_won(self):
+        # Seen live: "finished the 2025 season with a 14-3 record under second-year head coach".
+        season = ("Merrow finished the season with a good record.", False)
+        self.assertIn("defeated", self.summary(
+            "Which town won the last Halden Cup?", season,
+            ("Merrow defeated Orrin with ease.", False), subject="Halden Cup"))
+        self.assertNotIn("defeated", self.summary(
+            "Which town ran the last Halden Cup?", season,
+            ("Merrow defeated Orrin with ease.", False), subject="Halden Cup"))
 
     def test_a_weaker_sentence_does_not_replace_the_same_figure(self):
         # Seen on saved reports: "Mount Elbrus rises 5,642 m", well supported, gave way.

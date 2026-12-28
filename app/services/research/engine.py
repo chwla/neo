@@ -981,7 +981,7 @@ class _Run:
         self._add_leads(judged.leads)
         self._grade_evidence()
         self.groups = detect_contradictions(
-            self.evidence, self.groups, judged.conflict_links, self.plan
+            self.evidence, self.groups, judged.conflict_links, self.plan, self.sources
         )
         for action in actions:
             if action.intent == Intent.RESOLVE_CONFLICT:
@@ -1057,7 +1057,9 @@ class _Run:
             trace=self.trace,
         )
         if links:
-            self.groups = detect_contradictions(self.evidence, self.groups, links, self.plan)
+            self.groups = detect_contradictions(
+                self.evidence, self.groups, links, self.plan, self.sources
+            )
             self.emap.update(self.evidence, self.sources, self.groups, self.leads)
         self._emit(
             "verifying", 84, "Checking citations", "Checking every claim against its evidence"
@@ -1159,10 +1161,19 @@ class _Run:
             for u in verified.unverified
             if u.evidence_id in withheld and u.evidence_id in by_id
         ]
+        # Nor is a fact told by a claim that only weighs it against another. Seen live: Kenya's
+        # 54.2 million was in "a census reported 47.6 million, while an estimate exists".
+        unsure = [c for c in verified.claims if c.support == SupportStatus.INHERENTLY_UNCERTAIN]
+        told = [claim for claim in verified.claims if claim not in unsure]
+        items += [
+            item
+            for evidence_id in dict.fromkeys(e for claim in unsure for e in claim.evidence_ids)
+            if (item := by_id.get(evidence_id)) and not item.superseded_by and item not in items
+        ]
         if not items:
             return verified
         # Only surviving findings count as already said; the withheld paraphrase does not.
-        retry = extractive_claims(self.plan, items, list(verified.claims))
+        retry = extractive_claims(self.plan, items, told)
         if not retry:
             return verified
         for claim in retry:
@@ -1231,7 +1242,9 @@ class _Run:
             trace=self.trace,
         )
         if links:
-            self.groups = detect_contradictions(self.evidence, self.groups, links, self.plan)
+            self.groups = detect_contradictions(
+                self.evidence, self.groups, links, self.plan, self.sources
+            )
             self.emap.update(self.evidence, self.sources, self.groups, self.leads)
         family = {
             member

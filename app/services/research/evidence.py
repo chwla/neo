@@ -1575,10 +1575,17 @@ def _subject_attribution(
     asked = _asked_entities(plan, target)
     if not asked:
         return None, "stated"
+    # Seen live: "Saturn has 293 moons" was refused as being about something else, for the subject
+    # was "second largest planet", though the question read "How many moons does Saturn have?".
+    called = plan.name_put_for_subject(target)
+    if called and names_as_words(excerpt, [called]):
+        return None, "stated"
     rivals = _rivals(plan, asked)
     in_excerpt, unclear_excerpt = _named_entities(plan, excerpt)
     heading, _ = _named_entities(plan, " ".join(chunk.heading_path))
     title, kind, alike = _page_on_a_rival(plan, asked, source, pool)
+    if called and names_as_words(title, [called]):
+        alike = set()
 
     def names_alike(text: str) -> bool:
         # "The planet" is no name of Mars, "the Red Planet" though it is called.
@@ -1596,7 +1603,7 @@ def _subject_attribution(
             return RejectionReason.WRONG_ENTITY, "stated"
         if not besides and not heading & alike:
             return RejectionReason.WRONG_ENTITY, "stated" if names_it else "inferred"
-    if in_excerpt & asked or _names_what_the_question_does(plan, target, excerpt):
+    if in_excerpt & asked:
         return None, "stated"
     if in_excerpt & rivals:
         return RejectionReason.WRONG_ENTITY, "stated"
@@ -1612,16 +1619,6 @@ def _subject_attribution(
     # With no other subject in sight there is nothing to confuse the fact with, whether or not
     # the passage repeats the subject's name: it stands as inferred, which the audit checks.
     return None, "inferred"
-
-
-def _names_what_the_question_does(plan: ResearchPlan, target: EvidenceTarget, text: str) -> bool:
-    """Whether ``text`` has the name the question itself uses for a subject the plan describes.
-
-    Seen live: "Saturn has 293 moons" was refused as being about something else, for the subject
-    was "second largest planet", though the question read "How many moons does Saturn have?".
-    """
-    name = plan.name_put_for_subject(target)
-    return bool(name) and names_as_words(text, [name])
 
 
 def _stated_scope(plan: ResearchPlan, value: str | None) -> str | None:
@@ -1726,12 +1723,15 @@ def detect_contradictions(
     groups: list[ContradictionGroup],
     model_links: list[tuple[str, str]],
     plan: ResearchPlan | None = None,
+    sources: list[ResearchSource] | None = None,
 ) -> list[ContradictionGroup]:
     """Group materially conflicting accepted evidence. Returns the updated group list.
 
     A disagreement the model names is checked where code can: two passages that give the same
-    figure or year to a question asking for one do not disagree.
+    figure or year to a question asking for one do not disagree, nor does what a page says of a
+    namesake.
     """
+    titles = {source.id: source.title for source in sources or []}
     accepted = {
         item.id: item
         for item in evidence
@@ -1753,6 +1753,12 @@ def detect_contradictions(
             target = plan.target(left.question_id) if plan else None
             if left.polarity == right.polarity and same_answer(
                 target.text if target else "", left.excerpt, right.excerpt
+            ):
+                continue
+            if target and any(
+                item.attribution == "inferred"
+                and _on_a_namesake(plan, target, titles.get(item.source_id, ""))
+                for item in (left, right)
             ):
                 continue
             pairs.append((left_id, right_id, "model flagged a material disagreement", "model"))
@@ -1794,6 +1800,29 @@ def detect_contradictions(
             if evidence_id in accepted:
                 accepted[evidence_id].contradiction_group = group.id
     return groups
+
+
+def _on_a_namesake(plan: ResearchPlan, target: EvidenceTarget, title: str) -> bool:
+    """Whether a title puts a word nobody asked for before or into the subject's name.
+
+    Seen live: "Current champions | Italy", on the page "FIFA U-17 World Cup", was set against
+    who won the World Cup. "2026 FIFA World Cup" and "List of FIFA World Cup finals" are on it.
+    """
+    asked = stem_set(f"{target.text} {plan.query}")
+    names = [n for i in target.subject_ids if (e := plan.entity(i)) for n in e.names()]
+    found = False
+    for part in re.split(r"\b(?:of|in|for|at|by|on)\b", TITLE_REST.sub("", title)):
+        words = [stem(word) for word in tokens(part)]
+        for name in names:
+            own = [stem(word) for word in tokens(name)]
+            if not own or not set(own) <= set(words):
+                continue
+            until = max(words.index(word) for word in own)
+            added = set(words[:until]) - set(own) - asked
+            if not any(not word.isdigit() for word in added):
+                return False
+            found = True
+    return found
 
 
 def _numbers(value: str | None) -> list[float]:

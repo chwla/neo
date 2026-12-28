@@ -12,11 +12,18 @@ change a target's fingerprint, so it cannot look like progress.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from app.services.research.authority import ISSUER_ROLES
 from app.services.research.policy import ResearchPolicy
-from app.services.research.textutil import compact, named_years, parse_date, scope_conflict
+from app.services.research.textutil import (
+    TITLE_REST,
+    compact,
+    named_years,
+    parse_date,
+    scope_conflict,
+)
 from app.services.research.types import (
     AuthorityKind,
     Basis,
@@ -127,7 +134,10 @@ class EvidenceMap:
         accepted = [e for e in evidence if e.status == "accepted" and e.duplicate_of is None]
         by_source = {source.id: source for source in sources}
         mark_supersession(self.plan, accepted)
-        classify_conflicts(groups, accepted, self.policy.intent_allowance[Intent.RESOLVE_CONFLICT])
+        mark_earlier_editions(self.plan, accepted, by_source)
+        classify_conflicts(
+            groups, accepted, self.policy.intent_allowance[Intent.RESOLVE_CONFLICT], self.plan
+        )
         improved = False
         # Children and single targets first: a parent's standing is built from its children's.
         ordered = sorted(self.plan.targets, key=lambda t: bool(self.plan.children(t.id)))
@@ -598,8 +608,65 @@ def mark_supersession(plan: ResearchPlan, accepted: list[EvidenceItem]) -> None:
                 item.superseded_by = newest.id
 
 
+_LATEST = re.compile(r"\b(?:last|latest|newest|most\s+recent(?:ly)?)\b", re.IGNORECASE)
+_ASKS_WHEN = re.compile(r"\bwhen\b|\b(?:what|which)\s+(?:year|date|day)\b", re.IGNORECASE)
+_NOT_YET = re.compile(r"\b(?:will|upcoming|scheduled|to\s+be\s+(?:held|played))\b", re.IGNORECASE)
+_ROMAN = re.compile(r"(?=[IVXL])(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})")
+
+
+def _edition(title: str, names: list[str]) -> tuple[str, int] | None:
+    """Which edition of a subject a page is about: ("year", 2022) for "2022 FIFA World Cup"."""
+    words = re.findall(r"[\w-]+", TITLE_REST.sub("", title))
+    for name in names:
+        rest = [word for word in words if compact(word) not in {compact(w) for w in name.split()}]
+        if len(rest) != 1 or len(rest) + len(name.split()) != len(words):
+            continue
+        if number := re.fullmatch(r"(\d{1,4})(?:st|nd|rd|th)?", rest[0]):
+            return ("year" if named_years(rest[0]) else "number"), int(number[1])
+        if roman := _ROMAN.fullmatch(rest[0]):
+            values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+            digits = [values[letter] for letter in roman[0]]
+            follow = [*digits[1:], 0]
+            return "number", sum(-d if d < n else d for d, n in zip(digits, follow, strict=True))
+    return None
+
+
+def mark_earlier_editions(
+    plan: ResearchPlan, accepted: list[EvidenceItem], by_source: dict[str, ResearchSource]
+) -> None:
+    """Asked about the latest of a series, what a page says of an earlier one gives way.
+
+    Seen live: "Who won the last Super Bowl?" found the pages on LII, LV and LX, and offered the
+    winners of all three. An edition nothing is told of yet but its date is not the latest.
+    """
+    for target in plan.targets:
+        if target.profile.recency.kind != RecencyKind.CURRENT or not any(
+            _LATEST.search(question) for question in (plan.query, target.text)
+        ):
+            continue
+        names = [n for i in target.subject_ids if (e := plan.entity(i)) for n in e.names()]
+        editions: dict[str, dict[int, list[EvidenceItem]]] = defaultdict(lambda: defaultdict(list))
+        for item in accepted:
+            source = by_source.get(item.source_id)
+            if item.question_id == target.id and source and (at := _edition(source.title, names)):
+                editions[at[0]][at[1]].append(item)
+        for told in editions.values():
+            held = [at for at, items in told.items() if not all(map(_is_to_come, items))]
+            for at, items in told.items():
+                if held and at < max(held):
+                    for item in items:
+                        item.superseded_by = item.superseded_by or told[max(held)][0].id
+
+
+def _is_to_come(item: EvidenceItem) -> bool:
+    return _NOT_YET.search(item.excerpt) is not None
+
+
 def classify_conflicts(
-    groups: list[ContradictionGroup], accepted: list[EvidenceItem], resolve_allowance: int
+    groups: list[ContradictionGroup],
+    accepted: list[EvidenceItem],
+    resolve_allowance: int,
+    plan: ResearchPlan | None = None,
 ) -> None:
     """Say why sources disagree when code can tell, and whether research should keep trying.
 
@@ -622,7 +689,14 @@ def classify_conflicts(
             for item in members:
                 item.contradicted_by = None
             continue
-        causes = [_pair_cause(left, right) for left, right in pairs]
+        target = plan.target(group.question_id) if plan else None
+        # Where a date is what was asked, two dates are two answers.
+        of_now = (
+            target is not None
+            and target.profile.recency.kind == RecencyKind.CURRENT
+            and not _ASKS_WHEN.search(plan.query)
+        )
+        causes = [_pair_cause(left, right, of_now) for left, right in pairs]
         if group.status == ContradictionStatus.OPEN:
             if causes and all(causes):
                 group.cause = max(set(causes), key=causes.count)  # type: ignore[type-var]
@@ -637,8 +711,13 @@ def classify_conflicts(
                 right.contradicted_by = [*(right.contradicted_by or []), left.id]
 
 
-def _pair_cause(left: EvidenceItem, right: EvidenceItem) -> ContradictionCause | None:
-    """Why two items disagree, when code can tell; None when the disagreement is unexplained."""
+def _pair_cause(
+    left: EvidenceItem, right: EvidenceItem, of_now: bool = False
+) -> ContradictionCause | None:
+    """Why two items disagree, when code can tell; None when the disagreement is unexplained.
+
+    ``of_now`` says that their question is about the present, where each may tell of its own year.
+    """
     if left.superseded_by == right.id or right.superseded_by == left.id:
         return ContradictionCause.TIME
     if set(left.lead_ids) & set(right.lead_ids):
@@ -647,6 +726,9 @@ def _pair_cause(left: EvidenceItem, right: EvidenceItem) -> ContradictionCause |
         return ContradictionCause.SCOPE
     left_date, right_date = parse_date(left.as_of), parse_date(right.as_of)
     if left_date and right_date and left_date != right_date:
+        return ContradictionCause.TIME
+    ours, theirs = named_years(left.excerpt), named_years(right.excerpt)
+    if of_now and ours and theirs and not ours & theirs:
         return ContradictionCause.TIME
     for dated, other in ((left_date, right), (right_date, left)):
         # "54.2 million as of mid-2026" and a census that names no later year than 2019.
