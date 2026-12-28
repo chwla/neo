@@ -13,10 +13,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from app.core.config import Settings, get_settings
-from app.services.llm_registry.engines import NATIVE_ENGINE_KEY, engine_traits
+from app.services.llm_registry.engines import (
+    NATIVE_ENGINE_KEY,
+    engine_traits,
+    runs_on_this_machine,
+)
 from app.services.memory.extraction import (
     ExtractionModelError,
     ExtractionModelTimeout,
@@ -26,6 +31,7 @@ from app.services.memory.extraction import (
     _content_metadata,
     _JsonHttpExtractionProvider,
 )
+from app.services.memory.settings import MemorySettings
 
 #: The routes whose model may read a conversation for what to remember, in order.
 _ROUTES = ("chat", "agent", "research")
@@ -33,6 +39,16 @@ _ROUTES = ("chat", "agent", "research")
 _MAX_OUTPUT_TOKENS = 1024
 #: Below this there is no room for an answer, and the model needs a larger context.
 _MIN_OUTPUT_TOKENS = 256
+
+
+def _named_in_settings(settings: Settings) -> bool:
+    """Whether the settings name the server or the model that memories are extracted with."""
+
+    return bool(
+        settings.memory_extraction_provider != "ollama"
+        or settings.memory_extraction_endpoint.strip()
+        or settings.memory_extraction_model.strip()
+    )
 
 
 def native_extraction_model(
@@ -45,12 +61,7 @@ def native_extraction_model(
     ``instead`` gives routes the provider and model of a choice that is not made yet.
     """
 
-    if (
-        not settings.native_runtime_enabled
-        or settings.memory_extraction_provider != "ollama"
-        or settings.memory_extraction_endpoint.strip()
-        or settings.memory_extraction_model.strip()
-    ):
+    if not settings.native_runtime_enabled or _named_in_settings(settings):
         return None
     from app.services.llm_registry.service import LLMRegistryService
 
@@ -72,6 +83,43 @@ def native_extraction_model(
     except Exception:  # noqa: BLE001 - no registry: the memory settings decide
         return None
     return None
+
+
+def with_chat_model(
+    memory: MemorySettings, instead: Mapping[str, tuple[dict, dict]] | None = None
+) -> MemorySettings:
+    """The memory settings, on the Ollama model someone chats with when Neo's own is not there.
+
+    Memories are extracted with Neo's default model. When Ollama does not have it, the
+    features nobody set follow the chat model (``LLMRegistryService.followers``), and the
+    route for short background work says which that is. A model or a server named in the
+    settings comes first.
+    """
+
+    settings = get_settings()
+    if _named_in_settings(settings) or not engine_traits(memory.extraction_provider).local:
+        return memory
+    from app.services.llm_registry.service import LLMRegistryService
+
+    try:
+        service = LLMRegistryService(initialize=False)
+        route = service.get_route("summarization") or {}
+        chosen = (instead or {}).get("summarization")
+        if chosen is None and (route.get("metadata") or {}).get("source") != "follows_chat":
+            return memory
+        provider, model = chosen or (
+            service.get_provider(route["provider_id"]), service.get_model(route["model_id"])
+        )
+        traits = engine_traits(provider)
+        if (
+            traits.local and not traits.managed and provider["enabled"] and model["enabled"]
+            and str(provider.get("base_url") or "").rstrip("/") == settings.ollama_url.rstrip("/")
+            and runs_on_this_machine(provider, model)
+        ):
+            return replace(memory, extraction_model=str(model["model_name"]))
+    except Exception:  # noqa: BLE001 - no registry: the memory settings decide
+        return memory
+    return memory
 
 
 class NativeExtractionProvider(TwoStageExtraction, _JsonHttpExtractionProvider):

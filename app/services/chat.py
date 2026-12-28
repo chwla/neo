@@ -5448,14 +5448,14 @@ def _hand_back_extraction(database, message_id: int) -> None:
 def _extraction_engine() -> tuple[str | None, str | None]:
     """The local engine and model post-turn extraction calls, if it calls one."""
 
-    from app.services.memory.native_extraction import native_extraction_model
+    from app.services.memory.native_extraction import native_extraction_model, with_chat_model
     from app.services.memory.settings import MemorySettings
 
     native = native_extraction_model(get_settings())
     if native is not None:
         return NATIVE_ENGINE_KEY, native
     try:
-        settings = MemorySettings.from_settings(get_settings())
+        settings = with_chat_model(MemorySettings.from_settings(get_settings()))
     except Exception:  # noqa: BLE001 - an unusable config runs extraction undeferred
         return None, None
     if settings.extraction_provider != "ollama" or not settings.extraction_endpoint:

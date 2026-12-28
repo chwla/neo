@@ -34,6 +34,7 @@ from app.services.memory.keyring_crypto import KeyringMemoryCrypto
 from app.services.memory.native_extraction import (
     NativeExtractionProvider,
     native_extraction_model,
+    with_chat_model,
 )
 from app.services.memory.runtime import build_semantic_duplicate_finder
 from app.services.memory.settings import MemorySettings
@@ -402,6 +403,7 @@ def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider
             connect_timeout_seconds=settings.extraction_connect_timeout_seconds,
             response_timeout_seconds=settings.extraction_response_timeout_seconds,
         )
+    settings = with_chat_model(settings)
     request_mode, capabilities = _resolve_ollama_request_mode(settings)
     if capabilities is None and engine_traits(settings.extraction_provider).load_per_request:
         capabilities = _capabilities_before_negotiation(settings, request_mode)

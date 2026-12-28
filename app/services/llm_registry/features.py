@@ -284,7 +284,7 @@ def _memory_row(
     extraction server is named in the settings."""
 
     from app.services.llm_registry.service import NATIVE_PROVIDER_ID
-    from app.services.memory.native_extraction import native_extraction_model
+    from app.services.memory.native_extraction import native_extraction_model, with_chat_model
     from app.services.memory.settings import MemorySettings
 
     settings = get_settings()
@@ -296,7 +296,7 @@ def _memory_row(
             (m for m in service.list_models(NATIVE_PROVIDER_ID) if m["model_name"] == native), {}
         )
         return _row("memory", name, provider, model, seen, coming=bool(instead))
-    memory = MemorySettings.from_settings(settings)
+    memory = with_chat_model(MemorySettings.from_settings(settings), instead)
     provider = {
         "name": "Ollama", "enabled": True, "base_url": settings.ollama_url,
         "provider_type": "ollama",
