@@ -36,6 +36,7 @@ from app.services.research.evidence import (
     JUDGE_OUTPUT_TOKENS_PER_CHUNK,
     EvidencePool,
     detect_contradictions,
+    drop_figures_of_another_size,
     judge_candidates,
     resolve_restatements,
     select_candidates,
@@ -981,6 +982,7 @@ class _Run:
         self.roles.update(judged.roles)
         self._add_leads(judged.leads)
         self._grade_evidence()
+        drop_figures_of_another_size(self.plan, self.evidence)
         self.groups = detect_contradictions(
             self.evidence, self.groups, judged.conflict_links, self.plan, self.sources
         )

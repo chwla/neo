@@ -31,6 +31,7 @@ from app.services.research.llm_json import (
     truncations,
 )
 from app.services.research.textutil import (
+    ASKS_FIGURE,
     TITLE_REST,
     compact,
     edition,
@@ -1957,6 +1958,25 @@ def detect_contradictions(
             if evidence_id in accepted:
                 accepted[evidence_id].contradiction_group = group.id
     return groups
+
+
+def drop_figures_of_another_size(plan: ResearchPlan, evidence: list[EvidenceItem]) -> None:
+    """Reject a count that names nothing asked about and is far from those that do.
+
+    Seen live: asked how many people live in Kenya, a report added "The population is estimated
+    to be around 60,287", which its page says of one people there. The census gave 47,564,296.
+    """
+    for target in plan.targets:
+        asks = ASKS_FIGURE.search(target.text)
+        items = [i for i in evidence if i.question_id == target.id and i.status == "accepted"]
+        if asks is None or asks["date"]:
+            continue
+        named = [i for i in items if i.attribution == "stated" and i.support == Support.DIRECT]
+        for item in items:
+            if item.attribution == "inferred" and any(
+                far_apart(item.excerpt, other.excerpt) for other in named
+            ):
+                item.status, item.rejection_reason = "rejected", RejectionReason.WRONG_ENTITY
 
 
 def _on_a_namesake(plan: ResearchPlan, target: EvidenceTarget, title: str) -> bool:

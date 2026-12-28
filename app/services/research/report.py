@@ -274,8 +274,8 @@ def _select_findings(
 ) -> tuple[Claim, ...]:
     """Vary detail, never the qualifications that determine whether an answer holds.
 
-    ``answers`` says how well a claim gives the figure or the cause its question asks for. The
-    best supported such claim of a question is kept whatever else was found.
+    ``answers`` says how well a claim gives the figure, the cause or the latest event its question
+    asks for. The best supported such claim of a question is kept whatever else was found.
     """
     limit = REPORT_DEPTH[depth].findings_per_question
     counts: dict[tuple, int] = defaultdict(int)
@@ -377,7 +377,8 @@ def render(
             lambda claim: _figure_words(
                 plan, query, claim, _on_its_page(plan, items, pages, claim)
             )
-            or _states_cause(plan, query, claim),
+            or _states_cause(plan, query, claim)
+            or _latest_told(plan, items, today, claim),
         ),
         removed_count=len(verified.removed),
         evidence_by_id=items,
@@ -832,7 +833,13 @@ def _states_figure(context: ReportContext, claim: Claim) -> bool:
 
 def _figure_order(context: ReportContext, claim: Claim) -> tuple[bool, bool, int]:
     """Sort key: the figure asked for first, supported before partly supported, newest first."""
-    states = _states_figure(context, claim)
+    # Where sources disagree about the figure, one of them, marked so, tells more than "there is
+    # uncertainty about the population" does.
+    states = _states_figure(context, claim) or (
+        claim.support == SupportStatus.CONFLICTING_EVIDENCE
+        and claim.claim_type != ClaimType.UNCERTAINTY
+        and _figure_given(context, claim) > 0
+    )
     weaker = claim.support != SupportStatus.SUPPORTED and not _years_newer(context, claim)
     return (
         not states,
@@ -873,6 +880,23 @@ def _year_given(context: ReportContext, claim: Claim) -> int | None:
     cited = [item for e in claim.evidence_ids if (item := context.evidence_by_id.get(e))]
     years = [y for i in cited for y in named_years(f"{i.excerpt} {i.as_of or ''}")]
     return max((y for y in years if now and y <= now), default=None)
+
+
+def _latest_told(
+    plan: ResearchPlan, evidence: dict[str, EvidenceItem], today: date | None, claim: Claim
+) -> int:
+    """The year of what a claim tells, where the last of something is asked for, else 0.
+
+    Seen live: "Roger Federer won the title in 2017" led, and "Jannik Sinner is the 2026 champion",
+    as well supported, was left out of the report. What names no year is told as of now.
+    """
+    target = plan.target(claim.question_id)
+    if today is None or target is None or not plan.asks_for_latest(target):
+        return 0
+    cited = [evidence[e].excerpt for e in claim.evidence_ids if e in evidence]
+    years = named_years(" ".join([claim.text, *cited]))
+    # What is told only of a year to come has not been held.
+    return max((year for year in years if year <= today.year), default=1) if years else today.year
 
 
 def _told_of(context: ReportContext, claim: Claim) -> int:
@@ -1041,6 +1065,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
         key=lambda claim: (
             not _answers_core(context, claim),
             *_figure_order(context, claim),
+            -_latest_told(context.plan, context.evidence_by_id, context.today, claim),
             -_states_cause(context.plan, context.query, claim),
             -_focus_score(context, claim),
             -_asked_numbers(context.query, claim.text),
@@ -1091,6 +1116,16 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
             if figures_given and claim.id not in leads:
                 continue
         offered.append(claim)
+    # Seen live: "Python supports 3.15.3, 3.14.11 and 3.13.18", the only supported finding on its
+    # latest version, shares no word with the question, and the summary was left empty.
+    told = {claim.question_id for claim in offered}
+    offered += [
+        claim
+        for claim in core
+        if claim.support == SupportStatus.SUPPORTED
+        and claim.question_id not in told
+        and AS_STATED_NOTE not in claim.verification_notes
+    ]
     return offered[:SUMMARY_CLAIMS]
 
 
@@ -1126,6 +1161,7 @@ def _summary(context: ReportContext) -> list[str]:
             (claim for claim in eligible if claim.question_id in family),
             key=lambda claim: (
                 *_figure_order(context, claim),
+                -_latest_told(context.plan, context.evidence_by_id, context.today, claim),
                 -_states_cause(context.plan, context.query, claim),
                 -_focus_score(context, claim),
                 -_asked_numbers(context.query, claim.text),

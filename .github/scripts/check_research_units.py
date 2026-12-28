@@ -628,8 +628,10 @@ class PartsOfAPage(unittest.TestCase):
             return [] if target.text.startswith("Who designed") else real(
                 plan, target, *args, **kwargs)
 
-        with patch.object(engine, "select_candidates", pick):
+        with (patch.object(engine, "select_candidates", pick),
+              patch.object(engine, "drop_figures_of_another_size") as dropped):
             outcome = f.run(f.EIFFEL, f.GPU_DESKTOP).outcome
+        dropped.assert_called()
         designed = next(t.id for t in outcome.plan.targets if t.text.startswith("Who designed"))
         self.assertEqual({s.slot for s in outcome.trace.chunk_selections
                           if s.question_id == designed}, {"shared"})
@@ -1277,6 +1279,26 @@ class AgreeingPassages(unittest.TestCase):
                 self.assertEqual(disagree(other), 1)
         # One of them is of the same size.
         self.assertEqual(disagree("Some 60,287 are nomads among 41,300,000 people."), 1)
+
+    def test_a_count_of_something_else_is_no_answer(self):
+        # Seen live: Kenya's report added "The population is estimated to be around 60,287".
+        from app.services.research.evidence import drop_figures_of_another_size
+
+        def kept(other, asked="How many people live in Halden?", **changes):
+            plan = self.now_plan(asked, "Halden")
+            items = self.told(plan, "Halden has 47,564,296 inhabitants.", other)
+            items[0] = items[0].model_copy(update={"attribution": "stated", **changes})
+            drop_figures_of_another_size(plan, items)
+            self.assertEqual(items[0].status, "accepted")
+            return items[1].status == "accepted"
+
+        few = "The numbers are estimated to be around 60,287, or 0.13% of the population."
+        self.assertFalse(kept(few))
+        self.assertTrue(kept(few, asked="Why did people leave Halden?"))
+        self.assertTrue(kept(few, asked="When was Halden founded?"))
+        self.assertTrue(kept(few, support="partial"))
+        self.assertTrue(kept(few, attribution="inferred"))
+        self.assertTrue(kept("It is estimated to be 41,300,000."))
 
     def test_an_earlier_edition_gives_way_to_the_latest(self):
         # Seen live: "Who won the last Super Bowl?" offered the winners of LII, LV and LX.
@@ -2669,6 +2691,74 @@ class TheFigureAskedFor(unittest.TestCase):
         self.assertFalse(leads("The census of 2024 gave Halden a population of 47,500."))
         self.assertFalse(leads("Halden has a population of 47,500."))
         self.assertFalse(leads(old, ("The population of Halden is 54,200.", False)))
+
+    def test_the_latest_told_of_leads_where_the_last_is_asked_for(self):
+        # Seen live: "Roger Federer won the title in 2017" led, and the champion of 2026, just as
+        # well supported, was not in the report at all.
+        old = ("Merrow won the Halden Cup title in the final of 2017.", True)
+        for new in ("Orrin is the 2026 title holder.", "Orrin holds the title."):
+            for asked, now, first in (("Who won the last Halden Cup title?", True, "Orrin"),
+                                      ("Who won the Halden Cup title?", True, "Merrow"),
+                                      ("Who won the last Halden Cup title?", False, "Merrow")):
+                with self.subTest(new, asked=asked, now=now):
+                    self.assertIn(first, self.summary(
+                        asked, old, (new, True), subject="Halden Cup", now=now))
+        # Not one that is less well supported, nor one that is still to be held.
+        for less in (("Orrin is the 2026 title holder.", False),
+                     ("Orrin will host the last title match of the Halden Cup in 2031.", True)):
+            with self.subTest(less):
+                self.assertIn("Merrow", self.summary(
+                    "Who won the last Halden Cup title?", old, less, subject="Halden Cup", now=True))
+
+    def test_the_latest_told_of_keeps_its_place_among_the_findings(self):
+        text = self.summary(
+            "Who won the last Halden Cup title?", *(
+                (f"{town} won the Halden Cup title in {year}.", True)
+                for town, year in (("Merrow", 2016), ("Selva", 2017), ("Osten", 2018),
+                                   ("Lund", 2019), ("Orrin", 2026))), subject="Halden Cup", now=True)
+        self.assertIn("Orrin", text)
+
+    def test_a_supported_finding_is_told_though_it_shares_no_word(self):
+        # Seen live: "Python supports 3.15.3 and 3.14.11", the one supported finding on its latest
+        # version, was left out for a weaker one with "version" in it, and nothing was said.
+        weak = ("As of 3.9, Halden has a new version every 12 months.", False)
+        found = ("The makers of Halden support 3.15.3 and 3.14.11.", True)
+        summary = self.summary("What is the latest version of Halden?", weak, found,
+                               subject="Halden", now=True)
+        self.assertIn("3.15.3", summary)
+        self.assertNotIn("3.15.3", self.summary(
+            "What is the latest version of Halden?", weak, (found[0], False), subject="Halden",
+            now=True))
+
+    def test_a_figure_the_sources_disagree_about_is_told_as_such(self):
+        # Seen live: "There is uncertainty regarding the population of Ankara" was all the summary
+        # said of it, with 5,782,285 as of 2022 further down.
+        from app.services.research.types import SupportStatus
+
+        from app.services.research import report
+        from app.services.research.types import ClaimType
+
+        plan = plan_for(f.EIFFEL)
+        plan.query = plan.targets[0].text = "How many people live in Halden?"
+        plan.understanding.entities[0].name = "Halden"
+        plan.targets = plan.targets[:1]
+
+        def order(text, support=SupportStatus.CONFLICTING_EVIDENCE, kind=ClaimType.FACT):
+            claim = Claim(id="c1", text=text, question_id=plan.targets[0].id, entity_ids=["e1"],
+                          evidence_ids=[], support=support, claim_type=kind)
+            return report._figure_order(report.ReportContext(
+                query=plan.query, depth=DepthMode.QUICK, plan=plan, claims=(claim,),
+                removed_count=0, evidence_by_id={}, sources_by_id={}, emap=None, groups=[],
+                comparison=[], confidence=None, confidence_reasons=[], completion=None,
+                stop_detail="", metrics=None), claim)
+
+        vague = order("There is uncertainty about how many people live in Halden.")
+        disputed = order("The population of Halden was 57,822 as of 2022, where people live.")
+        self.assertLess(disputed, vague)
+        self.assertLess(order("The population of Halden is 57,822, people who live there.",
+                              SupportStatus.SUPPORTED), disputed)
+        self.assertEqual(order("Whether 57,822 people live in Halden is uncertain.",
+                               kind=ClaimType.UNCERTAINTY), vague)
 
     def test_defeated_is_another_word_for_won(self):
         # Seen live: "finished the 2025 season with a 14-3 record under second-year head coach".
