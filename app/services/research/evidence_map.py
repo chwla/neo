@@ -18,6 +18,7 @@ from collections import defaultdict
 from app.services.research.authority import ISSUER_ROLES
 from app.services.research.policy import ResearchPolicy
 from app.services.research.textutil import (
+    TO_COME,
     compact,
     edition,
     named_years,
@@ -609,7 +610,6 @@ def mark_supersession(plan: ResearchPlan, accepted: list[EvidenceItem]) -> None:
 
 
 _ASKS_WHEN = re.compile(r"\bwhen\b|\b(?:what|which)\s+(?:year|date|day)\b", re.IGNORECASE)
-_NOT_YET = re.compile(r"\b(?:will|upcoming|scheduled|to\s+be\s+(?:held|played))\b", re.IGNORECASE)
 
 
 def mark_earlier_editions(
@@ -619,8 +619,9 @@ def mark_earlier_editions(
 
     Seen live: "Who won the last Super Bowl?" found the pages on LII, LV and LX, and offered the
     winners of all three. An edition nothing is told of yet but its date is not the latest. Nor
-    does anything give way to one whose page has not answered: seen live, "the Patriots finished
-    the season 14-3" was all that was held of LX, and the report was left empty.
+    does the one before give way to one whose page has not answered: seen live, "the Patriots
+    finished the season 14-3" was all that was held of LX, and the report was left empty. One
+    longer ago does: "The Rams won Super Bowl LVI" then led.
     """
     for target in plan.targets:
         if not plan.asks_for_latest(target):
@@ -631,20 +632,27 @@ def mark_earlier_editions(
             source = by_source.get(item.source_id)
             if item.question_id == target.id and source and (at := edition(source.title, names)):
                 editions[at[0]][at[1]].append(item)
-        for told in editions.values():
+        for kind, told in editions.items():
             answered = [
                 at
                 for at, items in told.items()
                 if any(i.support == Support.DIRECT and not _is_to_come(i) for i in items)
             ]
+            held = [at for at, items in told.items() if not all(map(_is_to_come, items))]
+            # Without an answer, only the edition before may still be the last one told of.
+            newest = max(answered) if answered else max(held, default=0) - _APART[kind]
             for at, items in told.items():
-                if answered and at < max(answered):
+                if at < newest:
                     for item in items:
-                        item.superseded_by = item.superseded_by or told[max(answered)][0].id
+                        item.superseded_by = item.superseded_by or told[max(answered or held)][0].id
+
+
+#: How far apart two editions in a row are: a number, or the years between two World Cups.
+_APART = {"number": 1, "year": 4}
 
 
 def _is_to_come(item: EvidenceItem) -> bool:
-    return _NOT_YET.search(item.excerpt) is not None
+    return TO_COME.search(item.excerpt) is not None
 
 
 def classify_conflicts(

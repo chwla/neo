@@ -487,6 +487,48 @@ def _measures(text: str) -> dict[str, list[float]]:
     return found
 
 
+_ASKS_WHO = re.compile(r"\W*(?:who|whom|whose|which)\b", re.IGNORECASE)
+#: Words that turn a passage's first name into who it was not.
+_NOT_THE_ONE = re.compile(
+    r"\b(?:not|never|lost|loses?|loss|beaten|(?:defeated|won|made|written)\s+by|runners?-up"
+    r"|contrary|however|although|though|despite|disput\w+|claim\w*|wrongly|falsely)\b",
+    re.IGNORECASE,
+)
+
+
+#: A word that may be a name: with a capital, and no month.
+_CAPITALISED = re.compile(
+    r"\b(?!(?:January|February|March|April|May|June|July|August|September|October|November"
+    r"|December)\b)[A-Z][\w-]+"
+)
+
+
+def _same_name(question: str, left: str, right: str) -> bool:
+    """Whether two passages answer a who or which question with the same name.
+
+    Seen live: "The reigning champion is Spain", "Champions | Spain" and "Spain won the final
+    against Argentina" were named as disagreeing about who won the last World Cup. Each speaks
+    first of the one it says did it, once the names the question gives are left out.
+    """
+    if not _ASKS_WHO.match(question) or any(map(_NOT_THE_ONE.search, (left, right))):
+        return False
+    asked, firsts = stem_set(question), []
+    for text in (left, right):
+        label, bar, value = text.rpartition("|")
+        said = value if bar and "|" not in label else text
+        names = (m[0] for m in _CAPITALISED.finditer(_CITED.sub(" ", said)))
+        firsts.append(next((n for n in names if tokens(n) and stem(n.lower()) not in asked), None))
+    return firsts[0] is not None and firsts[0] == firsts[1]
+
+
+def far_apart(left: str, right: str) -> bool:
+    """Whether every count one passage gives is more than ten times every one of the other's."""
+    first, second = (_measures(text).get("", []) for text in (left, right))
+    if not first or not second:
+        return False
+    return min(first) > 10 * max(second) or min(second) > 10 * max(first)
+
+
 def same_answer(question: str, left: str, right: str) -> bool:
     """Whether two passages give the same figure or year to a question that asks for one.
 
@@ -499,7 +541,7 @@ def same_answer(question: str, left: str, right: str) -> bool:
         return True
     asks = ASKS_FIGURE.search(question)
     if asks is None:
-        return False
+        return _same_name(question, left, right)
     if asks["date"]:
         years = sorted((set(_YEAR.findall(left)), set(_YEAR.findall(right))), key=len)
         return bool(years[0]) and years[0] <= years[1]
@@ -520,6 +562,9 @@ def same_answer(question: str, left: str, right: str) -> bool:
 TITLE_REST = re.compile(r"\s+[-\u2013\u2014|\u00b7]\s.*|\s*[:(|].*", re.DOTALL)
 
 
+ASKS_LATEST = re.compile(r"\b(?:last|latest|newest|most\s+recent(?:ly)?)\b", re.IGNORECASE)
+#: How a page or a fact speaks of an event that has not been held.
+TO_COME = re.compile(r"\b(?:will|upcoming|scheduled|to\s+be\s+(?:held|played))\b", re.IGNORECASE)
 _ROMAN = re.compile(r"(?=[IVXL])(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})")
 
 

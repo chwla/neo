@@ -1234,6 +1234,50 @@ class AgreeingPassages(unittest.TestCase):
             "question_id": plan.targets[0].id, "excerpt": text, "status": "accepted",
             "attribution": attribution, "support": support}) for n, text in enumerate(passages, 1)]
 
+    def test_the_same_name_is_no_disagreement_about_who(self):
+        # Seen live: three passages that said Spain made "sources disagree" out of who won.
+        from app.services.research.textutil import same_answer
+
+        asked = "Which town won the most recent Halden Cup?"
+        same = ("The reigning champion is Merrow, by defeating the holders, Orrin.",
+                "Halden Cup: Current champions | Merrow (2nd title)",
+                "2026 Halden Cup: [ 7 ] Merrow won the final against Orrin 1-0.",
+                "Merrow won in Selva in 2010, and Osten in 2026.")
+        for left in same:
+            for right in same:
+                with self.subTest(left, right=right):
+                    self.assertTrue(same_answer(asked, left, right))
+        for other in ("Orrin won the final against Merrow.", "Champions | Orrin (1st title)",
+                      "Merrow lost the final to Orrin.", "Merrow was beaten in the final.",
+                      "The cup was won by Orrin, and Merrow came third.", "It was a close final.",
+                      "Seed | Orrin | Merrow", "Merrow, contrary to reports, did well."):
+            with self.subTest(other):
+                self.assertFalse(same_answer(asked, same[0], other))
+        self.assertFalse(same_answer("Why did Osten leave?", same[0], same[1]))
+        self.assertFalse(same_answer(asked, "It was a close final.", "They all saw it."))
+        self.assertFalse(same_answer(asked, "It was held on 3 May.", "They met on 15 May."))
+
+    def test_a_count_of_quite_another_size_is_of_something_else(self):
+        # Seen live: "estimated to be around 60,287, or 0.13% of the population", from a passage on
+        # one people of Kenya, made "sources disagree" out of its 47,564,296 inhabitants.
+        from app.services.research.evidence import detect_contradictions
+
+        plan = self.now_plan("How many people live in Halden?", "Halden")
+
+        def disagree(other, attribution="inferred", first="Halden has 47,564,296 inhabitants."):
+            items = self.told(plan, first, other, attribution=attribution)
+            items[0].attribution = "stated"
+            return len(detect_contradictions(items, [], [("ev1", "ev2")], plan, []))
+
+        few = "The numbers are estimated to be around 60,287, or 0.13% of the population."
+        self.assertEqual(disagree(few), 0)
+        self.assertEqual(disagree(few, attribution="stated"), 1)
+        for other in ("The population is put at 41,300,000.", "Nobody has counted them since."):
+            with self.subTest(other):
+                self.assertEqual(disagree(other), 1)
+        # One of them is of the same size.
+        self.assertEqual(disagree("Some 60,287 are nomads among 41,300,000 people."), 1)
+
     def test_an_earlier_edition_gives_way_to_the_latest(self):
         # Seen live: "Who won the last Super Bowl?" offered the winners of LII, LV and LX.
         from app.services.research.evidence_map import mark_earlier_editions
@@ -1271,8 +1315,76 @@ class AgreeingPassages(unittest.TestCase):
         self.assertEqual(given_way(*both, partly=(1,)), [None, None])
         three = ("2018 Halden Cup", *both)
         self.assertEqual(given_way(*three, partly=(2,)), ["ev2", None, None])
+        # Without any answer, one that was held longer ago is still not the last.
+        self.assertEqual(given_way(*three, partly=(0, 1, 2)), ["ev3", None, None])
+        numbered = ("Halden Cup LVI", "Halden Cup LIX", "Halden Cup LX")
+        self.assertEqual(given_way(*numbered, partly=(0, 1, 2)), ["ev3", None, None])
         # The next one is no answer to who won the last.
         self.assertEqual(given_way(*both, "2030 Halden Cup", to_come=(2,)), ["ev2", None, None])
+
+    def test_the_judge_is_told_which_the_last_one_is(self):
+        # Seen live: shown who won Super Bowl LX, the model returned that it was on NBC, and gave
+        # the Rams' win in LVI. It had read of LIX as the last one, and nobody told it the date.
+        from app.services.research.evidence import EvidencePool, _newest_editions, _the_last_one
+
+        def last(*pages, query="Who won the last Halden Cup?", told=_the_last_one):
+            plan, pool = self.now_plan(query, "Halden Cup"), EvidencePool()
+            for n, (title, *texts) in enumerate(pages, 1):
+                pool.add(source(f"s{n}", f"https://s{n}.org/p", title=title), [
+                    Chunk(id=f"s{n}-c{m}", source_id=f"s{n}", text=text,
+                          heading_path=["Later"] if m > 1 else [])
+                    for m, text in enumerate(texts, 1)])
+            today = date(2026, 12, 28)
+            if told is _the_last_one:
+                return _the_last_one(plan, plan.targets[0], pool, today)
+            return told(plan, plan.targets[0], set(pool.sources), pool, today)
+
+        old = ("Halden Cup LIX - Wikipedia", "Orrin won it.")
+        new = ("Halden Cup LX - Wikipedia", "Merrow won it.", "The next one is the upcoming LXI.")
+        to_come = ("Halden Cup LXI - Wikipedia", "Halden Cup LXI is the upcoming final in Osten.")
+        self.assertIn("2026-12-28. The last one held is Halden Cup LX:",
+                      last(old, new, to_come)["note"])
+        self.assertEqual(last(old, new, to_come, told=_newest_editions), ["s2", "s1"])
+        self.assertEqual(last(("Osten", "A town.")), {"note": "Today is 2026-12-28."})
+        self.assertEqual(last(old, new, query="Who won the Halden Cup?"), {})
+
+        from app.services.research.evidence import Selection, judge_candidates
+        from app.services.research.llm_json import LLMBudget
+        from app.services.research.types import ResearchTrace
+
+        shown = []
+
+        class Client:
+            def chat(self, messages, temperature=0.1):
+                shown.append(messages[-1].content)
+                return '{"chunks": []}'
+
+        plan, pool = self.now_plan("Who won the last Halden Cup?", "Halden Cup"), EvidencePool()
+        chunk = Chunk(id="s1-c1", source_id="s1", text="Merrow won it.")
+        pool.add(source("s1", "https://s1.org/p", title="Halden Cup LX"), [chunk])
+        judge_candidates(
+            plan, {plan.targets[0].id: [Selection(chunk, "opening", 1.0)]}, pool, [],
+            llm_factory=lambda n: Client(), budget=LLMBudget(9, 0),
+            trace=ResearchTrace(run_id="r", query="q", depth="quick", started_at=""),
+            round_no=1, today=date(2026, 12, 28))
+        self.assertIn("The last one held is Halden Cup LX", shown[0])
+
+    def test_other_editions_are_no_other_names(self):
+        # Seen live: "Super Bowl" was also called LIX to LII, so the search was for LIX.
+        from app.services.research.planner import PlanDraft, _entities
+
+        def names(query, asked="Who won it?"):
+            draft = PlanDraft.model_validate({"entities": [{
+                "id": "e1", "name": "Halden Cup", "type": "cup",
+                "aliases": ["Halden Cup LIX", "2025 Halden Cup", "The Halden"]}],
+                "targets": [{"id": "t1", "text": asked}]})
+            return _entities(draft, lambda *_: None, query)[0].aliases
+
+        self.assertEqual(names("Who won the last Halden Cup?"), ["The Halden"])
+        self.assertEqual(names("Who won it?", "Who won the most recent one?"), ["The Halden"])
+        self.assertEqual(names("Who won the last Halden Cup before the 2025 Halden Cup?"),
+                         ["2025 Halden Cup", "The Halden"])
+        self.assertEqual(len(names("Who won the Halden Cup?")), 3)
 
     def test_the_two_newest_editions(self):
         from app.services.research.textutil import newest_editions

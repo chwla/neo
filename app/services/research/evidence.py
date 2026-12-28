@@ -34,6 +34,7 @@ from app.services.research.textutil import (
     TITLE_REST,
     compact,
     edition,
+    far_apart,
     grounding_form,
     is_grounded,
     is_propositional,
@@ -656,8 +657,18 @@ def _newest_editions(
     if not plan.asks_for_latest(target):
         return []
     names = [n for i in target.subject_ids if (e := plan.entity(i)) for n in e.names()]
-    titles = {i: pool.sources[i].title for i in sorted(source_ids)}
+    to_come = {
+        chunk.source_id
+        for chunk in pool.chunks.values()
+        if not chunk.heading_path and _IS_TO_COME.search(chunk.text[:_BEGINNING])
+    }
+    titles = {i: pool.sources[i].title for i in sorted(source_ids - to_come)}
     return newest_editions(titles, names, today.year if today else None)
+
+
+#: "Super Bowl LXI is the upcoming championship game": a page on what has not been held.
+_IS_TO_COME = re.compile(r"\bis\s+(?:an?|the)\s+(?:upcoming|scheduled|planned|future)\b", re.I)
+_BEGINNING = 600
 
 
 def _typed_words(plan: ResearchPlan, target: EvidenceTarget) -> list[str]:
@@ -781,7 +792,7 @@ def judge_candidates(
             # Only the questions this batch was picked for: every listed question costs
             # output, and a model with little room to answer spends it on the wrong ones.
             "questions": [
-                _question_payload(plan, question.id)
+                _question_payload(plan, question.id) | _the_last_one(plan, question, pool, today)
                 for question in plan.targets
                 if question.id in batch_questions
             ],
@@ -1869,7 +1880,9 @@ def detect_contradictions(
 
     A disagreement the model names is checked where code can: two passages that give the same
     figure or year to a question asking for one do not disagree, nor does what a page says of a
-    namesake.
+    namesake. A passage that names nothing asked about, with figures of quite another size, is
+    about something else: "The numbers are estimated to be around 60,287, or 0.13% of the
+    population" was set against Kenya's 47,564,296 people.
     """
     titles = {source.id: source.title for source in sources or []}
     accepted = {
@@ -1899,6 +1912,10 @@ def detect_contradictions(
                 item.attribution == "inferred"
                 and _on_a_namesake(plan, target, titles.get(item.source_id, ""))
                 for item in (left, right)
+            ):
+                continue
+            if "inferred" in (left.attribution, right.attribution) and far_apart(
+                left.excerpt, right.excerpt
             ):
                 continue
             pairs.append((left_id, right_id, "model flagged a material disagreement", "model"))
@@ -2047,6 +2064,24 @@ def _question_payload(plan: ResearchPlan, target_id: str) -> dict:
         "entity_ids": target.subject_ids,
         "kind_of_evidence": target.profile.authority_kind.value,
     }
+
+
+def _the_last_one(
+    plan: ResearchPlan, target: EvidenceTarget, pool: EvidencePool, today: date
+) -> dict:
+    """The date, and the newest edition a page was read on, where the last one is asked for.
+
+    A model takes the last one it read about for the last there is. Seen live: shown who won
+    Super Bowl LX, it returned that the game was on NBC, and gave the Rams' win in LVI.
+    """
+    if not plan.asks_for_latest(target):
+        return {}
+    newest = _newest_editions(plan, target, set(pool.sources), pool, today)
+    titles = [normalize_ws(TITLE_REST.sub("", pool.sources[i].title)) for i in newest[:1]]
+    note = f"Today is {today.isoformat()}."
+    if titles:
+        note += f" The last one held is {titles[0]}: who won, or what happened, there answers this."
+    return {"note": note}
 
 
 def _chunk_payload(pool: EvidencePool, chunk_id: str, question_ids: list[str]) -> dict:

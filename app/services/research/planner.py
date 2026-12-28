@@ -31,7 +31,9 @@ from app.services.research.llm_json import (
 )
 from app.services.research.policy import POLICIES
 from app.services.research.textutil import (
+    ASKS_LATEST,
     compact,
+    edition,
     jaccard,
     mentions_any,
     name_forms,
@@ -990,7 +992,7 @@ def validate_plan(
         TimeSensitivity, draft.time_sensitivity, TimeSensitivity.MEDIUM, note, "time_sensitivity"
     )
 
-    entities = _entities(draft, note)
+    entities = _entities(draft, note, query)
     # "difference between modern warfare and black ops in call of duty" compares two games in
     # Call of Duty; a planner that also made Call of Duty a subject split the comparison three
     # ways ("... (for Call of Duty)"). The scope a comparison is made in is not one of its sides.
@@ -1123,7 +1125,10 @@ def _unique_ids(items: list, prefix: str) -> list:
     return items
 
 
-def _entities(draft: PlanDraft, note) -> list[Entity]:
+def _entities(draft: PlanDraft, note, query: str = "") -> list[Entity]:
+    # Seen live: asked for the last Super Bowl, a model gave LIX to LII as its other names. Those
+    # are the ones it read about: it then searched for LIX, and LX did not seem to be the last.
+    latest = any(ASKS_LATEST.search(text) for text in (query, *(t.text for t in draft.targets)))
     entities: list[Entity] = []
     seen: set[str] = set()
     taken: set[str] = set()
@@ -1140,9 +1145,10 @@ def _entities(draft: PlanDraft, note) -> list[Entity]:
             alias
             for alias in dict.fromkeys(normalize_ws(item)[:120] for item in raw.aliases)
             if alias and compact(alias) and compact(alias) != key and not _truncation(alias, key)
+            and not (latest and edition(alias, [name]) and compact(alias) not in compact(query))
         ][:6]
         if len(aliases) < len(raw.aliases):
-            note("alias_dropped", f"{name}: truncated or empty aliases removed")
+            note("alias_dropped", f"{name}: truncated, empty or dated aliases removed")
         entities.append(
             Entity(
                 id=_fresh_id(raw.id, "e", index, taken),
