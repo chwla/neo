@@ -4,6 +4,7 @@ import contextlib
 import json
 import unittest
 from datetime import date
+from functools import partialmethod
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import patch
@@ -995,7 +996,8 @@ class AskedInWholeQuestions(unittest.TestCase):
         retriever = Retriever(
             plan=plan, max_searches=20, max_reads=1, fetcher=None, trace=self.trace, cache=None,
             providers=[self.other, self.articles] if more.get("has", True) else [self.other],
-            clock=lambda: 0.0, has_time=lambda: True, today=more.get("today"))
+            clock=lambda: 0.0, has_time=more.get("has_time", lambda: True),
+            today=more.get("today"))
         if "kind" in more:
             plan.targets[0].profile.recency.kind = more["kind"]
         self.plan, self.retriever = plan, retriever
@@ -1058,6 +1060,76 @@ class AskedInWholeQuestions(unittest.TestCase):
         found = self.run_with(encyclopedia={"down": True})
         self.assertTrue(found.candidates)
         self.assertFalse(self.retriever.search_unavailable)
+        self.assertEqual(self.retriever.lookups, 1)
+
+    def test_it_is_asked_one_thing_at_a_time_and_no_more_once_it_refuses(self):
+        # Seen live: six lookups at once were each refused with "Too Many Requests", and side
+        # effects of ibuprofen were told from one case report.
+        import threading
+        import time
+
+        from app.services.search.types import WebSearchResponse
+
+        whole, inside, most, asked = f.FakeSearch.search, [], [], []
+
+        def slowly(fake, query, *rest, refused=""):
+            if fake.name != "wikipedia":
+                return whole(fake, query, *rest)
+            inside.append(threading.get_ident())
+            most.append(len(inside))
+            asked.append(query)
+            time.sleep(0.01)
+            inside.pop()
+            if refused and len(asked) == 2:
+                return WebSearchResponse(query=query, provider=fake.name, error=refused)
+            return whole(fake, query, *rest)
+
+        typed = "When was that tower in Paris finished?"
+        with patch.object(f.FakeSearch, "search", slowly):
+            self.run_with(typed=typed)
+        self.assertGreater(len(asked), 2)
+        self.assertEqual(max(most), 1)
+        self.run_with(typed=typed, has_time=lambda: not self.articles.queries)
+        self.assertEqual(len(self.articles.queries), 1)
+        for said, count in (("Search failed: 429 Client Error", 2), ("No results.", len(asked))):
+            with self.subTest(said):
+                asked.clear()
+                with patch.object(f.FakeSearch, "search", partialmethod(slowly, refused=said)):
+                    found = self.run_with(typed=typed)
+                self.assertEqual(len(asked), count)
+                self.assertIn("wikipedia", {c.provider for c in found.candidates})
+
+    def test_a_refusal_that_asks_for_a_short_wait_is_waited_out(self):
+        from app.services.search import providers
+
+        def told(*replies):
+            waits, left = [], list(replies)
+
+            def http(provider, method, url, **fields):
+                status, headers = left.pop(0)
+                reply = requests.Response()
+                reply.status_code, reply.url = status, url
+                reply.headers.update(headers)
+                reply._content = json.dumps(
+                    {"query": {"search": [{"title": "Halden Bridge"}]}}).encode()
+                reply._content_consumed = True
+                return reply
+
+            with (patch.object(providers.WikipediaSearchProvider, "_http", http),
+                  patch.object(providers.time, "sleep", waits.append)):
+                found = providers.WikipediaSearchProvider().search("halden", 3)
+            return [r.title for r in found.results], waits, len(left)
+
+        fine, no = (200, {}), (429, {})
+        self.assertEqual(told(fine), (["Halden Bridge"], [], 0))
+        self.assertEqual(told((429, {"Retry-After": "1"}), fine), (["Halden Bridge"], [1.0], 0))
+        self.assertEqual(told(no, fine), (["Halden Bridge"], [2.0], 0))
+        # Once, and never for longer than somebody would wait, nor for any other refusal.
+        self.assertEqual(told(no, no, fine), ([], [2.0], 1))
+        for other in ((429, {"Retry-After": "600"}), (403, {"Retry-After": "1"}),
+                      (429, {"Retry-After": "Mon, 28 Dec 2026 05:00:00 GMT"})):
+            with self.subTest(other):
+                self.assertEqual(told(other, fine), ([], [], 1))
 
 
 class WhatIsTrueNow(unittest.TestCase):

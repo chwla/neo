@@ -183,6 +183,13 @@ class SearchOutcome:
     leads: list[OriginLead]
 
 
+def _failed(response: WebSearchResponse | Exception) -> bool:
+    """Whether it could not search at all, which finding nothing is not."""
+    if isinstance(response, Exception):
+        return True
+    return bool(response.error) and "no results" not in response.error.lower()
+
+
 class Retriever:
     def __init__(
         self,
@@ -304,12 +311,10 @@ class Retriever:
         responses: dict[int, list[tuple[str, WebSearchResponse | Exception]]] = {}
         looked_up: list[WebSearchResponse | Exception] = []
         if searches:
-            workers = max(1, min(len(searches), self.max_workers)) + len(lookups)
+            workers = max(1, min(len(searches), self.max_workers)) + bool(lookups)
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                asked = [
-                    pool.submit(contextvars.copy_context().run, self._look_up, action.query)
-                    for action in lookups
-                ]
+                asked = lookups and pool.submit(
+                    contextvars.copy_context().run, self._look_up_each, lookups)
                 futures = {
                     # Inside the profile that asked, as everything else about its run is.
                     pool.submit(
@@ -320,10 +325,10 @@ class Retriever:
                 }
                 for future in as_completed(futures):
                     responses[futures[future]] = future.result()
-                looked_up = [future.result() for future in asked]
+                looked_up = asked.result() if asked else []
 
         found_leads: list[OriginLead] = []
-        for action, response in zip(lookups, looked_up, strict=True):
+        for action, response in zip(lookups, looked_up, strict=False):
             self._add_articles(action, response, discovered)
         for index, (action, vertical, _limit) in enumerate(searches):
             for provider_name, response in responses.get(index, []):
@@ -333,7 +338,7 @@ class Retriever:
                     continue
                 if not response.results:
                     # A search that found nothing worked; only one that could not search failed.
-                    failed = bool(response.error) and "no results" not in response.error.lower()
+                    failed = _failed(response)
                     if failed:
                         self.provider_failures += 1
                     self._attempt(
@@ -420,6 +425,16 @@ class Retriever:
                         return [(f"{year} {entity.name}", action)]
         return []
 
+    def _look_up_each(self, lookups: list[Action]) -> list[WebSearchResponse | Exception]:
+        """One after another, as the encyclopedia asks of programs, and no more once it refuses or
+        fails: asked for six things at once, it turned every one of them away."""
+        answers: list[WebSearchResponse | Exception] = []
+        for action in lookups:
+            answers.append(answer := self._look_up(action.query))
+            if _failed(answer) or not self.has_time():
+                break
+        return answers
+
     def _look_up(self, question: str) -> WebSearchResponse | Exception:
         provider = next(p for p in self.providers if p.name == ENCYCLOPEDIA)
         with self._calls_lock:
@@ -438,7 +453,7 @@ class Retriever:
     ) -> None:
         if isinstance(response, Exception) or not response.results:
             error = str(response) if isinstance(response, Exception) else response.error or ""
-            failed = bool(error) and "no results" not in error.lower()
+            failed = _failed(response)
             self.provider_failures += failed
             status = "error" if failed else "empty"
             self._attempt(action, "web", status, ENCYCLOPEDIA, error=error if failed else None)

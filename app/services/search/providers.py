@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import json
 import re
+import time
 from abc import ABC, abstractmethod
 from base64 import urlsafe_b64decode
 from html import unescape
@@ -655,6 +656,21 @@ class SerperSearchProvider(WebSearchProvider):
         )
 
 
+#: The longest a search waits to be let in again, in seconds, and how long it waits when the
+#: refusal does not say.
+_LONGEST_WAIT = 5.0
+_USUAL_WAIT = 2.0
+
+
+def _asked_to_wait(response: requests.Response) -> float | None:
+    """Seconds to wait before asking once more, or None where asking again is no use."""
+    if response.status_code != 429:
+        return None
+    said = str(response.headers.get("Retry-After") or "").strip()
+    wait = float(said) if said.isdecimal() else None if said else _USUAL_WAIT
+    return wait if wait is not None and wait <= _LONGEST_WAIT else None
+
+
 class WikipediaSearchProvider(WebSearchProvider):
     """Wikipedia's own search API: keyless, and published for programs to call.
 
@@ -662,7 +678,9 @@ class WikipediaSearchProvider(WebSearchProvider):
     pages that block, rate-limit or degrade scripted requests on some networks,
     and when every one of them fails a question with an encyclopedic answer
     should still find one. Wikimedia asks API clients to identify themselves,
-    which the configured user agent does.
+    which the configured user agent does, and to slow down when it says so.
+    Seen live: all six lookups of a run were refused with "Too Many Requests",
+    and minutes later it answered again.
     """
 
     name = "wikipedia"
@@ -682,20 +700,11 @@ class WikipediaSearchProvider(WebSearchProvider):
         vertical: str | None = None,
     ) -> WebSearchResponse:
         try:
-            response = self._http("GET",
-                self.endpoint,
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": query,
-                    "srlimit": max(1, min(max_results, 20)),
-                    "srprop": "snippet|timestamp",
-                    "format": "json",
-                    "formatversion": 2,
-                },
-                headers={"Accept": "application/json", "User-Agent": self.user_agent},
-                timeout=self.timeout_seconds,
-            )
+            response = self._ask(query, max_results)
+            if (wait := _asked_to_wait(response)) is not None:
+                response.close()
+                time.sleep(wait)
+                response = self._ask(query, max_results)
             response.raise_for_status()
             payload = response.json()
         except requests.Timeout:
@@ -720,6 +729,22 @@ class WikipediaSearchProvider(WebSearchProvider):
         ]
         return _results_response(
             query, self.name, raw, max_results, source_label=self.source_label,
+        )
+
+    def _ask(self, query: str, max_results: int) -> requests.Response:
+        return self._http("GET",
+            self.endpoint,
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": max(1, min(max_results, 20)),
+                "srprop": "snippet|timestamp",
+                "format": "json",
+                "formatversion": 2,
+            },
+            headers={"Accept": "application/json", "User-Agent": self.user_agent},
+            timeout=self.timeout_seconds,
         )
 
 
