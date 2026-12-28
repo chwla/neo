@@ -42,22 +42,27 @@
   --neo-success: #6ee7b7;
   --neo-info: #7dd3fc;
 
-  /* -- neutral ramp, brightest to dimmest --------------------------------- */
+  /* -- neutral ramp, brightest to dimmest. Steps 1 to 14 carry text, and the
+        last of them is the dimmest that still reads at 4.5:1 on the sidebar of
+        every theme, which is the line for small text. So the lower steps sit
+        close together: what makes a caption quieter than a title is its size
+        and its spacing, not being hard to read. Step 15 is for arrows, dots and
+        edges, at 3:1. ----------------------------------------------------- */
   --neo-fg-1: color-mix(in srgb, var(--neo-ink) 100%, var(--neo-bg));  /* #fff */
   --neo-fg-2: color-mix(in srgb, var(--neo-ink) 90.6122%, var(--neo-bg));  /* #e8e8e8 */
   --neo-fg-3: color-mix(in srgb, var(--neo-ink) 86.1224%, var(--neo-bg));  /* #ddd */
   --neo-fg-4: color-mix(in srgb, var(--neo-ink) 79.1837%, var(--neo-bg));  /* #ccc */
   --neo-fg-5: color-mix(in srgb, var(--neo-ink) 74.2857%, var(--neo-bg));  /* #c0c0c0 */
   --neo-fg-6: color-mix(in srgb, var(--neo-ink) 69.7959%, var(--neo-bg));  /* #b5b5b5 */
-  --neo-fg-7: color-mix(in srgb, var(--neo-ink) 64.4898%, var(--neo-bg));  /* #a8a8a8 */
-  --neo-fg-8: color-mix(in srgb, var(--neo-ink) 58.7755%, var(--neo-bg));  /* #9a9a9a */
-  --neo-fg-9: color-mix(in srgb, var(--neo-ink) 52.2449%, var(--neo-bg));  /* #8a8a8a */
-  --neo-fg-10: color-mix(in srgb, var(--neo-ink) 44.4898%, var(--neo-bg));  /* #777 */
-  --neo-fg-11: color-mix(in srgb, var(--neo-ink) 37.551%, var(--neo-bg));  /* #666 */
-  --neo-fg-12: color-mix(in srgb, var(--neo-ink) 30.6122%, var(--neo-bg));  /* #555 */
-  --neo-fg-13: color-mix(in srgb, var(--neo-ink) 26.1224%, var(--neo-bg));  /* #4a4a4a */
-  --neo-fg-14: color-mix(in srgb, var(--neo-ink) 21.6327%, var(--neo-bg));  /* #3f3f3f */
-  --neo-fg-15: color-mix(in srgb, var(--neo-ink) 16.7347%, var(--neo-bg));  /* #333 */
+  --neo-fg-7: color-mix(in srgb, var(--neo-ink) 66%, var(--neo-bg));
+  --neo-fg-8: color-mix(in srgb, var(--neo-ink) 63%, var(--neo-bg));
+  --neo-fg-9: color-mix(in srgb, var(--neo-ink) 60.5%, var(--neo-bg));
+  --neo-fg-10: color-mix(in srgb, var(--neo-ink) 58.5%, var(--neo-bg));
+  --neo-fg-11: color-mix(in srgb, var(--neo-ink) 57%, var(--neo-bg));
+  --neo-fg-12: color-mix(in srgb, var(--neo-ink) 55.5%, var(--neo-bg));
+  --neo-fg-13: color-mix(in srgb, var(--neo-ink) 54%, var(--neo-bg));
+  --neo-fg-14: color-mix(in srgb, var(--neo-ink) 52.6%, var(--neo-bg));
+  --neo-fg-15: color-mix(in srgb, var(--neo-ink) 40%, var(--neo-bg));
 
   /* -- the names the stylesheet has always used, kept pointing at the steps
         they have always resolved to -------------------------------------- */
@@ -418,17 +423,17 @@
   --neo-fg-2: color-mix(in srgb, var(--neo-ink) 92%, var(--neo-bg));
   --neo-fg-3: color-mix(in srgb, var(--neo-ink) 86%, var(--neo-bg));
   --neo-fg-4: color-mix(in srgb, var(--neo-ink) 80%, var(--neo-bg));
-  --neo-fg-5: color-mix(in srgb, var(--neo-ink) 76%, var(--neo-bg));
-  --neo-fg-6: color-mix(in srgb, var(--neo-ink) 72%, var(--neo-bg));
-  --neo-fg-7: color-mix(in srgb, var(--neo-ink) 67%, var(--neo-bg));
-  --neo-fg-8: color-mix(in srgb, var(--neo-ink) 63%, var(--neo-bg));
-  --neo-fg-9: color-mix(in srgb, var(--neo-ink) 58%, var(--neo-bg));
-  --neo-fg-10: color-mix(in srgb, var(--neo-ink) 54%, var(--neo-bg));
-  --neo-fg-11: color-mix(in srgb, var(--neo-ink) 51%, var(--neo-bg));
-  --neo-fg-12: color-mix(in srgb, var(--neo-ink) 45%, var(--neo-bg));
-  --neo-fg-13: color-mix(in srgb, var(--neo-ink) 39%, var(--neo-bg));
-  --neo-fg-14: color-mix(in srgb, var(--neo-ink) 32%, var(--neo-bg));
-  --neo-fg-15: color-mix(in srgb, var(--neo-ink) 25%, var(--neo-bg));
+  --neo-fg-5: color-mix(in srgb, var(--neo-ink) 77%, var(--neo-bg));
+  --neo-fg-6: color-mix(in srgb, var(--neo-ink) 75%, var(--neo-bg));
+  --neo-fg-7: color-mix(in srgb, var(--neo-ink) 73%, var(--neo-bg));
+  --neo-fg-8: color-mix(in srgb, var(--neo-ink) 71%, var(--neo-bg));
+  --neo-fg-9: color-mix(in srgb, var(--neo-ink) 69%, var(--neo-bg));
+  --neo-fg-10: color-mix(in srgb, var(--neo-ink) 67%, var(--neo-bg));
+  --neo-fg-11: color-mix(in srgb, var(--neo-ink) 65.5%, var(--neo-bg));
+  --neo-fg-12: color-mix(in srgb, var(--neo-ink) 64%, var(--neo-bg));
+  --neo-fg-13: color-mix(in srgb, var(--neo-ink) 62.5%, var(--neo-bg));
+  --neo-fg-14: color-mix(in srgb, var(--neo-ink) 61%, var(--neo-bg));
+  --neo-fg-15: color-mix(in srgb, var(--neo-ink) 49%, var(--neo-bg));
 }
 
 /* Every theme but Phosphor (which keeps its original hand-tuned steps) takes
