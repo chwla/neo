@@ -837,6 +837,13 @@ class QuotedWithWhatItIs(unittest.TestCase):
 
         self.assertEqual(named("The highest point is 330 m up."), ["e1"])
         self.assertEqual(named("The highest point of Osten is 330 m up."), [])
+        # Seen live: "Takahiro Miura would later take over as CEO", on Nintendo's page, is of
+        # another company, and was told as Nintendo's.
+        for other in ("[ 27 ] [ 28 ] Ada Merrow would later take over in 2018.",
+                      "The Selva Bridge is 330 m long.", "J. Merrow took over in 2018."):
+            with self.subTest(other):
+                self.assertEqual(named(other), [])
+        self.assertEqual(named("[ 27 ] Swiss builders took over in 2018."), ["e1"])
         target.subject_ids = ["e2"]
         self.assertEqual(named("The highest point is 330 m up."), [])
 

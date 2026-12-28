@@ -1368,6 +1368,9 @@ def _of_which_edition(
     return "" if which <= said else title
 
 
+_OPENS_WITH_A_NAME = re.compile(r"\W*(?:The\s+)?[A-Z][\w'\u2019.-]*\s+[A-Z][\w'\u2019-]+")
+
+
 def _named_by_the_title(
     plan: ResearchPlan, question: EvidenceTarget, source: ResearchSource, excerpt: str
 ) -> list[str]:
@@ -1376,8 +1379,12 @@ def _named_by_the_title(
     Seen live: "The highest reliably reported running speed is 104 km/h", from "Cheetah", became a
     finding on cheetahs that was refused, for its quote does not name them. 59 of 391 saved
     reports lost one that way. It is filed under the title's subject, and stays an inference:
-    checked by the model, and never more than partly supported.
+    checked by the model, and never more than partly supported. A sentence that opens with a full
+    name is about that one: "Takahiro Miura would later take over as CEO", on Nintendo's page, is
+    of another company told of just before, and became "took over as CEO of Nintendo".
     """
+    if _OPENS_WITH_A_NAME.match(re.sub(r"\[[^\]]*\]", " ", excerpt)):
+        return []
     title = compact(TITLE_REST.sub("", source.title))
     asked = _asked_entities(plan, question)
     own = [
