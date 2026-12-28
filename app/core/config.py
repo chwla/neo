@@ -354,7 +354,8 @@ class Settings(BaseSettings):
     )
     #: Try Wikipedia's search API after every configured provider has failed.
     #: It needs no key and is published for programs, so it still answers on
-    #: networks that block or degrade the scraped general web providers.
+    #: networks that block or degrade the scraped general web providers. It is
+    #: also asked beside Neo's own searches when a question is for a single fact.
     web_search_wikipedia_fallback: bool = Field(
         default=True,
         validation_alias=AliasChoices(

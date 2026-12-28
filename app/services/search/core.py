@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import re
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from urllib.parse import urlparse
 
@@ -520,9 +522,15 @@ def _comprehensive_web_search(
     last_provider = "disabled"
     last_raw_results: list[SearchResult] = []
     last_ranked_results: list[SearchResult] = []
-    providers = _skip_unreachable(
-        list(ProviderRegistry(source_label=source_label, query_guard=guard).chain()),
-        provider_attempts,
+    chain = list(ProviderRegistry(source_label=source_label, query_guard=guard).chain())
+    providers = _skip_unreachable(chain, provider_attempts)
+    encyclopedia = (
+        _ask_encyclopedia(chain, providers, rewritten_query)
+        if max_pages > 0
+        and answer_mode == "fact_lookup"
+        and time_filter not in {"day", "week"}
+        and not release_query
+        else None
     )
     retry_scheduled = False
     attempt_counts: dict[str, int] = {}
@@ -667,6 +675,14 @@ def _comprehensive_web_search(
         elif plan.secondary_query:
             queries.append({"query": guard.shown(plan.secondary_query), "skipped": why})
         ranked_results = relevant[:max_results]
+        article = None
+        if encyclopedia is not None and relevant:
+            article, asked = _encyclopedia_article(encyclopedia, profile, deadline)
+            if article is not None and article.url not in {item.url for item in relevant}:
+                raw_results.append(article)
+                ranked_results = [*ranked_results, article]
+                asked.update({"added": 1, "added_urls": [article.url]})
+            queries.append({"query": rewritten_query, **asked})
         last_ranked_results = ranked_results
         if not ranked_results:
             attempted[provider.name] = f"unusable ({len(search.results)} raw results)"
@@ -699,6 +715,7 @@ def _comprehensive_web_search(
             candidates=relevant,
             time_sensitive=bool(profile.requires_freshness),
             reserved=reserved,
+            also_read=article,
             retry_search=lambda title, provider=provider: provider.search(
                 title, _CANDIDATE_POOL, None
             ),
@@ -918,6 +935,76 @@ def _mark_unreachable(provider_name: str) -> None:
         _UNREACHABLE_UNTIL[provider_name] = time.monotonic() + _UNREACHABLE_COOLDOWN_SECONDS
 
 
+#: The searches Neo does by itself, with no key and no address of the person's own. Wikipedia is
+#: asked beside these only: a search service somebody chose stays the one given their words.
+_OWN_PROVIDERS = frozenset({"searxng", "duckduckgo", "bing_html"})
+#: Wikipedia's results looked at, best first, for an article about what was asked.
+_ENCYCLOPEDIA_RESULTS = 5
+#: How long a finished web search waits for Wikipedia, which was asked at the same moment.
+_ENCYCLOPEDIA_GRACE_SECONDS = 1.0
+
+
+def _ask_encyclopedia(
+    chain: list[WebSearchProvider], usable: list[WebSearchProvider], query: str
+) -> Future[WebSearchResponse] | None:
+    """Wikipedia's own search, started beside the web search, or ``None`` when it is not asked.
+
+    What the web returns for a plain fact is often pages that share its words and never state
+    it. Only a question for a single fact is asked: for advice, shopping or a how-to its
+    articles are about something else. It is the chain's own last resort, so turning that off,
+    or a recent refusal, turns this off too.
+    """
+
+    if not chain or chain[0].name not in _OWN_PROVIDERS:
+        return None
+    provider = next((item for item in usable if item.name == "wikipedia"), None)
+    if provider is None:
+        return None
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="encyclopedia")
+    try:
+        return executor.submit(
+            contextvars.copy_context().run, provider.search, query, _ENCYCLOPEDIA_RESULTS
+        )
+    finally:
+        # The one search ends by its own timeout; nothing waits for it here.
+        executor.shutdown(wait=False)
+
+
+def _encyclopedia_article(
+    search: Future[WebSearchResponse], profile: QueryRelevanceProfile, deadline: float | None
+) -> tuple[SearchResult | None, dict[str, object]]:
+    """The first article Wikipedia's search offers that is about the question, and a trace.
+
+    Its own order decides: it ranks articles by what they are about, where the relevance
+    score only counts shared words. Relevance still decides which may be read at all.
+    """
+
+    started = time.perf_counter()
+    grace = _ENCYCLOPEDIA_GRACE_SECONDS
+    if deadline is not None:
+        grace = max(0.0, min(grace, deadline - time.monotonic()))
+    trace: dict[str, object] = {"provider": "wikipedia", "results": 0, "relevant": 0, "added": 0}
+    article = None
+    try:
+        response = search.result(timeout=grace)
+        if response.error:
+            trace["error"] = response.error
+            if not _retryable_provider_error(response.error):
+                _mark_unreachable("wikipedia")
+        else:
+            kept = {item.url: item for item in rank_results(profile, response.results)}
+            article = next(
+                (kept[item.url] for item in response.results if item.url in kept), None
+            )
+            trace.update({"results": len(response.results), "relevant": len(kept)})
+    except TimeoutError:
+        trace["skipped"] = "no_time"
+    except Exception as exc:
+        trace["error"] = str(exc)
+    trace["ms"] = int((time.perf_counter() - started) * 1000)
+    return article, trace
+
+
 def _skip_unreachable(
     providers: list[WebSearchProvider], provider_attempts: list[dict[str, object]]
 ) -> list[WebSearchProvider]:
@@ -981,6 +1068,7 @@ def _build_verified_search_result(
     candidates: list[SearchResult] | None = None,
     time_sensitive: bool = False,
     reserved: list[str] | None = None,
+    also_read: SearchResult | None = None,
     retry_search=None,
     selection_label: Label | None = None,
 ) -> ComprehensiveSearchResult:
@@ -990,14 +1078,19 @@ def _build_verified_search_result(
     list the caller reports); pages are read in an order that keeps near-duplicate titles
     from all coming first, and a page that cannot be used is replaced from the next
     candidates. ``reserved`` results (the best result of a second query) are read within
-    the first ``max_pages``. ``retry_search`` runs the one readable-copy search, when the
-    best match could not be opened. What happened to each candidate is recorded in
-    ``debug["fetch_outcomes"]``.
+    the first ``max_pages``. ``also_read`` is one more result, read beside those unless it is
+    among them, so it takes no other page's place. ``retry_search`` runs the one
+    readable-copy search, when the best match could not be opened. What happened to each
+    candidate is recorded in ``debug["fetch_outcomes"]``.
     """
 
     order = _with_reserved_slots(
         diversify_by_title(candidates or ranked_results), reserved or [], max_pages
     )
+    if also_read is not None and also_read.url not in {item.url for item in order[:max_pages]}:
+        order = [item for item in order if item.url != also_read.url]
+        order.insert(max_pages, also_read)
+        max_pages += 1
     read_started = time.perf_counter()
     outcomes, usable_pages = read_candidates(
         order, profile, answer_mode, max_pages=max_pages, deadline=deadline,

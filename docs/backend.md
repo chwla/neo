@@ -327,7 +327,10 @@ Files: `services/search/` (current), `services/web_search/` (audit/store/planner
 - **Providers** (`search/providers.py`): `searxng` (embedded in-process; `searxng_embedded.py`
   imports `searx.webapp` as a WSGI app, nothing binds a port), `external_searxng`, `tavily`,
   `brave`, `serper`, `duckduckgo`, `bing_html`, with an ordered **fallback chain**, per-provider
-  cooldown after failures, and an optional Wikipedia last resort.
+  cooldown after failures, and an optional Wikipedia last resort. For a question about a single
+  fact, Wikipedia is also asked beside Neo's own searches (`searxng`, `duckduckgo`, `bing_html`)
+  and its first article on the subject is read as one more page. A search service you chose
+  yourself is never supplemented. `WEB_SEARCH_WIKIPEDIA_FALLBACK=false` turns both off.
 - **Pipeline:** query planning (`query_planner`) -> search -> relevance ranking (`ranking`) ->
   page fetch (`web_fetch`, with SSRF/DNS-rebinding protection in `tools/security.py`) ->
   content extraction (`content`) -> evidence assembly -> answer with validated citations
