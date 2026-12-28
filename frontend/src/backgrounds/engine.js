@@ -104,6 +104,14 @@ const BLOOM_BLUR = 1;
 //: may be running on the same graphics chip, and the reply matters more.
 const BUSY_FPS = 30;
 
+//: How a field settles while a reply is written (performance.js, `fieldRests`):
+//: it keeps moving long enough to answer the message that was sent, slows to a
+//: stop, and picks up speed again when the reply is done. Slowing rather than
+//: stopping, because a field that freezes mid-stroke reads as a page that hung.
+const REST_AFTER_S = 0.9;
+const SETTLE_S = 1.1;
+const WAKE_S = 0.9;
+
 /**
  * A WebGL context for the marks canvas, and whether it is a real one.
  *
@@ -183,6 +191,12 @@ export function createEngine(canvas, host, options) {
   const onFrameInterval = typeof options.onFrameInterval === "function" ? options.onFrameInterval : null;
 
   const wantsStillness = () => Boolean(motionQuery && motionQuery.matches) || tierIsLight() || softwareGl;
+
+  const isResting = typeof options.isResting === "function" ? options.isResting : () => false;
+  //: 1 at full speed, 0 at rest; `restingFor` is how long rest has been asked for.
+  let pace = 1;
+  let restingFor = 0;
+  const atRest = () => pace === 0 && isResting();
 
   const isBusy = typeof options.isBusy === "function" ? options.isBusy : () => false;
   const frameRate = () => Math.min(budget.fps, effect.fps || 60, shaded && isBusy() ? BUSY_FPS : 60);
@@ -303,7 +317,12 @@ export function createEngine(canvas, host, options) {
       sizeCanvas();
       resizePending = false;
     }
-    const dt = Math.min(since, MAX_FRAME_MS) / 1000;
+    const passed = Math.min(since, MAX_FRAME_MS) / 1000;
+    restingFor = isResting() ? restingFor + passed : 0;
+    if (restingFor > REST_AFTER_S) pace = Math.max(0, pace - passed / SETTLE_S);
+    else if (!restingFor) pace = Math.min(1, pace + passed / WAKE_S);
+    //: Eased at both ends, so neither the stop nor the start is a jerk.
+    const dt = passed * pace * pace * (3 - 2 * pace);
     lastMs = now;
     elapsed += dt;
     const started = performance.now();
@@ -313,6 +332,9 @@ export function createEngine(canvas, host, options) {
       nextPaintMs = now + 1000 / frameRate();
     }
     if (instance.failed?.()) giveUp();
+    //: At rest the loop ends, not only the motion: a loop with nothing to draw
+    //: still wakes the page for every refresh of the screen.
+    else if (atRest()) stop();
   }
 
   function stop() {
@@ -347,11 +369,11 @@ export function createEngine(canvas, host, options) {
 
   function start() {
     if (running || destroyed || !instance || !width || !height) return;
-    if (wantsStillness()) {
+    if (wantsStillness() || atRest()) {
       paintStill();
       return;
     }
-    //: A hidden tab and nothing else. Anything open in the interface -- a dialog,
+    //: A hidden tab, or a reply being written. Anything open in the interface -- a dialog,
     //: a popover, a menu -- leaves this running: the field is the feature, and a
     //: field that stops because somebody opened a menu is a broken one.
     if (typeof document !== "undefined" && document.hidden) return;
@@ -463,7 +485,7 @@ export function createEngine(canvas, host, options) {
   const themeObserver = new MutationObserver(() => {
     palette = readPalette();
     if (instance) instance.retint(palette);
-    if (wantsStillness()) paintStill();
+    if (wantsStillness() || atRest()) paintStill();
   });
   themeObserver.observe(document.documentElement, {
     attributes: true,
@@ -483,6 +505,9 @@ export function createEngine(canvas, host, options) {
   if (motionQuery) motionQuery.addEventListener("change", onMotionPreferenceChange);
   const unsubscribeTier =
     typeof options.subscribeTier === "function" ? options.subscribeTier(onMotionPreferenceChange) : null;
+  //: Only the end of a rest needs telling: the loop sees the start of one by itself.
+  const unsubscribeResting =
+    typeof options.subscribeResting === "function" ? options.subscribeResting(() => { if (!isResting()) start(); }) : null;
 
   measure();
 
@@ -504,6 +529,7 @@ export function createEngine(canvas, host, options) {
       document.removeEventListener("visibilitychange", onVisibility);
       if (motionQuery) motionQuery.removeEventListener("change", onMotionPreferenceChange);
       unsubscribeTier?.();
+      unsubscribeResting?.();
       if (shaded) {
         canvas.removeEventListener?.("webglcontextlost", onContextLost);
         canvas.removeEventListener?.("webglcontextrestored", onContextRestored);

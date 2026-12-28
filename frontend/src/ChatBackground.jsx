@@ -33,7 +33,9 @@ import { effectById } from "./backgrounds/effects.js";
 import { intensityById } from "./backgrounds/index.js";
 import { createEngine } from "./backgrounds/engine.js";
 import { subscribeFieldPulse } from "./fieldPulse.js";
-import { isGenerating, noteFrameInterval, renderTier, subscribeRenderTier } from "./performance.js";
+import {
+  fieldRests, isGenerating, noteFrameInterval, renderTier, subscribeFieldRests, subscribeRenderTier,
+} from "./performance.js";
 
 const isLight = () => renderTier() === "light";
 
@@ -59,6 +61,8 @@ function ChatBackground({ background, intensity, calm = false }) {
       subscribeTier: subscribeRenderTier,
       onFrameInterval: noteFrameInterval,
       isBusy: isGenerating,
+      isResting: fieldRests,
+      subscribeResting: subscribeFieldRests,
       onUnsupported: () => setRefused(effect.id),
     });
     const unsubscribe = subscribeFieldPulse(() => engine.pulse());

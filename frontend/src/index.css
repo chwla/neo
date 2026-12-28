@@ -6432,8 +6432,9 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
 .neo-chat-message.user.is-arriving .message-stack { transform-origin: 100% 100%; animation: neo-land .34s var(--ease-land); }
 .neo-chat-message.assistant.is-arriving .message-stack { transform-origin: 0 0; animation: neo-open .3s var(--ease-out); }
 
-/* A line of light crossing the top of the reply for as long as Neo is working.
-   A child that slides inside a clipped strip, so it costs one small layer. */
+/* A line of light crossing the top of a reply as it begins: twice, then gone.
+   Not for as long as Neo is working: the background rests while a reply is written
+   (performance.js), and nothing else should keep the window redrawing meanwhile. */
 @keyframes neo-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 .pending-message-bubble::before {
   content: "";
@@ -6451,7 +6452,7 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
   width: 40%;
   height: 2px;
   background: linear-gradient(90deg, transparent, var(--neo-accent), transparent);
-  animation: neo-sweep 1.7s cubic-bezier(.45, .05, .55, .95) infinite;
+  animation: neo-sweep 1.7s cubic-bezier(.45, .05, .55, .95) 2 forwards;
 }
 .pending-message-bubble { overflow: hidden; }
 

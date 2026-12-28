@@ -32,6 +32,7 @@ const MAX_INTERVAL_MS = 150;
 const PRIOR_MAX_THREADS = 4;
 
 const listeners = new Set();
+const restListeners = new Set();
 let mode = "auto";
 let measuredLight = readMeasured();
 let generating = false;
@@ -111,6 +112,7 @@ export function renderStatus() {
 export function setPerformanceMode(next) {
   mode = next === "light" || next === "full" ? next : "auto";
   recompute();
+  for (const listener of [...restListeners]) listener();
 }
 
 export function subscribeRenderTier(listener) {
@@ -120,11 +122,30 @@ export function subscribeRenderTier(listener) {
 
 /** True while any reply is being written: optional downloads wait for it. */
 export function setGenerating(value) {
+  if (generating === Boolean(value)) return;
   generating = Boolean(value);
+  for (const listener of [...restListeners]) listener();
 }
 
 export function isGenerating() {
   return generating;
+}
+
+/**
+ * Whether the background should hold still for the reply being written.
+ *
+ * Anything that moves makes the graphics chip redraw the window, and a model on
+ * this computer writes on the same chip. Measured on a MacBook M5, a moving
+ * background took up to a fifth of the writing speed and a still one took none.
+ * Full keeps it moving.
+ */
+export function fieldRests() {
+  return generating && mode !== "full";
+}
+
+export function subscribeFieldRests(listener) {
+  restListeners.add(listener);
+  return () => restListeners.delete(listener);
 }
 
 /**

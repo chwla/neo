@@ -411,9 +411,12 @@ On Light:
 - The background shows one still frame, the glass panels become plain ones, and panel code
   is fetched when you open a panel rather than in idle time.
 
-Aurora, Black hole, Galaxy, Moonlit sea and Silk are drawn by the graphics chip. They drop to
-half their frame rate while a reply is being written, since the model may be running on the same
-chip. A browser that draws graphics on the processor shows one still frame of them, and a browser
+While a reply is being written, the background settles within about two seconds and moves again
+when the reply is done. A model on this computer often runs on the same graphics chip that draws the
+page, and writes faster when nothing moves. Choose Full to keep the background moving.
+
+Aurora, Black hole, Galaxy, Moonlit sea and Silk are drawn by the graphics chip. On Full they drop to
+half their frame rate while a reply is being written. A browser that draws graphics on the processor shows one still frame of them, and a browser
 without WebGL shows Gradient in their place.
 
 Whatever the tier, on any local model running on the CPU:
