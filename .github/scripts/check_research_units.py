@@ -783,6 +783,73 @@ class ResultsWorthOpening(unittest.TestCase):
         self.assertEqual(self.opened(self.JUNK, lead_id="l1"), [self.JUNK[0]])
 
 
+class AskedInWholeQuestions(unittest.TestCase):
+    """Seen live: "why do cats purr" was searched for in keywords only, ten papers were read, and
+    the encyclopedia's own article "Purr", its first answer to the question as typed, was not."""
+
+    def run_with(self, scenario=f.EIFFEL, encyclopedia=None, **more):
+        class Encyclopedia(f.FakeSearch):
+            name = "wikipedia"
+
+        self.other = f.FakeSearch(scenario)
+        self.articles = Encyclopedia(scenario, **(encyclopedia or {}))
+        from app.services.research.retrieval import Retriever
+        from app.services.research.types import Action, ResearchTrace
+
+        self.trace = ResearchTrace(run_id="r", query="q", depth="quick", started_at="")
+        plan = plan_for(scenario)
+        plan.query = more.get("typed", plan.query)
+        retriever = Retriever(
+            plan=plan, max_searches=20, max_reads=1, fetcher=None, trace=self.trace, cache=None,
+            providers=[self.other, self.articles] if more.get("has", True) else [self.other],
+            clock=lambda: 0.0, has_time=lambda: True)
+        self.plan, self.retriever = plan, retriever
+        return retriever.run_actions([Action.model_validate({
+            "id": "a1", "target_id": plan.targets[0].id, "step": more.get("step", 1),
+            "intent": "direct_answer", "need": "insufficient", "subject_ids": ["e1"],
+            "query": "Eiffel Tower completion chronology"})], {})
+
+    def test_the_question_as_typed_and_as_planned(self):
+        found = self.run_with(typed="When was that tower in Paris finished?")
+        asked = [query for query, _ in self.articles.queries]
+        self.assertEqual(asked[:2], [self.plan.query, self.plan.targets[0].text])
+        self.assertNotIn(self.plan.query, [query for query, _ in self.other.queries])
+        self.assertIn("wikipedia", {c.provider for c in found.candidates})
+        self.assertIn(("wikipedia", self.plan.query),
+                      [(a.provider, a.query) for a in self.trace.search_attempts])
+
+    def test_what_only_the_question_as_typed_finds_is_read(self):
+        typed = "When was that tower in Paris finished?"
+        whole = f.FakeSearch.search
+
+        def only_typed(fake, query, *rest):
+            if query == typed:
+                return whole(fake, "Eiffel Tower", *rest)
+            return whole(fake, "", *rest)
+
+        with patch.object(f.FakeSearch, "search", only_typed):
+            self.assertTrue(self.run_with(typed=typed).candidates)
+
+    def test_the_same_words_are_asked_once(self):
+        self.run_with(typed=plan_for(f.EIFFEL).targets[0].text)
+        self.assertEqual([q for q, _ in self.articles.queries].count(self.plan.query), 1)
+
+    def test_a_brief_is_not_sent_as_it_was_typed(self):
+        self.run_with(typed="My mother, who is 81, asked me about her trip. " * 6)
+        self.assertFalse([q for q, _ in self.articles.queries if "mother" in q])
+
+    def test_only_as_a_run_starts_and_only_where_it_is_a_provider(self):
+        self.run_with(step=2)
+        self.assertNotIn(self.plan.query, [query for query, _ in self.articles.queries])
+        self.run_with(has=False)
+        self.assertEqual(self.articles.queries, [])
+
+    def test_when_it_does_not_answer_the_searches_still_count(self):
+        found = self.run_with(encyclopedia={"down": True})
+        self.assertTrue(found.candidates)
+        self.assertFalse(self.retriever.search_unavailable)
+
+
 class SourceStanding(unittest.TestCase):
     """Ownership is decided conservatively from signals, never from a name alone."""
 

@@ -60,6 +60,12 @@ from app.services.search.types import FetchedPage, WebSearchResponse
 
 QUERY_DUPLICATE_THRESHOLD = 0.8
 RESULTS_PER_SEARCH = 8
+#: The encyclopedia is asked in whole questions at the start of a run: how many, how many
+#: articles are kept of each, and the longest question that is a question and not a brief.
+ENCYCLOPEDIA = "wikipedia"
+LOOKUPS_PER_RUN = 4
+ARTICLES_PER_LOOKUP = 3
+LOOKUP_CHARS = 160
 #: Pages a site whose readability is unknown may have in one fetch wave.
 _PROBES_PER_SITE = 1
 #: Account and app screens, recognised by the first path segment or the query string only, so
@@ -208,6 +214,7 @@ class Retriever:
         self.fetches_used = 0
         self.provider_calls = 0
         self.provider_failures = 0
+        self.lookups = 0
         self._calls_lock = threading.Lock()
         self._executed: list[tuple[set[str], str]] = []
         self._source_counter = 0
@@ -284,11 +291,17 @@ class Retriever:
                 # Nothing unread is left from the same query, so ask it for deeper results.
                 searches.append((action, vertical, RESULTS_PER_SEARCH * (2 if repeat else 1)))
 
+        lookups = self._lookups([action for action, _vertical, _limit in searches])
         # Searches wait on the network, so they run together; merging stays in action order.
         responses: dict[int, list[tuple[str, WebSearchResponse | Exception]]] = {}
+        looked_up: list[WebSearchResponse | Exception] = []
         if searches:
-            workers = max(1, min(len(searches), self.max_workers))
+            workers = max(1, min(len(searches), self.max_workers)) + len(lookups)
             with ThreadPoolExecutor(max_workers=workers) as pool:
+                asked = [
+                    pool.submit(contextvars.copy_context().run, self._look_up, action.query)
+                    for action in lookups
+                ]
                 futures = {
                     # Inside the profile that asked, as everything else about its run is.
                     pool.submit(
@@ -299,8 +312,11 @@ class Retriever:
                 }
                 for future in as_completed(futures):
                     responses[futures[future]] = future.result()
+                looked_up = [future.result() for future in asked]
 
         found_leads: list[OriginLead] = []
+        for action, response in zip(lookups, looked_up, strict=True):
+            self._add_articles(action, response, discovered)
         for index, (action, vertical, _limit) in enumerate(searches):
             for provider_name, response in responses.get(index, []):
                 if isinstance(response, Exception):
@@ -343,6 +359,78 @@ class Retriever:
                 discovered.setdefault(candidate.canonical_url, candidate)
         return SearchOutcome(list(discovered.values()), found_leads)
 
+    def _lookups(self, actions: list[Action]) -> list[Action]:
+        """What to ask the encyclopedia as a run starts: the question as it was typed, then each
+        of its parts as the plan words it.
+
+        Seen live: "why do cats purr" was searched for as "cat purring physical production
+        mechanism Felis catus", ten papers were read, and the article "Purr" never was. The
+        encyclopedia's search answers whole questions far better than strings of keywords, and
+        as the last of the providers it was asked only where the others had found too little.
+        """
+        if not any(provider.name == ENCYCLOPEDIA for provider in self.providers):
+            return []
+        lookups: list[Action] = []
+        asked: list[set[str]] = []
+        for typed in (True, False):
+            for action in actions:
+                target = self.plan.target(action.target_id)
+                if action.step != 1 or action.intent != Intent.DIRECT_ANSWER or target is None:
+                    continue
+                text = normalize_ws(self.plan.query if typed else target.text)
+                wanted = token_set(text)
+                if not wanted or len(text) > LOOKUP_CHARS:
+                    continue
+                if all(jaccard(wanted, other) < QUERY_DUPLICATE_THRESHOLD for other in asked):
+                    asked.append(wanted)
+                    lookups.append(action.model_copy(update={"query": text}))
+        return lookups[:LOOKUPS_PER_RUN]
+
+    def _look_up(self, question: str) -> WebSearchResponse | Exception:
+        provider = next(p for p in self.providers if p.name == ENCYCLOPEDIA)
+        with self._calls_lock:
+            self.provider_calls += 1
+            self.lookups += 1
+        try:
+            return self._for_this_run(provider).search(question, ARTICLES_PER_LOOKUP)
+        except Exception as exc:  # the searches beside it still count
+            return exc
+
+    def _add_articles(
+        self,
+        action: Action,
+        response: WebSearchResponse | Exception,
+        discovered: dict[str, Candidate],
+    ) -> None:
+        if isinstance(response, Exception) or not response.results:
+            error = str(response) if isinstance(response, Exception) else response.error or ""
+            failed = bool(error) and "no results" not in error.lower()
+            self.provider_failures += failed
+            status = "error" if failed else "empty"
+            self._attempt(action, "web", status, ENCYCLOPEDIA, error=error if failed else None)
+            return
+        utility = self.result_utility(response.results, action)
+        self._attempt(
+            action,
+            "web",
+            "useful" if utility.relevant else "weak",
+            ENCYCLOPEDIA,
+            result_count=len(response.results),
+            utility=utility,
+        )
+        for result in response.results:
+            candidate = self._remember(result, action, ENCYCLOPEDIA)
+            if candidate is not None and candidate.canonical_url not in self.fetched_urls:
+                discovered[candidate.canonical_url] = candidate
+
+    def _for_this_run(self, provider: SearchProvider) -> SearchProvider:
+        """Dependency instances can be shared across concurrent runs. A per-call copy keeps one
+        run's authorization out of another."""
+        if isinstance(provider, WebSearchProvider):
+            provider = copy.copy(provider)
+            provider.source_label = self.source_label
+        return provider
+
     def _recall(self, action: Action) -> list[Candidate]:
         """Results already seen that suit this action and have not been read yet.
 
@@ -377,15 +465,11 @@ class Retriever:
                 continue
             # Searches run in parallel threads; the count is shared between them.
             with self._calls_lock:
-                if self.provider_calls >= self.max_searches * 2:
+                if self.provider_calls - self.lookups >= self.max_searches * 2:
                     break
                 self.provider_calls += 1
             try:
-                # Dependency instances can be shared across concurrent runs. A
-                # per-call copy keeps one run's authorization out of another.
-                if isinstance(provider, WebSearchProvider):
-                    provider = copy.copy(provider)
-                    provider.source_label = self.source_label
+                provider = self._for_this_run(provider)
                 if vertical == "web":
                     response = provider.search(action.query, limit, action.time_filter)
                 else:
