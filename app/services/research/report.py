@@ -34,6 +34,7 @@ from app.services.research.textutil import (
     names_entity,
     normalize_ws,
     scope_tokens,
+    split_sentences,
     stem,
     stem_set,
     token_set,
@@ -1715,7 +1716,7 @@ def _parts_left_out(
     chosen = {
         ref
         for sentence in proposed
-        for part in re.split(r"(?<=[.!?])\s+(?!\{)", sentence)
+        for part in _prose_sentences(sentence)
         if not _FOUND_NOTHING.search(part)
         for ref in _CLAIM_REF.findall(part)
     }
@@ -1788,9 +1789,7 @@ def _summary_prose(
         return []
     before = len(context.sentences)
     kept = enforce_claim_references(output.sentences, claims, context, context.prose_claim_ids)
-    proposed = sum(
-        len(re.split(r"(?<=[.!?])\s+", normalize_ws(sentence))) for sentence in output.sentences
-    )
+    proposed = sum(len(_prose_sentences(sentence)) for sentence in output.sentences)
     # Prose with most of its sentences withheld reads as fragments; the deterministic
     # claim summary is clearer than a paragraph with holes in it.
     if len(kept) >= max(1, (proposed + 1) // 2):
@@ -2046,6 +2045,21 @@ def _detail_sections(context: ReportContext) -> list[str]:
     return lines[:-1]
 
 
+def _prose_sentences(text: str) -> list[str]:
+    """The sentences of a writer's prose, each with the references that follow its full stop.
+
+    Seen live: "with the first U.S. patent granted to him in 1876" was cut after "U.S.", the
+    half naming the inventor had no reference and went, and the opening began "patent granted".
+    """
+    return split_sentences(
+        re.sub(
+            rf"([.!?])\s*({_CLAIM_REF_RUN})",
+            lambda m: f" {m.group(2).strip()}{m.group(1)}",
+            normalize_ws(text),
+        )
+    )
+
+
 def enforce_claim_references(
     sentences: list[str],
     claims: dict[str, Claim],
@@ -2062,11 +2076,7 @@ def enforce_claim_references(
     subject = ""
     withheld = False
     for raw in sentences:
-        text = normalize_ws(raw)
-        text = re.sub(
-            rf"([.!?])\s*({_CLAIM_REF_RUN})", lambda m: f" {m.group(2).strip()}{m.group(1)}", text
-        )
-        for sentence in re.split(r"(?<=[.!?])\s+", text):
+        for sentence in _prose_sentences(raw):
             after_a_gap, withheld = withheld, True
             refs = _CLAIM_REF.findall(sentence)
             if not refs or any(ref not in claims for ref in refs):

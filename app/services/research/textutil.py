@@ -65,11 +65,11 @@ _SENTENCE_END = re.compile(r"(?<=[.!?\u3002\uff01\uff1f])\s+")
 _SHORTENED = re.compile(
     r"(?:^|[\s(\[,.])(?:[^\W\d_]|St|Dr|Mrs?|Ms|Prof|vs|ca|cf|[Ff]igs?|spp?|approx|e\.g|i\.e)\.$"
 )
-#: Words no name and no unit begins with, so the full stop before one did end a sentence.
+#: Words no name and no unit begins with, so the full stop before one did end a sentence. In
+#: small letters they go on with it: "in the U.S. and Canada".
 _BEGINS = re.compile(
-    r"(?:the|an?|it|its|this|these|those|in|on|at|for|from|he|she|they|we|there|but|and|however|"
-    r"as|if|when|while|after|by|to|with|some|many|most|all|no|one)\b",
-    re.IGNORECASE,
+    r"(?:The|An?|Its?|This|These|Those|In|On|At|For|From|He|She|They|We|There|But|And|However|"
+    r"As|If|When|While|After|By|To|With|Some|Many|Most|All|No|One)\b"
 )
 
 

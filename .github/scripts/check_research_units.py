@@ -241,6 +241,8 @@ class WholeSentences(unittest.TestCase):
             "Bread spoils (see the review by Smith et al. 2020) within days.",
             "Oats ( Avena spp. ) are a cereal.",
             "A grant from the U.S. National Science Foundation paid for it.",
+            "It is sold in the U.S. and Canada.",
+            "He moved from the U.S. to Osten.",
         ):
             with self.subTest(text):
                 self.assertEqual(split_sentences(text), [text])
@@ -250,6 +252,7 @@ class WholeSentences(unittest.TestCase):
             ("It boils at 100 °C.", "Salt raises that."),
             ("Oranges hold vitamin C.", "It is lost when they are cooked."),
             ("Rents are higher in the U.S.", "However, wages are too."),
+            ("Rents are higher in the U.S.", "And wages are too."),
             ("It rained.", "Snow fell (in the north)."),
             ("It rained (heavily.", "Snow fell later."),
             ("It rained (heavily.", "Snow fell later (in the north)."),
@@ -2276,6 +2279,18 @@ class WhatTheWriterMaySay(unittest.TestCase):
                         "No evidence settles exactly which nationality they shared {c1}."):
             with self.subTest(nothing):
                 self.assertNotIn("were born in Osten", ask(nothing))
+
+    def test_a_shortened_word_does_not_cut_the_opening(self):
+        # Seen live: "Bell is recognized as the inventor, with the first U.S. patent granted to
+        # him in 1876" was given as "patent granted to him in 1876".
+        for told, kept in (
+            ("Any irritant invading the cable of St. Halden Bridge leads to sway {c0}.",
+             "Any irritant invading the cable of St. Halden Bridge leads to sway. [1]"),
+            ("Any irritant invading a U.S. cable leads the Halden Bridge to sway. {c0}",
+             "Any irritant invading a U.S. cable leads the Halden Bridge to sway. [1]"),
+        ):
+            with self.subTest(told):
+                self.assertIn(kept, self.opening(told))
 
     def test_no_sentence_points_at_one_that_was_withheld(self):
         # Seen live: an opening began "This thermal energy is converted", and never said which.

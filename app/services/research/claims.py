@@ -18,6 +18,7 @@ from app.services.research.textutil import (
     compact,
     jaccard,
     normalize_ws,
+    split_sentences,
     stem_set,
     token_set,
 )
@@ -231,7 +232,7 @@ def _readable(text: str) -> str:
     """An excerpt as a finding: footnote markers and asides out, whole sentences, never cut
     mid-word."""
     text = normalize_ws(_FOOTNOTE.sub("", text or ""))
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text) if s and not _ASIDE.match(s)]
+    sentences = [s for s in split_sentences(text) if not _ASIDE.match(s)]
     text = " ".join(sentences)
     if len(text) <= EXTRACTIVE_CHARS:
         return text
