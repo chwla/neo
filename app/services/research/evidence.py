@@ -211,6 +211,72 @@ def _facts_row(text: str) -> str:
     return f"{cells[0].rstrip(':')}{' ' if figure else ': '}{cells[1]}"
 
 
+def _table_row(chunk: Chunk, pool: EvidencePool, cited: list[str]) -> str:
+    """ "Antarctic Desert: Rank 1, Area (km\u00b2) 14,200,000" for a table's row, else nothing.
+
+    Seen live: "1 | Antarctic Desert (Antarctica) | 14,200,000 | 5,482,651" was found, and dropped
+    for not saying what its figures are. The table's first line does, here or in a passage of the
+    same section before this one. A cell that spans several rows or columns shifts the others, so
+    every line from there to here must have as many: else "Floors 392.5" is said of a tower.
+    """
+    if len(cited) != 1 or (row := _cells(cited[0])) is None:
+        return ""
+    figures = {n for n, cell in enumerate(row) if _FIGURE_CELL.match(cell)}
+    names = (n for n, cell in enumerate(row) if _WORDS.search(cell) and n not in figures)
+    if (named := next(names, None)) is None or not figures:
+        return ""
+    lines: list[str] = []
+    for other in pool.chunks.values():
+        if other.source_id == chunk.source_id and other.heading_path == chunk.heading_path:
+            lines += other.text.split("\n")
+        if other.id == chunk.id:
+            break
+    given = normalize_ws(cited[0])
+    end = next((n for n, line in enumerate(lines) if normalize_ws(line) == given), len(lines))
+    above = [cells for line in lines[:end] if line.count("|") >= 2 and (cells := _cells(line))]
+    for heads in reversed(above):
+        if len(heads) != len(row):
+            return ""
+        if not any(_FIGURE_CELL.match(cell) for cell in heads):
+            # The headings are a table's first line. A second line of them names no column alone,
+            # and "June 1984 | Unchanged | Unchanged" further down is none.
+            before = above[: next(n for n, cells in enumerate(above) if cells is heads)]
+            if not all(_WORDS.search(heads[n]) for n in figures) or (
+                before
+                and (
+                    len(before[-1]) == len(heads)
+                    or not any(_FIGURE_CELL.match(cell) for cell in before[-1])
+                )
+            ):
+                return ""
+            told = [f"{heads[n]} {row[n]}" for n in range(len(row)) if n != named and row[n]]
+            # "Height 585.4 m" is one thing under "Tallest buildings", another under "Highest
+            # occupied floor".
+            page = TITLE_REST.sub("", pool.sources[chunk.source_id].title)
+            under = chunk.heading_path[-1] if chunk.heading_path else page
+            return f"{row[named]}: {', '.join(told[:_COLUMNS_TOLD])} (from \"{under}\")"
+    return ""
+
+
+_COLUMNS_TOLD = 5
+#: "14,200,000", "\u00a311.44", "~330 m": what stands under a heading, and is none.
+_FIGURE_CELL = re.compile(r"[^\w\s]?\s?\d")
+
+
+def _cells(line: str) -> list[str] | None:
+    """The cells of a table's line, empty ones too; None for a line that is no such row."""
+    if line.count("|") < 2:
+        return None
+    plain = re.sub(r"\[\s?(?:note|nb|n)\s\d+\s?\]", "", _FOOTNOTE_MARK.sub("", line))
+    plain = re.sub(r"\b([kcm]?m|mi|ft)\s([23])\b", _raised, plain)
+    cells = [re.sub(r"\s+(?=[),])|(?<=\()\s+", "", normalize_ws(cell)) for cell in plain.split("|")]
+    return cells if max(map(len, cells)) <= 120 else None
+
+
+def _raised(unit: re.Match) -> str:
+    return unit[1] + {"2": "\u00b2", "3": "\u00b3"}[unit[2]]
+
+
 _HAS_VERB = re.compile(r"\b(?:is|are|was|were|has|have|had)\b")
 
 
@@ -1365,6 +1431,9 @@ def _accept(
         title = TITLE_REST.sub("", source.title)
         claim, excerpt = f"{title}: {row}"[:400], f"{title}: {excerpt}"[:600]
         entity_ids = entity_ids or list(question.subject_ids)
+    table = "" if row else _table_row(chunk, pool, cited)
+    if table:
+        claim, excerpt = table[:400], table[:600]
 
     reason: RejectionReason | None = None
     if question is None:
@@ -1381,7 +1450,7 @@ def _accept(
         reason = RejectionReason.UNGROUNDED_EXCERPT
     elif _INSTRUCTION.search(excerpt):
         reason = RejectionReason.PLANTED_INSTRUCTION
-    elif not row and (
+    elif not row and not table and (
         _FURNITURE.search(excerpt)
         or len(_WORDS.findall(excerpt)) < 3
         or _states_nothing(excerpt)
@@ -1393,7 +1462,7 @@ def _accept(
         # Page furniture; a bare date, number or label; only questions; or a line that only
         # introduces what follows ("The table below compares ...:"). None states a fact.
         reason = RejectionReason.NON_PROPOSITIONAL
-    elif not row and not is_propositional(excerpt):
+    elif not row and not table and not is_propositional(excerpt):
         reason = RejectionReason.NON_PROPOSITIONAL
     elif source.rejection_reason is not None:
         reason = source.rejection_reason

@@ -674,6 +674,52 @@ class FactsBoxes(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.accept(text).status, "rejected")
 
+    def test_a_row_of_a_table_is_told_with_its_headings(self):
+        # Seen live: "What is the largest desert in the world and how big is it?" found
+        # "1 | Antarctic Desert (Antarctica) | 14,200,000 | 5,482,651", and dropped it.
+        from app.services.research.evidence import EvidencePool, _accept, _Finding
+
+        heads = "Rank | Tower [ 7 ] | Height (m ) | Site (km 2 ) | City"
+        rows = ["1 | Eiffel Tower | 330 [ 1 ] | 0.02 | Paris", "2 | Old Tower | 300 | | Osten"]
+
+        def told(*passages, at=-1, heading="Tallest towers", numbers=None):
+            """What becomes of the last line, the headings standing in a passage before."""
+            plan = plan_for(f.EIFFEL)
+            chunks = [Chunk(id=f"s1-c{n}", source_id="s1", text="\n".join(lines),
+                            heading_path=[path] if (path := (heading if isinstance(heading, str)
+                                                             else heading[n])) else [])
+                      for n, lines in enumerate(passages)]
+            pool = EvidencePool()
+            pool.add(source("s1", "https://www.example.org/p", title="Towers - Wikipedia"), chunks)
+            item, _ = _accept(
+                plan, _Finding(question_id="t1", relevance="high", support="direct",
+                               sentence_ids=numbers or [len(passages[at])]),
+                chunks[at], pool, item_id="ev1", round_no=1, today=date(2026, 11, 11),
+                accepted_by_excerpt={}, existing_ids=set())
+            return item.claim if item.status == "accepted" else item.rejection_reason
+
+        first = "Eiffel Tower: Rank 1, Height (m) 330, Site (km\u00b2) 0.02, City Paris"
+        self.assertEqual(told([heads, rows[0]]), f'{first} (from "Tallest towers")')
+        self.assertEqual(told([heads, rows[1], rows[0]]), f'{first} (from "Tallest towers")')
+        self.assertEqual(told([heads, rows[1]], [rows[0]]), f'{first} (from "Tallest towers")')
+        self.assertEqual(told([heads, rows[0]], heading=""), f'{first} (from "Towers")')
+        for why, passages in {
+            "no headings": ([rows[1], rows[0]],),
+            "a cell of a row above spans two": ([heads, "Old Tower | 300 | | Osten", rows[0]],),
+            "headings of other columns": (["Rank | Tower | Height", rows[0]],),
+            "two lines of headings": (["Tower | | Size", heads, rows[0]],),
+            "a row without figures above": ([heads, rows[1], "New | Tower | none | none | Osten",
+                                             rows[0]],),
+            "a figure without a heading": (["Rank | Tower | | Site | City", rows[0]],),
+            "no figure": ([heads, "– | Eiffel Tower | tall | small | Paris"],),
+        }.items():
+            with self.subTest(why):
+                self.assertEqual(told(*passages), "non_propositional")
+        self.assertEqual(told([heads], [rows[0]], heading=["Bridges", "Towers"]),
+                         "non_propositional")
+        # Whose row it is counts as it does for a sentence.
+        self.assertEqual(told([heads, rows[0], rows[1]], numbers=[2, 3]), "non_propositional")
+
     def test_a_sentence_keeps_its_own_words(self):
         text = "The tower has 1,665 steps in all."
         self.assertEqual(self.accept(text).claim, text)
@@ -1807,6 +1853,42 @@ class RealWorldRegressions(unittest.TestCase):
         self.assertTrue(recovered, outcome.trace.errors)
         self.assertTrue(all(not claim.text.startswith("Users can") for claim in outcome.claims))
         self.assertEqual(f.claim_problems(outcome), [])
+
+    def test_a_fact_that_is_only_weighed_against_another_is_told_as_well(self):
+        # Seen live: Kenya's 54.2 million stood only in "a census reported 47.6 million, while an
+        # estimate exists for mid-2026", which is no answer, and the report gave the census.
+        from app.services.research import engine, verify
+        from app.services.research.policy import POLICIES
+        from app.services.research.types import EvidenceItem, ResearchTrace, SupportStatus
+
+        plan = plan_for(f.EIFFEL)
+        plan.target("t1").text = "How many visitors did the Eiffel Tower have?"
+        said = {"ev1": "The Eiffel Tower had 5,900,000 visitors in 2019.",
+                "ev2": "The Eiffel Tower had 6,207,303 visitors in 2025."}
+
+        def texts(support, superseded=None):
+            evidence = [EvidenceItem(
+                id=i, chunk_id="c1", source_id="s1", question_id="t1", entity_ids=["e1"],
+                claim=text, excerpt=text, status="accepted", support="direct",
+                claim_fit="supports", superseded_by=superseded if i == "ev2" else None)
+                for i, text in said.items()]
+            weighed = "It had 5,900,000 visitors in 2019, while 6,207,303 exist for 2025."
+            claims = [Claim(id=f"c{n}", text=text, question_id="t1", entity_ids=["e1"],
+                            evidence_ids=cited, support=how, origin="model")
+                      for n, (text, cited, how) in enumerate((
+                          (said["ev1"], ["ev1"], SupportStatus.SUPPORTED),
+                          (weighed, ["ev1", "ev2"], support)), 1)]
+            run = SimpleNamespace(
+                plan=plan, evidence=evidence, policy=POLICIES[DepthMode.QUICK],
+                deps=SimpleNamespace(llm_factory=None), llm_budget=LLMBudget(0, 0),
+                trace=ResearchTrace(run_id="r", query=plan.query, depth=DepthMode.QUICK))
+            found = engine._Run._recover_withheld(
+                run, verify.VerifiedClaimSet(claims, [], [], _token=verify._FACTORY_TOKEN))
+            return [claim.text for claim in found.claims][2:]
+
+        self.assertEqual(texts(SupportStatus.INHERENTLY_UNCERTAIN), [said["ev2"]])
+        self.assertEqual(texts(SupportStatus.SUPPORTED), [])
+        self.assertEqual(texts(SupportStatus.INHERENTLY_UNCERTAIN, superseded="ev1"), [])
 
     def test_questions_and_captions_are_not_evidence(self):
         # Live run: "Which is bigger, Facebook or Instagram? ..." and "The table below
