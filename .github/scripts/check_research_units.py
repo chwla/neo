@@ -467,7 +467,7 @@ class PartsOfAPage(unittest.TestCase):
 
     FILLER = "The city keeps its old bridges and its market open all through the year."
 
-    def chosen(self, query, target, pages, *, name, k=6, other=None, also=None):
+    def chosen(self, query, target, pages, *, name, k=6, other=None, also=None, now=False):
         """The ids of the parts judged. ``pages`` is title: [(heading, text), ...]."""
         from app.services.research.evidence import EvidencePool, select_candidates
 
@@ -480,6 +480,9 @@ class PartsOfAPage(unittest.TestCase):
             plan.understanding.entities.append(plan.understanding.entities[0].model_copy(
                 update={"id": "e9", "name": also}))
             wanted.subject_ids = [*wanted.subject_ids, "e9"]
+        if now:
+            wanted.profile = wanted.profile.model_copy(deep=True)
+            wanted.profile.recency.kind = "current"
         plan.targets = [wanted]
         if other:
             plan.targets.append(wanted.model_copy(update={"id": "t2", "text": other}))
@@ -489,7 +492,7 @@ class PartsOfAPage(unittest.TestCase):
                 Chunk(id=f"s{number}-c{n}", source_id=f"s{number}", text=text,
                       heading_path=[heading] if heading else [])
                 for n, (heading, text) in enumerate(parts, 1)])
-        self.slots = select_candidates(plan, wanted, pool, k, seed="x")
+        self.slots = select_candidates(plan, wanted, pool, k, seed="x", today=date(2026, 12, 28))
         # The run's record names the kinds of place, and refusing one ends the whole run.
         kinds = get_args(ChunkSelection.model_fields["slot"].annotation)
         self.assertLessEqual({selection.slot for selection in self.slots}, set(kinds))
@@ -550,6 +553,27 @@ class PartsOfAPage(unittest.TestCase):
         self.chosen("How many people live in Tokyo?", "What is the population of Tokyo?", pages,
                     name="Tokyo")
         self.assertEqual([s.chunk.id for s in self.slots if s.slot == "opening"], ["s1-c1"])
+
+    def test_the_opening_of_the_newest_edition_is_judged(self):
+        # Seen live: of the page on Super Bowl LX, all but the opening that says who won was read.
+        pages = {f"Halden Cup {number}": [
+            ("", f"Merrow beat Orrin ({number})."), ("", "Played in Osten."),
+            ("History", "Teams that won the most recent Halden Cup: who won, won most, won last."),
+            ("Season", "Who won the last Halden Cup finished the season as the most recent team.")]
+            for number in ("LVIII", "LX", "LIX")}
+        # What the whole series is comes after its last edition.
+        pages["Halden Cup"] = [("", "Which team won the last Halden Cup: who won the last one."),
+                               ("", "Who won the last Halden Cup is told here.")]
+
+        def openings(asked, **more):
+            self.chosen(asked, asked, pages, name="Halden Cup", **more)
+            return [s.chunk.id for s in self.slots if s.slot == "opening"]
+
+        self.assertEqual(openings("Who won the last Halden Cup?", now=True), ["s2-c1", "s2-c2"])
+        for asked, more in (("Who won the last Halden Cup?", {}),
+                            ("Who won the Halden Cup?", {"now": True})):
+            with self.subTest(asked, **more):
+                self.assertEqual({part[:2] for part in openings(asked, **more)}, {"s4"})
 
     def test_what_is_asked_about_comes_before_what_is_only_mentioned(self):
         pages = {"Solar System - Wikipedia": [
@@ -765,6 +789,78 @@ class QuotedWithWhatItIs(unittest.TestCase):
                 self.assertEqual(self.accept(self.TOLD, pointing).excerpt,
                                  f"{self.TOLD} {pointing}")
 
+    def test_a_phrase_before_it_leads_to_the_same_subject(self):
+        # Seen live: "Designed by Skidmore, Owings & Merrill, it is the world's tallest structure"
+        # was quoted alone, and "What is the tallest building in the world?" got no answer.
+        for led in ("Designed by Merrow & Sons, it is the longest in the valley, at 330 m.",
+                    "With a length of 330 m, it is the longest bridge in the Orrin valley."):
+            with self.subTest(led):
+                self.assertEqual(self.accept(self.TOLD, led).excerpt, f"{self.TOLD} {led}")
+                self.assertEqual(self.accept(self.LONG, led).excerpt, f"Halden Bridge: {led}")
+        for other in ("Merrow Bridge is 90 m long, and it is the oldest in the valley.",
+                      "While Merrow Bridge is 90 m long, it is the oldest in the valley.",
+                      "The arches of Merrow Bridge are older, as it was built in 1890.",
+                      "Built in 1890 by Merrow & Sons, the older arches still carry it."):
+            with self.subTest(other):
+                self.assertEqual(self.accept(self.TOLD, other).excerpt, other)
+
+    def test_a_page_titled_with_the_subject_says_whose_fact_it_is(self):
+        # Seen live: "The highest reliably reported running speed is 104 km/h", from "Cheetah", was
+        # refused as a finding on cheetahs, for its quote does not name them.
+        fact = "The highest speed ever reported there is 104 km/h."
+
+        def filed(text, **page):
+            item = self.accept(text, **page)
+            return item.status, item.entity_ids, item.attribution, item.support
+
+        for title in ("Eiffel Tower - Wikipedia", "Eiffel tower", "Eiffel Towers"):
+            with self.subTest(title):
+                self.assertEqual(filed(fact, title=title, heading=("Speed",)),
+                                 ("accepted", ["e1"], "inferred", "partial"))
+        for title in ("Eiffel Tower Hospital", "Towers", "Halden Bridge", ""):
+            with self.subTest(title):
+                self.assertEqual(filed(fact, title=title)[1], [])
+
+    def test_a_fact_that_names_something_else_is_not_the_titles(self):
+        # "The distance at close approach is 54 million km", on the page "Mars", is not the Sun's.
+        from app.services.research.evidence import _named_by_the_title
+        from app.services.research.types import Entity
+
+        plan = plan_for(f.EIFFEL)
+        plan.understanding.entities.append(Entity(id="e2", name="Osten", type="place"))
+        target, page = plan.target("t1"), source("s1", "https://s1.org/p", title="Eiffel Tower")
+
+        def named(text):
+            return _named_by_the_title(plan, target, page, text)
+
+        self.assertEqual(named("The highest point is 330 m up."), ["e1"])
+        self.assertEqual(named("The highest point of Osten is 330 m up."), [])
+        target.subject_ids = ["e2"]
+        self.assertEqual(named("The highest point is 330 m up."), [])
+
+    def test_the_model_is_not_asked_whose_page_the_question_names(self):
+        # Seen live: asked whether the page "Saturn" is on the "second largest planet", the model
+        # said it is not, and "Saturn has 293 known moons" was dropped.
+        from app.services.research.evidence import EvidencePool, _doubtful_subject
+        from app.services.research.types import Entity, EvidenceItem
+
+        def asks(question, title="Orrin - Wikipedia"):
+            plan = plan_for(f.EIFFEL)
+            plan.query = "What is the second biggest planet, and how many moons has it got?"
+            plan.understanding.entities = [Entity(id="e1", name="second biggest planet",
+                                                  type="planet")]
+            plan.target("t1").text = question
+            chunk = Chunk(id="s1-c1", source_id="s1", text="Orrin has 293 known moons.")
+            pool = EvidencePool()
+            pool.add(source("s1", "https://s1.org/p", title=title), [chunk])
+            return _doubtful_subject(plan, EvidenceItem(
+                id="ev1", chunk_id="s1-c1", source_id="s1", question_id="t1", claim=chunk.text,
+                excerpt=chunk.text), pool) is not None
+
+        self.assertFalse(asks("How many moons does Orrin have?"))
+        self.assertTrue(asks("How many moons does it have?"))
+        self.assertTrue(asks("How many moons does Selby have?"))
+
     def test_two_sentences_back_is_as_far_as_it_looks(self):
         item = self.accept(self.TOLD, "It has nine arches.", self.IT)
         self.assertEqual(item.sentence_ids, [1, 2, 3])
@@ -800,7 +896,7 @@ class ResultsWorthOpening(unittest.TestCase):
     """Seen live: "why does sugar make children hyperactive" opened two adult sites, and others
     Gmail's help and an airline: where a search returned little else, they were next in line."""
 
-    def opened(self, *results, **more):
+    def opened(self, *results, latest="", **more):
         from app.services.research.retrieval import Candidate, Retriever
         from app.services.research.types import Action
 
@@ -812,8 +908,12 @@ class ResultsWorthOpening(unittest.TestCase):
             "id": "a1", "target_id": target.id, "step": 1, "intent": "direct_answer",
             "need": "insufficient", "query": "Eiffel Tower completion official academic record",
             "subject_ids": ["e1"]})
+        if latest:
+            plan.query, plan.understanding.entities[0].name = latest, "Halden Cup"
+            plan.understanding.entities[0].aliases = []
+            target.text, target.profile.recency.kind = latest, "current"
         retriever = object.__new__(Retriever)
-        retriever.plan = plan
+        retriever.plan, retriever.today = plan, date(2026, 12, 28)
         found = [
             Candidate(canonical_url=url, url=url, host=url.split("/")[2],
                       host_group=url.split("/")[2], title=title, snippet=snippet, provider="x",
@@ -847,6 +947,17 @@ class ResultsWorthOpening(unittest.TestCase):
                 itself = ("https://enc.example/itself", title, "The Eiffel Tower is in Paris.")
                 self.assertEqual(self.opened(*kinds, itself)[0], itself[0])
 
+    def test_the_newest_edition_comes_first_when_the_last_is_asked_for(self):
+        # Seen live: asked for the last champion, the pages on 1984, 2016 and 2025 were opened.
+        def page(title):
+            return (f"https://enc.example/{title.replace(' ', '_')}", title,
+                    "Who won the last Halden Cup, champion of champions.")
+
+        pages = [page(f"{year} Halden Cup") for year in (1984, 2025, 2016, 2027, 2026)]
+        asked = self.opened(*pages, latest="Who won the last Halden Cup?")
+        self.assertEqual(asked[:2], [pages[4][0], pages[1][0]])
+        self.assertEqual(self.opened(*pages, latest="Who won the Halden Cup?")[0], pages[0][0])
+
     def test_words_only_the_plan_used_must_be_several(self):
         few = ("https://a.example/1", "Hosting models for academic use", "An official pilot.")
         several = ("https://b.example/2", "Date of completion", "Construction ended in March.")
@@ -875,7 +986,9 @@ class AskedInWholeQuestions(unittest.TestCase):
         retriever = Retriever(
             plan=plan, max_searches=20, max_reads=1, fetcher=None, trace=self.trace, cache=None,
             providers=[self.other, self.articles] if more.get("has", True) else [self.other],
-            clock=lambda: 0.0, has_time=lambda: True)
+            clock=lambda: 0.0, has_time=lambda: True, today=more.get("today"))
+        if "kind" in more:
+            plan.targets[0].profile.recency.kind = more["kind"]
         self.plan, self.retriever = plan, retriever
         return retriever.run_actions([Action.model_validate({
             "id": "a1", "target_id": plan.targets[0].id, "step": more.get("step", 1),
@@ -891,6 +1004,20 @@ class AskedInWholeQuestions(unittest.TestCase):
         self.assertIn("wikipedia", {c.provider for c in found.candidates})
         self.assertIn(("wikipedia", self.plan.query),
                       [(a.provider, a.query) for a in self.trace.search_attempts])
+
+    def test_this_years_edition_is_looked_up_where_the_last_is_asked_for(self):
+        def asked(today, typed="Who won the last race up the tower?", kind="current"):
+            self.run_with(typed=typed, kind=kind, today=today)
+            name = self.plan.entity("e1").name
+            return [q.removesuffix(f" {name}") for q, _ in self.articles.queries
+                    if q.endswith(f" {name}") and q[:4].isdigit()]
+
+        self.assertEqual(asked(date(2026, 12, 28)), ["2026"])
+        self.assertEqual(asked(date(2027, 1, 5)), ["2026"])  # none has been held yet
+        self.assertEqual(asked(date(2027, 5, 5)), ["2027"])
+        self.assertEqual(asked(date(2026, 12, 28), typed="Who won the race?"), [])
+        self.assertEqual(asked(date(2026, 12, 28), kind="historical"), [])
+        self.assertEqual(asked(None), [])
 
     def test_what_only_the_question_as_typed_finds_is_read(self):
         typed = "When was that tower in Paris finished?"
@@ -1099,24 +1226,27 @@ class AgreeingPassages(unittest.TestCase):
         plan.targets[0].profile.recency.kind = "current"
         return plan
 
-    def told(self, plan, *passages, attribution="inferred"):
+    def told(self, plan, *passages, attribution="inferred", support="direct"):
         from app.services.research.types import EvidenceItem
 
         return [EvidenceItem.model_validate({
             "id": f"ev{n}", "chunk_id": f"s{n}-c1", "source_id": f"s{n}", "claim": text,
             "question_id": plan.targets[0].id, "excerpt": text, "status": "accepted",
-            "attribution": attribution}) for n, text in enumerate(passages, 1)]
+            "attribution": attribution, "support": support}) for n, text in enumerate(passages, 1)]
 
     def test_an_earlier_edition_gives_way_to_the_latest(self):
         # Seen live: "Who won the last Super Bowl?" offered the winners of LII, LV and LX.
         from app.services.research.evidence_map import mark_earlier_editions
 
-        def given_way(*titles, query="Who won the last Halden Cup?", kind="current", to_come=()):
+        def given_way(*titles, query="Who won the last Halden Cup?", kind="current", to_come=(),
+                      partly=()):
             plan = self.now_plan(query, "Halden Cup")
             plan.targets[0].profile.recency.kind = kind
             items = self.told(plan, *(
                 "It will be played in May." if n in to_come else "Merrow won it."
                 for n in range(len(titles))))
+            for n in partly:
+                items[n].support = "partial"
             mark_earlier_editions(plan, items, {
                 f"s{n}": source(f"s{n}", f"https://s{n}.org/p", title=title)
                 for n, title in enumerate(titles, 1)})
@@ -1136,8 +1266,45 @@ class AgreeingPassages(unittest.TestCase):
         both = ("2022 Halden Cup", "2026 Halden Cup")
         self.assertEqual(given_way(*both, query="Who won the Halden Cup?"), [None, None])
         self.assertEqual(given_way(*both, kind="historical"), [None, None])
+        # Seen live: of LX there was only "the Patriots finished the season 14-3", for which all
+        # that was held of LIX was dropped, and the report was left empty.
+        self.assertEqual(given_way(*both, partly=(1,)), [None, None])
+        three = ("2018 Halden Cup", *both)
+        self.assertEqual(given_way(*three, partly=(2,)), ["ev2", None, None])
         # The next one is no answer to who won the last.
         self.assertEqual(given_way(*both, "2030 Halden Cup", to_come=(2,)), ["ev2", None, None])
+
+    def test_the_two_newest_editions(self):
+        from app.services.research.textutil import newest_editions
+
+        def newest(*titles, year=2026):
+            pages = {str(n): title for n, title in enumerate(titles, 1)}
+            return newest_editions(pages, ["Halden Cup"], year)
+
+        self.assertEqual(newest("2018 Halden Cup", "2026 Halden Cup", "2022 Halden Cup"),
+                         ["2", "3"])
+        self.assertEqual(newest("2030 Halden Cup", "2022 Halden Cup"), ["2"])
+        self.assertEqual(newest("2030 Halden Cup", "2022 Halden Cup", year=None), ["1", "2"])
+        self.assertEqual(newest("Halden Cup", "Halden Cup rules", "Halden Cup LX"), ["3"])
+
+    def test_a_fact_says_which_edition_it_is_of(self):
+        # Seen live: "Lando Norris won his first World Drivers' Championship", with no year, for
+        # the last champion. It was from the page on 2025, and 2026 had been won since.
+        from app.services.research.evidence import _of_which_edition
+
+        def named(fact, title="2025 Halden Cup - Wikipedia", asked="Who won the last Halden Cup?"):
+            plan = self.now_plan(asked, "Halden Cup")
+            return _of_which_edition(
+                plan, plan.targets[0], source("s1", "https://s1.org/p", title=title), fact)
+
+        self.assertEqual(named("Merrow won its first cup."), "2025 Halden Cup")
+        self.assertEqual(named("Merrow won."), "2025 Halden Cup")
+        self.assertEqual(named("Merrow won it.", title="Halden Cup LX"), "Halden Cup LX")
+        for fact, more in (("Merrow won the 2025 cup.", {}), ("Merrow won.", {"title": "Osten"}),
+                           ("Merrow won.", {"title": "Halden Cup"}),
+                           ("Merrow won.", {"asked": "Who won the Halden Cup?"})):
+            with self.subTest(fact, **more):
+                self.assertEqual(named(fact, **more), "")
 
     def test_what_is_said_of_a_namesake_is_no_disagreement(self):
         # Seen live: "Current champions | Italy", from the page on the under-17 cup, was set
@@ -2372,6 +2539,24 @@ class TheFigureAskedFor(unittest.TestCase):
                 for now, first in ((True, "54,200"), (False, "47,500")):
                     self.assertIn(first, self.summary(
                         question, old, (new, False), subject="Halden", now=now))
+
+    def test_a_figure_years_newer_comes_before_a_better_supported_one(self):
+        # Seen live: with one source for the 54.2 million, Kenya was given its census of 2019.
+        question = "How many people live in Halden?"
+        new = ("The population of Halden is 54,200 as of mid-2026.", False)
+
+        def leads(old, new=new, now=True):
+            text = self.summary(question, (old, True), new, subject="Halden", now=now)
+            places = [text.find(figure) for figure in ("54,200", "47,500")]
+            self.assertGreaterEqual(places[1], 0)  # the better supported one is always told
+            return 0 <= places[0] < places[1]
+
+        old = "The census of 2019 gave Halden a population of 47,500."
+        self.assertTrue(leads(old))
+        self.assertFalse(leads(old, now=False))
+        self.assertFalse(leads("The census of 2024 gave Halden a population of 47,500."))
+        self.assertFalse(leads("Halden has a population of 47,500."))
+        self.assertFalse(leads(old, ("The population of Halden is 54,200.", False)))
 
     def test_defeated_is_another_word_for_won(self):
         # Seen live: "finished the 2025 season with a 14-3 record under second-year head coach".

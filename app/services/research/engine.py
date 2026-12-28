@@ -760,6 +760,7 @@ class _Run:
             max_workers=self.deps.max_fetch_workers,
             fetch_retries=self.deps.fetch_retries,
             source_label=self.source_label,
+            today=self.deps.today(),
         )
         while True:
             step = self.steps + 1

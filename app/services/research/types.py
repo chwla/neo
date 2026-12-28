@@ -7,6 +7,7 @@ come from the planner at runtime, never from this module.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -364,6 +365,9 @@ class RecordForm(StrEnum):
     OTHER = "other"
 
 
+_LATEST = re.compile(r"\b(?:last|latest|newest|most\s+recent(?:ly)?)\b", re.IGNORECASE)
+
+
 class RecencyKind(StrEnum):
     #: Settled; old evidence is as good as new.
     TIMELESS = "timeless"
@@ -552,6 +556,12 @@ class ResearchPlan(BaseModel):
         subjects = [n for i in target.subject_ids if (e := self.entity(i)) for n in e.names()]
         everything = [name for entity in self.understanding.entities for name in entity.names()]
         return name_put_for(target.text, subjects, everything) if subjects else None
+
+    def asks_for_latest(self, target: EvidenceTarget) -> bool:
+        """Whether a target is about the last of a series: "Who won the last World Cup?"."""
+        return target.profile.recency.kind == RecencyKind.CURRENT and any(
+            _LATEST.search(question) for question in (self.query, target.text)
+        )
 
     def question(self, question_id: str | None) -> ResearchQuestion | None:
         return next((q for q in self.decomposition.questions if q.id == question_id), None)

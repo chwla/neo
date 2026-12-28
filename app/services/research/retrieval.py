@@ -23,6 +23,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Protocol
 
 from app.services.disclosure import Label, Labeled, from_json, label_of
@@ -34,6 +35,7 @@ from app.services.research.textutil import (
     jaccard,
     mentions_any,
     name_forms,
+    newest_editions,
     normalize_ws,
     stem,
     stem_set,
@@ -197,7 +199,9 @@ class Retriever:
         max_workers: int = 4,
         fetch_retries: int = 1,
         source_label: Label | None = None,
+        today: date | None = None,
     ) -> None:
+        self.today = today
         self.source_label = label_of(source_label)
         self.plan = plan
         self.max_searches = max_searches
@@ -385,6 +389,7 @@ class Retriever:
         wordings = [
             *((self.plan.query, action) for action in first[:1]),
             *list(named.items())[:NAMES_PER_RUN],
+            *self._this_years(first),
             *((t.text, a) for a in first if (t := self.plan.target(a.target_id)) is not None),
         ]
         lookups: list[Action] = []
@@ -398,6 +403,22 @@ class Retriever:
                 asked.append(wanted)
                 lookups.append(action.model_copy(update={"query": text}))
         return lookups[:LOOKUPS_PER_RUN]
+
+    def _this_years(self, first: list[Action]) -> list[tuple[str, Action]]:
+        """This year's edition by name, where the last one is asked for.
+
+        Seen live: "Who won the last Formula 1 championship?" opened the pages on 1984, 2016 and
+        2025, and never "2026 Formula One World Championship". In the first weeks of a year the
+        last one was held the year before.
+        """
+        year = (self.today - timedelta(days=60)).year if self.today else None
+        for action in first:
+            target = self.plan.target(action.target_id)
+            if year and target is not None and self.plan.asks_for_latest(target):
+                for subject_id in action.subject_ids[:1]:
+                    if entity := self.plan.entity(subject_id):
+                        return [(f"{year} {entity.name}", action)]
+        return []
 
     def _look_up(self, question: str) -> WebSearchResponse | Exception:
         provider = next(p for p in self.providers if p.name == ENCYCLOPEDIA)
@@ -539,8 +560,11 @@ class Retriever:
         host_grade = _best_grade_by_host(sources)
         read_groups = {source.host_group for source in sources if source.reviewed}
         candidates = [c for c in candidates if not self._unrelated(c, by_action)]
+        newest = self._newest_editions(candidates)
         for candidate in candidates:
             candidate.score = self._score(candidate, by_action, leads, host_grade, read_groups)
+            if candidate.canonical_url in newest:
+                candidate.score += 4.0 - newest.index(candidate.canonical_url)
         queues: dict[str, list[Candidate]] = defaultdict(list)
         for candidate in sorted(candidates, key=lambda c: (-c.score, c.rank)):
             queues[candidate.target_ids[0] if candidate.target_ids else ""].append(candidate)
@@ -586,6 +610,23 @@ class Retriever:
                 planned |= {stem(token) for token in self._target_tokens(by_action[action_id])}
         says = stem_set(text)
         return bool(asked) and not asked & says and len(planned & says) < PLANNED_WORDS
+
+    def _newest_editions(self, candidates: list[Candidate]) -> list[str]:
+        """The pages on the newest editions, where the last one is asked for."""
+        latest = [
+            target
+            for target_id in dict.fromkeys(t for c in candidates for t in c.target_ids)
+            if (target := self.plan.target(target_id)) and self.plan.asks_for_latest(target)
+        ]
+        names = [
+            name
+            for target in latest
+            for i in target.subject_ids
+            if (entity := self.plan.entity(i))
+            for name in entity.names()
+        ]
+        titles = {c.canonical_url: c.title for c in candidates}
+        return newest_editions(titles, names, self.today.year if self.today else None)
 
     def _titled_as_asked(self, candidate: Candidate) -> bool:
         """Whether a page's title says what was asked about and nothing besides.

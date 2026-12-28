@@ -33,6 +33,7 @@ from app.services.research.llm_json import (
 from app.services.research.textutil import (
     TITLE_REST,
     compact,
+    edition,
     grounding_form,
     is_grounded,
     is_propositional,
@@ -41,9 +42,11 @@ from app.services.research.textutil import (
     name_forms,
     names_as_words,
     names_entity,
+    newest_editions,
     normalize_ws,
     parse_date,
     same_answer,
+    speaks_of_it,
     split_sentences,
     stem,
     stem_set,
@@ -540,6 +543,9 @@ def select_candidates(
     per_source_count: dict[str, int] = defaultdict(int)
 
     about_it = _pages_about(plan, target, {chunk.source_id for chunk in eligible}, pool)
+    # "Super Bowl LX" is about the last Super Bowl, and its opening says who won.
+    newest = _newest_editions(plan, target, {chunk.source_id for chunk in eligible}, pool, today)
+    about_it |= set(newest)
 
     def room(chunk: Chunk) -> bool:
         return per_source_count[chunk.source_id] < per_source + (chunk.source_id in about_it)
@@ -551,6 +557,7 @@ def select_candidates(
         first = target.model_copy(update={"subject_ids": target.subject_ids[:1]})
         leading = _pages_about(plan, first, about_it, pool)
         openings.sort(key=lambda chunk: chunk.source_id not in leading)
+    openings.sort(key=lambda c: newest.index(c.source_id) if c.source_id in newest else len(newest))
     for chunk in openings[: min(_OPENING_PARTS, k_priority)]:
         chosen.append(Selection(chunk, "opening", priorities[chunk.id]))
         per_source_count[chunk.source_id] += 1
@@ -636,6 +643,21 @@ def _pages_about(
         for source_id, title in titles.items()
         if any(name and name <= title and title - name <= asked for name in names)
     }
+
+
+def _newest_editions(
+    plan: ResearchPlan,
+    target: EvidenceTarget,
+    source_ids: set[str],
+    pool: EvidencePool,
+    today: date | None,
+) -> list[str]:
+    """The pages on the newest editions of what is asked about, where the last one is asked for."""
+    if not plan.asks_for_latest(target):
+        return []
+    names = [n for i in target.subject_ids if (e := plan.entity(i)) for n in e.names()]
+    titles = {i: pool.sources[i].title for i in sorted(source_ids)}
+    return newest_editions(titles, names, today.year if today else None)
 
 
 def _typed_words(plan: ResearchPlan, target: EvidenceTarget) -> list[str]:
@@ -1048,6 +1070,9 @@ def _doubtful_subject(
     if title_words and title_words <= set(tokens(plan.query)):
         return None
     names = [name for entity in entities for name in _own_names(entity)]
+    # Seen live: asked whether "Saturn" is the "second largest planet", the model said it is not.
+    if called := plan.name_put_for_subject(target):
+        names.append(called)
     by_name_only = _without_aliases(plan)
     # One word of a name usually names it, but not on the page of a namesake ("Tokyo Tower").
     namesake = _is_namesake(source.title, names)
@@ -1284,7 +1309,7 @@ def _with_what_it_is(
     how the page begins on its own subject, the page's title goes before the quote, as it does
     before a row of a facts box.
     """
-    if not cited or not _POINTS_BACK.match(cited[0]):
+    if not cited or not (_POINTS_BACK.match(cited[0]) or speaks_of_it(cited[0])):
         return "", cited, numbers
     sentences = split_sentences(chunk.text)
     first = before = min(numbers)
@@ -1303,11 +1328,53 @@ def _with_what_it_is(
     if (
         title
         and not chunk.heading_path
-        and _STANDS_FOR.match(cited[0])
+        and (_STANDS_FOR.match(cited[0]) or speaks_of_it(cited[0]))
         and re.match(begins, told, re.IGNORECASE)
     ):
         return f"{title}: ", cited, numbers
     return "", cited, numbers
+
+
+def _of_which_edition(
+    plan: ResearchPlan, question: EvidenceTarget, source: ResearchSource, excerpt: str
+) -> str:
+    """The title of a page on one edition, before a fact that does not say which it is of.
+
+    Seen live: asked for the last champion, a report answered "Lando Norris won his first World
+    Drivers' Championship". That was 2025, as its page's title says, and the next had been won.
+    """
+    title = normalize_ws(TITLE_REST.sub("", source.title))
+    if not plan.asks_for_latest(question):
+        return ""
+    names = [n for i in question.subject_ids if (e := plan.entity(i)) for n in e.names()]
+    at = edition(title, names)
+    if at is None:
+        return ""
+    own = {compact(word) for name in names for word in name.split()}
+    said = {compact(word) for word in re.findall(r"[\w-]+", excerpt)}
+    which = {compact(word) for word in re.findall(r"[\w-]+", title)} - own
+    return "" if which <= said else title
+
+
+def _named_by_the_title(
+    plan: ResearchPlan, question: EvidenceTarget, source: ResearchSource, excerpt: str
+) -> list[str]:
+    """The subject a sentence that names none is about, on the page titled with its name.
+
+    Seen live: "The highest reliably reported running speed is 104 km/h", from "Cheetah", became a
+    finding on cheetahs that was refused, for its quote does not name them. 59 of 391 saved
+    reports lost one that way. It is filed under the title's subject, and stays an inference:
+    checked by the model, and never more than partly supported.
+    """
+    title = compact(TITLE_REST.sub("", source.title))
+    asked = _asked_entities(plan, question)
+    own = [
+        e.id
+        for e in plan.understanding.entities
+        if e.id in asked and title in (compact(e.name), f"{compact(e.name)}s")
+    ]
+    named, unclear = _named_entities(plan, excerpt)
+    return own if title and len(own) == 1 and not named | unclear else []
 
 
 def _question_for(
@@ -1431,9 +1498,13 @@ def _accept(
         title = TITLE_REST.sub("", source.title)
         claim, excerpt = f"{title}: {row}"[:400], f"{title}: {excerpt}"[:600]
         entity_ids = entity_ids or list(question.subject_ids)
+    if not entity_ids and question is not None and not finding.entity_ids:
+        entity_ids = _named_by_the_title(plan, question, source, excerpt)
     table = "" if row else _table_row(chunk, pool, cited)
     if table:
         claim, excerpt = table[:400], table[:600]
+    elif question is not None and (of := _of_which_edition(plan, question, source, excerpt)):
+        claim, excerpt = f"{of}: {claim}"[:400], f"{of}: {excerpt}"[:600]
 
     reason: RejectionReason | None = None
     if question is None:

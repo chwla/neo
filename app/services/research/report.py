@@ -37,6 +37,7 @@ from app.services.research.textutil import (
     names_entity,
     normalize_ws,
     scope_tokens,
+    speaks_of_it,
     split_sentences,
     stem,
     stem_set,
@@ -714,19 +715,6 @@ def _names_subject(plan: ResearchPlan, question_id: str | None, text: str) -> bo
     return True if True in answers else None if None in answers or not answers else False
 
 
-def _speaks_of_it(text: str) -> bool:
-    """Whether a sentence says "it" of the page's subject, having named nothing else before.
-
-    "With an estimated population of 54.2 million, it is the 26th-most populous country": yes.
-    "Nairobi has 4.4 million people, and it is the capital": that is Nairobi.
-    """
-    found = re.search(r"\b(?:it|its|they|their)\b", text, re.IGNORECASE)
-    before = text[: found.start()].split() if found else []
-    return bool(found) and not tokens(" ".join(before[:1])) and not any(
-        word[:1].isupper() for word in before[1:]
-    )
-
-
 def _figure_words(
     plan: ResearchPlan, query: str, claim: Claim, on_its_page: bool = False
 ) -> int:
@@ -747,7 +735,7 @@ def _figure_words(
     kinds = [kind for question in asked if (kind := ASKS_FIGURE.search(question))]
     if not kinds or (
         _names_subject(plan, claim.question_id, claim.text) is False
-        and not (on_its_page and _speaks_of_it(claim.text))
+        and not (on_its_page and speaks_of_it(claim.text))
     ):
         return 0
     names = {word for e in plan.understanding.entities for n in e.names() for word in _words(n)}
@@ -845,11 +833,46 @@ def _states_figure(context: ReportContext, claim: Claim) -> bool:
 def _figure_order(context: ReportContext, claim: Claim) -> tuple[bool, bool, int]:
     """Sort key: the figure asked for first, supported before partly supported, newest first."""
     states = _states_figure(context, claim)
+    weaker = claim.support != SupportStatus.SUPPORTED and not _years_newer(context, claim)
     return (
         not states,
-        states and claim.support != SupportStatus.SUPPORTED,
+        states and weaker,
         -_told_of(context, claim) if states else 0,
     )
+
+
+def _years_newer(context: ReportContext, claim: Claim) -> bool:
+    """Whether a figure asked for as it is now is of years after every supported one held.
+
+    Seen live: "How many people live in Kenya?" was answered with the census of 2019, for the
+    54.2 million of mid-2026 had only one source, and was partly supported.
+    """
+    target = context.plan.target(claim.question_id)
+    if not context.today or not target or target.profile.recency.kind != RecencyKind.CURRENT:
+        return False
+    supported = [
+        _year_given(context, other)
+        for other in context.claims
+        if other.support == SupportStatus.SUPPORTED
+        and other.question_id == claim.question_id
+        and _figure_given(context, other)
+    ]
+    year = _year_given(context, claim)
+    return bool(
+        year and supported and all(other and year - other >= _OUTDATED for other in supported)
+    )
+
+
+#: Years after which a figure for what holds now gives way to a newer one that has less support.
+_OUTDATED = 3
+
+
+def _year_given(context: ReportContext, claim: Claim) -> int | None:
+    """The newest year, up to this one, that a claim's quotes date themselves with."""
+    now = context.today.year if context.today else None
+    cited = [item for e in claim.evidence_ids if (item := context.evidence_by_id.get(e))]
+    years = [y for i in cited for y in named_years(f"{i.excerpt} {i.as_of or ''}")]
+    return max((y for y in years if now and y <= now), default=None)
 
 
 def _told_of(context: ReportContext, claim: Claim) -> int:
@@ -1034,7 +1057,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
         and _figure_given(context, claim)
         for claim in core
     )
-    leads = set() if settled else figures
+    leads = {c.id for c in core if c.id in figures and (not settled or _years_newer(context, c))}
     awaiting = {claim.question_id for claim in core if claim.id in leads}
     focused_questions = {c.question_id for c in ranked if _focus_score(context, c)}
     late = _listed_late(context)
@@ -1113,6 +1136,16 @@ def _summary(context: ReportContext) -> list[str]:
         )
         if answer and answer not in chosen:
             chosen.append(answer)
+        if answer and answer.support != SupportStatus.SUPPORTED and _years_newer(context, answer):
+            # The older figure is the better supported one, so the reader is given both.
+            older = [
+                claim
+                for claim in eligible
+                if claim.question_id == answer.question_id
+                and claim.support == SupportStatus.SUPPORTED
+                and _states_figure(context, claim)
+            ]
+            chosen += [claim for claim in older[:1] if claim not in chosen]
     chosen = chosen[: REPORT_DEPTH[context.depth].summary_answers]
     lines = _render_once(context, chosen)
     context.rendered_claims.difference_update(

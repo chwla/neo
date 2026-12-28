@@ -18,8 +18,8 @@ from collections import defaultdict
 from app.services.research.authority import ISSUER_ROLES
 from app.services.research.policy import ResearchPolicy
 from app.services.research.textutil import (
-    TITLE_REST,
     compact,
+    edition,
     named_years,
     parse_date,
     scope_conflict,
@@ -608,27 +608,8 @@ def mark_supersession(plan: ResearchPlan, accepted: list[EvidenceItem]) -> None:
                 item.superseded_by = newest.id
 
 
-_LATEST = re.compile(r"\b(?:last|latest|newest|most\s+recent(?:ly)?)\b", re.IGNORECASE)
 _ASKS_WHEN = re.compile(r"\bwhen\b|\b(?:what|which)\s+(?:year|date|day)\b", re.IGNORECASE)
 _NOT_YET = re.compile(r"\b(?:will|upcoming|scheduled|to\s+be\s+(?:held|played))\b", re.IGNORECASE)
-_ROMAN = re.compile(r"(?=[IVXL])(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})")
-
-
-def _edition(title: str, names: list[str]) -> tuple[str, int] | None:
-    """Which edition of a subject a page is about: ("year", 2022) for "2022 FIFA World Cup"."""
-    words = re.findall(r"[\w-]+", TITLE_REST.sub("", title))
-    for name in names:
-        rest = [word for word in words if compact(word) not in {compact(w) for w in name.split()}]
-        if len(rest) != 1 or len(rest) + len(name.split()) != len(words):
-            continue
-        if number := re.fullmatch(r"(\d{1,4})(?:st|nd|rd|th)?", rest[0]):
-            return ("year" if named_years(rest[0]) else "number"), int(number[1])
-        if roman := _ROMAN.fullmatch(rest[0]):
-            values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
-            digits = [values[letter] for letter in roman[0]]
-            follow = [*digits[1:], 0]
-            return "number", sum(-d if d < n else d for d, n in zip(digits, follow, strict=True))
-    return None
 
 
 def mark_earlier_editions(
@@ -637,25 +618,29 @@ def mark_earlier_editions(
     """Asked about the latest of a series, what a page says of an earlier one gives way.
 
     Seen live: "Who won the last Super Bowl?" found the pages on LII, LV and LX, and offered the
-    winners of all three. An edition nothing is told of yet but its date is not the latest.
+    winners of all three. An edition nothing is told of yet but its date is not the latest. Nor
+    does anything give way to one whose page has not answered: seen live, "the Patriots finished
+    the season 14-3" was all that was held of LX, and the report was left empty.
     """
     for target in plan.targets:
-        if target.profile.recency.kind != RecencyKind.CURRENT or not any(
-            _LATEST.search(question) for question in (plan.query, target.text)
-        ):
+        if not plan.asks_for_latest(target):
             continue
         names = [n for i in target.subject_ids if (e := plan.entity(i)) for n in e.names()]
         editions: dict[str, dict[int, list[EvidenceItem]]] = defaultdict(lambda: defaultdict(list))
         for item in accepted:
             source = by_source.get(item.source_id)
-            if item.question_id == target.id and source and (at := _edition(source.title, names)):
+            if item.question_id == target.id and source and (at := edition(source.title, names)):
                 editions[at[0]][at[1]].append(item)
         for told in editions.values():
-            held = [at for at, items in told.items() if not all(map(_is_to_come, items))]
+            answered = [
+                at
+                for at, items in told.items()
+                if any(i.support == Support.DIRECT and not _is_to_come(i) for i in items)
+            ]
             for at, items in told.items():
-                if held and at < max(held):
+                if answered and at < max(answered):
                     for item in items:
-                        item.superseded_by = item.superseded_by or told[max(held)][0].id
+                        item.superseded_by = item.superseded_by or told[max(answered)][0].id
 
 
 def _is_to_come(item: EvidenceItem) -> bool:

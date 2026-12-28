@@ -242,6 +242,30 @@ def names_entity(text: str, names: list[str], other_names: list[str]) -> bool | 
     return False
 
 
+_IT = re.compile(r"\b(?:it|its|they|their)\b", re.IGNORECASE)
+_LEADS_TO_IT = re.compile(
+    r"(?:with|at|in|on|from|by|for|under|among|between|built|known|born|made|found|\w{3,}(?:ed|ing))"
+    r"\b.*,\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def speaks_of_it(text: str) -> bool:
+    """Whether a sentence says "it" of the page's subject, having named nothing else before.
+
+    "With an estimated population of 54.2 million, it is the 26th-most populous country": yes, and
+    "Designed by Skidmore, Owings & Merrill, it is the tallest building", whoever designed it.
+    "Nairobi has 4.4 million people, and it is the capital": that is Nairobi.
+    """
+    found = _IT.search(text)
+    if not found:
+        return False
+    before = text[: found.start()]
+    first, *rest = before.split() or [""]
+    plain = not tokens(first) and not any(word[:1].isupper() for word in rest)
+    return plain or _LEADS_TO_IT.match(before) is not None
+
+
 _PROPER_NAME = re.compile(r"(?<=\s)[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*")
 
 
@@ -494,6 +518,41 @@ def same_answer(question: str, left: str, right: str) -> bool:
 
 #: What follows a page's own title: its site, a subtitle, or which of several things is meant.
 TITLE_REST = re.compile(r"\s+[-\u2013\u2014|\u00b7]\s.*|\s*[:(|].*", re.DOTALL)
+
+
+_ROMAN = re.compile(r"(?=[IVXL])(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})")
+
+
+def edition(title: str, names: list[str]) -> tuple[str, int] | None:
+    """Which edition of a subject a page is about: ("year", 2022) for "2022 FIFA World Cup"."""
+    words = re.findall(r"[\w-]+", TITLE_REST.sub("", title))
+    for name in names:
+        rest = [word for word in words if compact(word) not in {compact(w) for w in name.split()}]
+        if len(rest) != 1 or len(rest) + len(name.split()) != len(words):
+            continue
+        if number := re.fullmatch(r"(\d{1,4})(?:st|nd|rd|th)?", rest[0]):
+            return ("year" if named_years(rest[0]) else "number"), int(number[1])
+        if roman := _ROMAN.fullmatch(rest[0]):
+            values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+            digits = [values[letter] for letter in roman[0]]
+            follow = [*digits[1:], 0]
+            return "number", sum(-d if d < n else d for d, n in zip(digits, follow, strict=True))
+    return None
+
+
+def newest_editions(titles: dict[str, str], names: list[str], year: int | None) -> list[str]:
+    """The keys of the pages on the two newest editions of a subject, the newest first.
+
+    Two, for the newest may not have been held yet. One of a later year than ``year`` has not.
+    """
+    found = {key: at for key, title in titles.items() if (at := edition(title, names))}
+    held = {k: at for k, at in found.items() if at[0] != "year" or not year or at[1] <= year}
+    kinds = ("year", "number")
+    newest = [sorted({at for at in held.values() if at[0] == kind})[-2:] for kind in kinds]
+    return sorted(
+        (key for key, at in held.items() if any(at in kept for kept in newest)),
+        key=lambda key: -held[key][1],
+    )
 
 
 def parse_number(value: str | None) -> float | None:
