@@ -441,6 +441,7 @@ class Retriever:
         by_action = {action.id: action for action in actions}
         host_grade = _best_grade_by_host(sources)
         read_groups = {source.host_group for source in sources if source.reviewed}
+        candidates = [c for c in candidates if not self._unrelated(c, by_action)]
         for candidate in candidates:
             candidate.score = self._score(candidate, by_action, leads, host_grade, read_groups)
         queues: dict[str, list[Candidate]] = defaultdict(list)
@@ -463,6 +464,25 @@ class Retriever:
                 if len(chosen) >= limit:
                     break
         return chosen
+
+    def _unrelated(self, candidate: Candidate, by_action: dict[str, Action]) -> bool:
+        """Whether a result names neither the subject nor one word of what was asked.
+
+        Seen live: a search for the depth of a lake also returned an adult site and a page on a
+        video game. Reading what is left over costs time, and nothing on such a page can help.
+        """
+        if candidate.lead_id is not None:
+            return False  # a page the evidence cited, which a snippet need not describe
+        text = f"{candidate.title} {candidate.snippet} {candidate.url}"
+        if mentions_any(text, self._subject_forms(candidate.subject_ids)):
+            return False
+        # Part of a name counts too: "Python (programming language)" for "Python 3.14".
+        entities = [self.plan.entity(subject_id) for subject_id in candidate.subject_ids]
+        asked = {s for e in entities if e for name in e.names() for s in stem_set(name)}
+        for action_id in candidate.action_ids:
+            if action_id in by_action:
+                asked |= {stem(token) for token in self._target_tokens(by_action[action_id])}
+        return bool(asked) and not asked & stem_set(text)
 
     def _score(
         self,

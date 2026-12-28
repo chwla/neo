@@ -740,6 +740,49 @@ class QuotedWithWhatItIs(unittest.TestCase):
         self.assertEqual(self.accept(self.IT).excerpt, self.IT)
 
 
+class ResultsWorthOpening(unittest.TestCase):
+    """Seen live: "why does sugar make children hyperactive" opened two adult sites, and others
+    Gmail's help and an airline: where a search returned little else, they were next in line."""
+
+    def opened(self, *results, **more):
+        from app.services.research.retrieval import Candidate, Retriever
+        from app.services.research.types import Action
+
+        plan = plan_for(f.EIFFEL)
+        target = plan.targets[0]
+        action = Action.model_validate({
+            "id": "a1", "target_id": target.id, "step": 1, "intent": "direct_answer",
+            "need": "insufficient", "query": "Eiffel Tower completion date", "subject_ids": ["e1"]})
+        retriever = object.__new__(Retriever)
+        retriever.plan = plan
+        found = [
+            Candidate(canonical_url=url, url=url, host=url.split("/")[2],
+                      host_group=url.split("/")[2], title=title, snippet=snippet, provider="x",
+                      rank=n, action_ids=["a1"], target_ids=[target.id], subject_ids=["e1"], **more)
+            for n, (url, title, snippet) in enumerate(results, 1)
+        ]
+        return [c.url for c in retriever.triage(found, [action], {}, [], 9)]
+
+    JUNK = ("https://mail.example/help", "Sign in to your mailbox", "Manage your storage.")
+
+    def test_what_names_nothing_asked_about_stays_closed(self):
+        page = ("https://a.example/tower", "Eiffel Tower", "Finished in 1889.")
+        self.assertEqual(self.opened(self.JUNK, page), [page[0]])
+        self.assertEqual(self.opened(self.JUNK), [])
+
+    def test_one_shared_word_is_enough(self):
+        for page in (
+            ("https://a.example/1", "Gustave Eiffel", "French engineer."),
+            ("https://b.example/2", "Paris landmarks", "Listed by date of completion."),
+            ("https://c.example/eiffel-tower", "Untitled", ""),
+        ):
+            with self.subTest(page):
+                self.assertEqual(self.opened(page), [page[0]])
+
+    def test_a_page_the_evidence_cited_is_opened_as_it_is(self):
+        self.assertEqual(self.opened(self.JUNK, lead_id="l1"), [self.JUNK[0]])
+
+
 class SourceStanding(unittest.TestCase):
     """Ownership is decided conservatively from signals, never from a name alone."""
 
