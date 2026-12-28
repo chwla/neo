@@ -1432,7 +1432,7 @@ def _accept(
         unit=_short(finding.unit),
         scope=_stated_scope(plan, finding.scope),
         qualifiers=[normalize_ws(q)[:80] for q in finding.qualifiers[:5] if normalize_ws(q)],
-        as_of=_short(finding.as_of),
+        as_of=_short(_says_as_of(excerpt) or finding.as_of),
         relevance=relevance,
         support=support,
         source_class=source.source_class,

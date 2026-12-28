@@ -32,6 +32,7 @@ from app.services.research.textutil import (
     jaccard,
     mentions_any,
     name_forms,
+    named_years,
     names_entity,
     normalize_ws,
     scope_tokens,
@@ -54,6 +55,7 @@ from app.services.research.types import (
     EvidenceTarget,
     NeedKind,
     Provenance,
+    RecencyKind,
     ReportSentence,
     ResearchMetrics,
     ResearchPlan,
@@ -534,10 +536,13 @@ _SUPPORT_RANK = {
 _FIT_RANK = {ClaimFit.ESTABLISHES: 0, ClaimFit.SUPPORTS: 1, ClaimFit.CONTEXT: 2, None: 3}
 #: A figure in a summary sentence reads as established whatever hedge surrounds it.
 _NUMBER = re.compile(r"(?<![\w.-])\d+(?:[.,]\d+)?(?![\w-])")
+#: "1.5-2 years", unlike the years "2024-25".
+_RANGE = r"(?<![\w.-])(?!(?:1\d|20)\d\d-)\d+(?:[.,]\d+)?-\d+(?:[.,]\d+)?(?![\w-])"
 SUMMARY_CLAIMS = 14
 #: An amount in digits or in words. "One" is left out: it is a pronoun more often.
 _AMOUNT = re.compile(
-    _NUMBER.pattern + r"|\b(?:once|twice|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+    rf"{_NUMBER.pattern}|{_RANGE}"
+    r"|\b(?:once|twice|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
     r"|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty"
     r"|dozen|half|hundred|thousand|million|billion|trillion)s?\b",
     re.IGNORECASE,
@@ -791,6 +796,27 @@ def _own_figures(query: str, text: str) -> set[str]:
     return set(_NUMBER.findall(text)) - set(_NUMBER.findall(query))
 
 
+_ASKS_WHO = re.compile(r"\W*(?:who|whom|whose|which)\b", re.IGNORECASE)
+
+
+def _sourced_years(context: ReportContext, claim: Claim) -> set[str]:
+    """The years a claim on the latest of something gives, as every excerpt it cites does.
+
+    Only where the question is who or which one that was. Elsewhere a year is a figure like any
+    other: "issued a dietary reference intake in 2011" says nothing of what the intake is.
+    """
+    target = context.plan.target(claim.question_id)
+    if (
+        target is None
+        or target.profile.recency.kind != RecencyKind.CURRENT
+        or not _ASKS_WHO.match(context.query)
+    ):
+        return set()
+    cited = [item for e in claim.evidence_ids if (item := context.evidence_by_id.get(e))]
+    years = [named_years(item.excerpt) for item in cited]
+    return {str(year) for year in set.intersection(*years)} if years else set()
+
+
 def _asked_numbers(query: str, text: str) -> int:
     """How many of the numbers in the question ``text`` repeats: "Python 3.14", not TensorFlow."""
     return len(set(_NUMBER.findall(text)) & set(_NUMBER.findall(query)))
@@ -834,6 +860,15 @@ _DENIES = re.compile(r"\b(?:not|never|no)\b|n['\u2019]t\b", re.IGNORECASE)
 _COMES_ABOUT = _words("happen occur get exist form start begin appear develop arise people")
 
 
+#: What an action is for, said right after it ("purr to manage pain") or soon after it.
+_FOR_THIS = re.compile(
+    r"(?:\s+\w+ly)?\s+to\s+(?!(?:an?|the|be|its?|their|his|her|\d+)\b)[a-z]+"
+    r"|[^.;]{0,40}?\b(?:because|in\s+order\s+to|so\s+that|in\s+response\s+to"
+    r"|as\s+an?\s+(?:sign|way|means|signal|form|expression|response))\b",
+    re.IGNORECASE,
+)
+
+
 def _states_cause(plan: ResearchPlan, query: str, claim: Claim) -> int:
     """How plainly a supported finding gives the cause the reader asks for, else 0.
 
@@ -861,7 +896,16 @@ def _states_cause(plan: ResearchPlan, query: str, claim: Claim) -> int:
     ):
         if re.search(rf"{first}[^.;]{{0,60}}?{second}", claim.text, re.IGNORECASE):
             return plainness
-    return 0
+    # "Why do cats purr?": what they purr for, before how long they do.
+    named = re.compile(rf"{subject}(?:\s+\w+){{0,3}}\s+$", re.IGNORECASE)
+    return int(
+        any(
+            _words(verb[0]) & said
+            and named.search(claim.text[: verb.start()])
+            and _FOR_THIS.match(claim.text, verb.end())
+            for verb in re.finditer(r"\w+", claim.text)
+        )
+    )
 
 
 def _summary_claims(context: ReportContext) -> list[Claim]:
@@ -873,7 +917,9 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
     could not confirm never does: an exact number reads as settled however the sentence around
     it is hedged. The exception is a question that asks for a figure and has no supported one:
     the figure a source states of the subject is then given with its hedge, since without it
-    the reader gets no answer.
+    the reader gets no answer. Nor is the year of the latest event, where its source gives it,
+    such a figure: "Spain won the 2026 World Cup" was left out for it, and how many titles each
+    continent has, spelled out in words, was the answer to who won the last one.
     """
     ranked = sorted(
         context.claims,
@@ -884,6 +930,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
             -_focus_score(context, claim),
             -_asked_numbers(context.query, claim.text),
             *_strength_order(context, claim),
+            _names_subject(context.plan, claim.question_id, claim.text) is not True,
         ),
     )
     core = [claim for claim in ranked if _answers_core(context, claim)]
@@ -925,7 +972,8 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
             ) or not _answers_core(context, claim):
                 continue
         if claim.support != SupportStatus.SUPPORTED:
-            if _own_figures(context.query, claim.text) and claim.id not in leads:
+            figures_given = _own_figures(context.query, claim.text) - _sourced_years(context, claim)
+            if figures_given and claim.id not in leads:
                 continue
         offered.append(claim)
     return offered[:SUMMARY_CLAIMS]
@@ -967,6 +1015,7 @@ def _summary(context: ReportContext) -> list[str]:
                 -_focus_score(context, claim),
                 -_asked_numbers(context.query, claim.text),
                 *_strength_order(context, claim),
+                _names_subject(context.plan, claim.question_id, claim.text) is not True,
             ),
             default=None,
         )

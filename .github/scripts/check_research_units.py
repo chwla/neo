@@ -95,6 +95,7 @@ class SentenceReferences(unittest.TestCase):
         self.chunk.text = said
         item = self.accept(sentence_ids=[1], claim=said)
         self.assertEqual((item.status, item.freshness_fit), ("accepted", "stale"))
+        self.assertEqual(item.as_of, "April 2021")
 
     def test_number_past_the_end_is_recovered_from_the_claim(self):
         item = self.accept(sentence_ids=[9], claim="The Eiffel Tower was finished on 31 March 1889.")
@@ -1021,6 +1022,27 @@ class AgreeingPassages(unittest.TestCase):
             with self.subTest(question):
                 self.assertFalse(self.same(question, left, right))
 
+    def test_figures_of_different_years_do_not_disagree(self):
+        # Seen live: Kenya's 54.2 million "as of mid-2026" and its census of 2019 were reported
+        # as "sources disagree", and neither was given as the answer.
+        from app.services.research.evidence_map import _pair_cause
+        from app.services.research.types import EvidenceItem
+
+        def cause(*passages):
+            return _pair_cause(*(EvidenceItem.model_validate({
+                "id": f"ev{n}", "chunk_id": "c", "source_id": f"s{n}", "claim": text,
+                "question_id": "t1", "excerpt": text, "as_of": as_of})
+                for n, (text, as_of) in enumerate(passages)))
+
+        now = ("Orrin had 54.2 million people as of mid-2026.", "2026")
+        for other, explained in (("47,564,296 people, 23 % more than in 2009.", True),
+                                 ("47,564,296 people live there.", False),
+                                 ("In 2026 there were 47,564,296 people.", False)):
+            with self.subTest(other):
+                for passages in ((now, (other, None)), ((other, None), now)):
+                    self.assertEqual(cause(*passages) == "time", explained)
+        self.assertIsNone(cause(("47 million", None), ("It was 41 million in 2009.", None)))
+
     def test_only_a_real_disagreement_is_recorded(self):
         from app.services.research.evidence import detect_contradictions
         from app.services.research.types import EvidenceItem
@@ -1896,14 +1918,15 @@ class TheFigureAskedFor(unittest.TestCase):
 
     def summary(self, question, *findings, planned=None, reworded=None, excerpt=None,
                 opposed=False, prose=None, subject="Halden Bridge", rest=False,
-                advice=False):
+                advice=False, now=False):
         """The summary of a report whose findings are (text, supported, notes...).
 
         ``planned`` is the planner's wording of the question, ``reworded`` a second one of its
         own, which the last finding answers, ``excerpt`` what the source says where that is
         not the finding's own text, ``opposed`` whether another source speaks against it, and
         ``prose`` the sentences the model writes the summary in. ``rest`` gives what follows
-        the summary instead, and ``advice`` makes the first finding a recommendation.
+        the summary instead, ``advice`` makes the first finding a recommendation, and ``now``
+        makes the question one about the present.
         """
         from app.services.research import report, verify
         from app.services.research.evidence_map import EvidenceMap
@@ -1930,6 +1953,8 @@ class TheFigureAskedFor(unittest.TestCase):
         ))
         ids = [target.id for target in plan.top_targets()]
         self.assertEqual(len(ids), 2 if reworded else 1)
+        for target in plan.targets:
+            target.profile.recency.kind = "current" if now else "timeless"
         evidence, claims = [], []
         for number, (text, supported, *notes) in enumerate(findings):
             filed = ids[-1] if number == len(findings) - 1 else ids[0]
@@ -2097,6 +2122,31 @@ class TheFigureAskedFor(unittest.TestCase):
             question, body, ("The Halden Bridge stays closed for nine weeks.", False)))
         # Where nothing else is asked, the measure's own word is what there is to go by.
         self.assertIn("412", self.summary("How long is the Halden Bridge?", body))
+
+    def test_a_range_is_a_figure_and_two_years_are_none(self):
+        question = "How long does the Halden Bridge stay closed?"
+        remark = ("The Halden Bridge closed early last winter.", False)
+        self.assertIn("1.5-2 weeks", self.summary(
+            question, remark, ("The Halden Bridge stays closed for 1.5-2 weeks.", False)))
+        from app.services.research.report import _AMOUNT
+
+        for text, amount in (("100-150 grams", True), ("in 2024-25", False), ("1939-1945", False)):
+            with self.subTest(text):
+                self.assertEqual(bool(_AMOUNT.search(text)), amount)
+
+    def test_who_was_the_latest_is_told_with_its_year(self):
+        # Seen live: "Who won the last football World Cup?" was answered with how many titles
+        # each continent has, for the finding that named Spain had a year in it.
+        ran = ("Merrow ran the Halden Bridge race of 2026.", False)
+        other = ("Towns on the coast have won thirteen Halden Bridge races.", False)
+        who = "Who ran the last Halden Bridge race?"
+        self.assertIn("Merrow", self.summary(who, other, ran, now=True))
+        for more in ({}, {"now": True, "excerpt": "Merrow ran the Halden Bridge race."}):
+            with self.subTest(more):
+                self.assertNotIn("Merrow", self.summary(who, ran, **more))
+        self.assertNotIn("2011", self.summary(
+            "What is the toll of the Halden Bridge?",
+            ("The Halden Bridge got a new toll in 2011.", False), now=True))
 
     def test_prose_does_not_give_a_date_to_something_else(self):
         # Seen live: "the first country to recognize Finland's independence on 4 January 1918"
@@ -2510,8 +2560,20 @@ class TheCauseAskedFor(unittest.TestCase):
             with self.subTest(query):
                 self.assertEqual(self.offered(query, self.ON_TOPIC, cause), [1, 0])
 
+    def test_what_it_is_done_for_is_offered_first(self):
+        # Seen live: "Why do cats purr?" had "cats also purr to manage pain", and opened with
+        # "cats purr for most of their lifespan".
+        for purpose in ("The Halden Bridge also sways to shed the wind.",
+                        "The Halden Bridge sways gently to shed wind.",
+                        "The Halden Bridge can sway in strong wind as a way of shedding load."):
+            with self.subTest(purpose):
+                self.assertEqual(self.offered(self.WHY, self.ON_TOPIC, (purpose, True)), [1, 0])
+
     def test_nothing_else_is_taken_for_the_cause(self):
-        for remark in ("The Halden Bridge is older than the town, and may sway.",
+        for remark in ("The Halden Bridge sways for most of the winter.",
+                       "The Halden Bridge can sway from a few seconds to a few minutes.",
+                       "The Halden Bridge sways to the left.",
+                       "The Halden Bridge is older than the town, and may sway.",
                        "The town may sway because of heavy rain.",
                        "The Halden Bridge is old. The trees sway because of wind.",
                        # The cause of something else about it.

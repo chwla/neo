@@ -429,6 +429,10 @@ _UNITS = {
 _SAME_MEASURE = 0.02
 
 
+def named_years(text: str) -> set[int]:
+    return {int(year) for year in _YEAR.findall(text)}
+
+
 def _measures(text: str) -> dict[str, list[float]]:
     """The figures a passage gives, by unit; "" holds counts of three digits or more."""
     found: dict[str, list[float]] = defaultdict(list)

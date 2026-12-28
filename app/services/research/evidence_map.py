@@ -16,7 +16,7 @@ from collections import defaultdict
 
 from app.services.research.authority import ISSUER_ROLES
 from app.services.research.policy import ResearchPolicy
-from app.services.research.textutil import compact, parse_date, scope_conflict
+from app.services.research.textutil import compact, named_years, parse_date, scope_conflict
 from app.services.research.types import (
     AuthorityKind,
     Basis,
@@ -648,6 +648,11 @@ def _pair_cause(left: EvidenceItem, right: EvidenceItem) -> ContradictionCause |
     left_date, right_date = parse_date(left.as_of), parse_date(right.as_of)
     if left_date and right_date and left_date != right_date:
         return ContradictionCause.TIME
+    for dated, other in ((left_date, right), (right_date, left)):
+        # "54.2 million as of mid-2026" and a census that names no later year than 2019.
+        years = named_years(other.excerpt)
+        if dated and not other.as_of and years and max(years) < dated.year:
+            return ContradictionCause.TIME
     return None
 
 
