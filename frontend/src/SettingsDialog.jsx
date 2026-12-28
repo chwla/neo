@@ -980,6 +980,7 @@ export default function SettingsDialog({
         </Group>
         <Group title="Background">
           <BackgroundSettings
+            theme={theme}
             background={background}
             intensity={intensity}
             onBackgroundChange={onBackgroundChange}

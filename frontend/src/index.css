@@ -67,6 +67,11 @@
   --neo-faint: var(--neo-fg-14);
   --neo-green: var(--neo-accent);
 
+  /* -- motion. Fast out of the gate and long to settle; the second runs a
+        little past its mark and comes back, for things that land. --------- */
+  --ease-out: cubic-bezier(.16, 1, .3, 1);
+  --ease-land: cubic-bezier(.22, 1.25, .36, 1);
+
   /* -- accent at alpha. There is no single translucent accent: the sheet uses
         it at two dozen strengths, and before this they were all written out
         as rgba(57, 255, 20, ...) and so could not follow a theme. --------- */
@@ -319,6 +324,76 @@
   --neo-chat-ink: #e8e9f7;
 }
 
+/* --- Sakura ------------------------------------------------------------- */
+/* Blossom at night. The ground is a plum so dark it reads as black beside the
+   pink, which is what keeps this from being Crimson made lighter: there the
+   accent is a warning light, here it is a petal. */
+[data-theme="sakura"] {
+  color-scheme: dark;
+  --neo-accent: #ff9ec4;
+  --neo-on-accent: #2b0a1a;
+  --neo-ink: #fdeef5;
+  --neo-bg: #120a11;
+  --neo-sidebar: #170d16;
+  --neo-panel: #1d121b;
+  --neo-panel-raised: #241722;
+  --neo-panel-menu: #2d1d2a;
+  --neo-line: #33212f;
+  --neo-line-bright: #523449;
+  --neo-bubble: #3a2535;
+  --neo-danger: #ff6b6b;
+  --neo-warn: #ffc255;
+  --neo-success: #6ee7a8;
+  --neo-info: #8ecbff;
+  --neo-chat-ink: #fdeef5;
+}
+
+/* --- Lagoon ------------------------------------------------------------- */
+/* Deep water with light coming down through it. */
+[data-theme="lagoon"] {
+  color-scheme: dark;
+  --neo-accent: #2ee6c5;
+  --neo-on-accent: #03201b;
+  --neo-ink: #e4fbf6;
+  --neo-bg: #04100f;
+  --neo-sidebar: #061514;
+  --neo-panel: #0a1c1a;
+  --neo-panel-raised: #0e2422;
+  --neo-panel-menu: #132d2a;
+  --neo-line: #17332f;
+  --neo-line-bright: #255049;
+  --neo-bubble: #1b3a36;
+  --neo-danger: #ff6b6b;
+  --neo-warn: #ffc255;
+  --neo-success: #8be86f;
+  --neo-info: #5cc8ff;
+  --neo-chat-ink: #e4fbf6;
+}
+
+/* --- Dusk --------------------------------------------------------------- */
+/* The last ten minutes of a sunset: peach light on a violet ground. The two
+   are far apart on the wheel, so the backgrounds, which take their second and
+   third colour from the accent's neighbours, run from gold to rose here. */
+[data-theme="dusk"] {
+  color-scheme: dark;
+  --neo-accent: #ffa26b;
+  --neo-on-accent: #2a1005;
+  --neo-ink: #fbeee8;
+  --neo-bg: #130f1e;
+  --neo-sidebar: #181327;
+  --neo-panel: #1e1830;
+  --neo-panel-raised: #251e3a;
+  --neo-panel-menu: #2e2647;
+  --neo-line: #342b4f;
+  --neo-line-bright: #4f4173;
+  --neo-bubble: #3a2f57;
+  --neo-danger: #ff6b7a;
+  --neo-warn: #ffd166;
+  --neo-success: #6ee7a8;
+  --neo-info: #8fb8ff;
+  --neo-chat-ink: #fbeee8;
+}
+
 /* --- Paper ------------------------------------------------------------- */
 [data-theme="paper"] {
   color-scheme: light;
@@ -366,6 +441,9 @@
 [data-theme="ice"],
 [data-theme="mono"],
 [data-theme="indigo"],
+[data-theme="sakura"],
+[data-theme="lagoon"],
+[data-theme="dusk"],
 [data-theme="paper"] {
   --neo-danger-text: color-mix(in srgb, var(--neo-danger) 70%, var(--neo-fg-6));
   --neo-danger-bright: color-mix(in srgb, var(--neo-danger) 82%, var(--neo-fg-1));
@@ -801,7 +879,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--neo-green); }
 .neo-shell { width: 100%; max-width: none; flex: 1; overflow-y: auto; padding: 20px 40px 176px; }
 .neo-shell > * { max-width: 860px; margin-right: auto; margin-left: auto; }
 .neo-empty-state { padding: min(22vh, 160px) 0 24px; text-align: center; }
-.neo-title { margin: 0; color: var(--neo-text); font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
+.neo-title { margin: 0; color: var(--neo-text); font-size: clamp(32px, 3.4vw, 46px); font-weight: 600; letter-spacing: -.02em; }
 .neo-subtitle { margin: 8px 0 28px; color: var(--neo-fg-12); font-size: 14px; }
 .neo-card, .neo-error { border: 1px solid var(--neo-line); border-radius: 2px; background: var(--neo-panel); padding: 12px 14px; color: var(--neo-fg-10); font-size: 12px; }
 .neo-error { border-left: 2px solid var(--neo-danger); color: var(--neo-danger-text); }
@@ -5992,6 +6070,8 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
      are absolute, and it was already their containing block by virtue of being
      positioned. */
   contain: paint;
+  /* Comes up out of the dark once, when the page opens. */
+  animation: neo-fade 1.1s ease-out;
 }
 /* Both canvases fill the layer and overlap; document order puts the diffusion
    buffer under the marks. Absolute rather than stacked in flow, and no z-index
@@ -6116,14 +6196,15 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
     color-mix(in srgb, var(--neo-bg) 6%, transparent) 100%);
 }
 
-/* 3. The composer card supplies one filter pass. The former 5px then 14px
-   Gaussian blurs combine to about 15px; multiplying their saturation gains
-   likewise retains the card's colour without filtering the full strip first.
-   The existing tint, accent edge and inset highlight keep its separation. */
+/* 3. The composer card supplies one filter pass, a single 15px blur. Its
+   saturation is applied once: squared, it turned the edge of a reply scrolled
+   under the card into a block of pure accent, and the placeholder on top of
+   that fell to less than half its contrast. The tint is the most a pane may
+   carry before it stops being glass, for the same reason. */
 [data-chat-bg] .chat-input-shell {
-  background: color-mix(in srgb, var(--neo-bg) 10%, transparent);
-  -webkit-backdrop-filter: blur(15px) saturate(calc(var(--glass-sat) * var(--glass-sat))) brightness(var(--glass-lift));
-  backdrop-filter: blur(15px) saturate(calc(var(--glass-sat) * var(--glass-sat))) brightness(var(--glass-lift));
+  background: color-mix(in srgb, var(--neo-bg) 15%, transparent);
+  -webkit-backdrop-filter: blur(15px) saturate(var(--glass-sat)) brightness(var(--glass-lift));
+  backdrop-filter: blur(15px) saturate(var(--glass-sat)) brightness(var(--glass-lift));
   box-shadow:
     0 18px 44px -10px var(--neo-shadow-a55),
     0 0 34px var(--neo-accent-a05),
@@ -6192,6 +6273,43 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
   background: color-mix(in srgb, var(--neo-bg) 80%, transparent);
 }
 
+/* The bright backgrounds (`bright` in backgrounds/index.js) fill the window with
+   light, where the tints above were measured over fields that are almost empty.
+   A star behind a caption is nothing; the hem of an aurora is brighter than the
+   caption. So the same panes, from the same tokens, carry more of their own
+   colour here, and the field shows through as colour rather than as detail. */
+[data-chat-field="bright"] .neo-sidebar {
+  background: color-mix(in srgb, var(--neo-sidebar) 74%, transparent);
+}
+[data-chat-field="bright"] .chat-input-shell {
+  background: color-mix(in srgb, var(--neo-bg) 66%, transparent);
+}
+[data-chat-field="bright"] .settings-dialog,
+[data-theme="paper"][data-chat-field="bright"] .settings-dialog {
+  background: color-mix(in srgb, var(--neo-bg) 84%, transparent);
+}
+/* Paper loses contrast to a field faster than a dark ground does, since every
+   mark on it is a shadow behind text that is already grey. */
+[data-theme="paper"][data-chat-field="bright"] .neo-sidebar {
+  background: color-mix(in srgb, var(--neo-sidebar) 88%, transparent);
+}
+[data-theme="paper"][data-chat-field="bright"] .chat-input-shell {
+  background: color-mix(in srgb, var(--neo-bg) 82%, transparent);
+}
+/* The names over the messages are the one text with no surface of its own. */
+[data-chat-field="bright"] .message-sender {
+  text-shadow: 0 0 3px var(--neo-bg), 0 0 8px var(--neo-bg), 0 1px 2px var(--neo-bg);
+}
+/* On the empty chat the field is at full strength right behind the name. */
+[data-chat-field="bright"] :is(.neo-title, .neo-subtitle) {
+  color: var(--neo-ink);
+  text-shadow: 0 0 4px var(--neo-bg), 0 0 14px var(--neo-bg), 0 0 30px var(--neo-bg);
+}
+/* The field is the view while the chat is empty, and the backdrop once there is
+   something to read. Opacity on the layer, so the compositor does it alone. */
+[data-chat-field="bright"] .chat-bg-layer { transition: opacity .9s ease; }
+[data-chat-field="bright"] .chat-bg-layer.is-calm { opacity: .72; }
+
 /* Light rendering (`performance.js`): the field is one still frame and each
    glass pane becomes a plain tinted one. A `backdrop-filter` re-runs whenever
    what is beneath it changes -- the transcript scrolling under the composer,
@@ -6240,10 +6358,19 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
 }
 
 /* --- the background picker ------------------------------------------------
-   Reuses the theme picker's cards. There is no swatch: five chips can show what
-   a palette looks like, but nothing still can show what motion looks like, so
-   the name and the sentence carry it and the preview is the panel behind the
-   dialog. */
+   The theme picker's cards with a picture on top, drawn by the background itself
+   in the theme that is on (backgrounds/preview.js). It is one still frame: the
+   moving preview is the window behind the dialog. */
+.bg-grid { grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); }
+.bg-card { position: relative; flex-direction: column; align-items: stretch; gap: 9px; padding: 0 0 11px; overflow: hidden; }
+.bg-card-preview { display: block; aspect-ratio: 2 / 1; background: var(--neo-bg); overflow: hidden; }
+.bg-card-preview canvas { display: block; width: 100%; height: 100%; opacity: 0; transition: opacity .35s ease, transform .5s cubic-bezier(.2, .7, .2, 1); }
+.bg-card-preview canvas.is-painted { opacity: 1; }
+.theme-card:hover .bg-card-preview canvas { transform: scale(1.06); }
+.theme-card:active .bg-card-preview canvas { transform: scale(1.02); transition-duration: 0s; }
+.bg-card .theme-card-text { padding: 0 12px; }
+.bg-card .theme-card-check { position: absolute; top: 7px; right: 7px; display: none; width: 20px; height: 20px; place-items: center; border-radius: 50%; background: var(--neo-accent); color: var(--neo-on-accent); font-size: 11px; font-weight: 700; }
+.bg-card.is-selected .theme-card-check { display: grid; }
 .bg-intensity { display: flex; align-items: center; gap: 6px; }
 .bg-intensity-label { margin-right: 4px; font-size: 11px; color: var(--neo-muted); }
 .bg-intensity-option {
@@ -6266,4 +6393,86 @@ a.rs-srccard:hover > .ws-icon { color: var(--neo-green); }
   padding: 1rem;
   border: 1px solid var(--border, #555);
   border-radius: 0.5rem;
+}
+
+/* --- motion ----------------------------------------------------------------
+   Every movement here answers something the person did or shows something that
+   arrived. Three rules hold for all of it: only `transform` and `opacity` move,
+   so the compositor does the work and a busy model cannot make it stutter; it
+   starts on the frame of the action and nothing waits for it to end; and it is
+   over in about a fifth of a second. Hover and press states stay instant, as
+   they are above.
+
+   Reduced motion and Light rendering turn the whole section off at the end. */
+@keyframes neo-fade { from { opacity: 0; } }
+@keyframes neo-dim { from { opacity: .4; } }
+@keyframes neo-rise { from { transform: translateY(12px) scale(.98); } }
+@keyframes neo-unfold { from { transform: translateY(-5px) scale(.96); } }
+@keyframes neo-unfold-up { from { transform: translateY(6px) scale(.96); } }
+
+/* Dialogs come up out of the page and menus unfold from the control that opened
+   them. Neither starts from nothing: what was asked for is on screen, and can be
+   clicked, on the first frame. */
+.modal-backdrop { animation: neo-dim .14s ease-out; }
+.modal-backdrop > * { animation: neo-rise .24s var(--ease-out); }
+.composer-menu { transform-origin: 0 100%; animation: neo-unfold-up .16s var(--ease-out); }
+.row-actions-menu, .nw-menu, .nw-popover { transform-origin: 100% 0; animation: neo-unfold .15s var(--ease-out); }
+
+/* What was sent leaves the composer and lands. The reply opens where it will be
+   written, from its own corner. */
+@keyframes neo-land { from { opacity: 0; transform: translateY(26px) scale(.94); } }
+@keyframes neo-open { from { opacity: 0; transform: translateY(8px) scale(.97); } }
+.neo-chat-message.user.is-arriving { animation: none; }
+.neo-chat-message.assistant.is-arriving { animation: none; }
+.neo-chat-message.user.is-arriving .message-stack { transform-origin: 100% 100%; animation: neo-land .34s var(--ease-land); }
+.neo-chat-message.assistant.is-arriving .message-stack { transform-origin: 0 0; animation: neo-open .3s var(--ease-out); }
+
+/* A line of light crossing the top of the reply for as long as Neo is working.
+   A child that slides inside a clipped strip, so it costs one small layer. */
+@keyframes neo-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+.pending-message-bubble::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  border-radius: 16px 16px 0 0;
+  background: var(--neo-accent-a12);
+}
+.pending-message-bubble::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 40%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--neo-accent), transparent);
+  animation: neo-sweep 1.7s cubic-bezier(.45, .05, .55, .95) infinite;
+}
+.pending-message-bubble { overflow: hidden; }
+
+.chat-input-form .send-button { transition: transform .22s var(--ease-land); }
+.chat-input-form .send-button:active:not(:disabled) { transform: scale(.88); transition-duration: 0s; }
+
+/* The first thing anybody sees. The field comes up out of the dark, then the
+   name, then what it is. Once per visit to an empty chat. */
+@keyframes neo-title-in { from { opacity: 0; transform: translateY(14px) scale(.965); } }
+.neo-title { animation: neo-title-in .7s var(--ease-out) .06s backwards; }
+.neo-subtitle { animation: neo-title-in .7s var(--ease-out) .16s backwards; }
+
+/* A new theme opens out from the card that was clicked (reveal.js). */
+@keyframes neo-reveal {
+  from { clip-path: circle(0 at var(--reveal-x) var(--reveal-y)); }
+  to { clip-path: circle(var(--reveal-reach) at var(--reveal-x) var(--reveal-y)); }
+}
+.is-revealing::view-transition-old(root) { animation: none; }
+.is-revealing::view-transition-new(root) { animation: neo-reveal .52s cubic-bezier(.4, 0, .2, 1); mix-blend-mode: normal; }
+
+[data-render="light"] :is(.modal-backdrop, .modal-backdrop > *, .composer-menu, .row-actions-menu, .nw-menu,
+  .nw-popover, .is-arriving .message-stack, .chat-bg-layer, .neo-title, .neo-subtitle) { animation: none; }
+[data-render="light"] .pending-message-bubble::after { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .modal-backdrop, .modal-backdrop > *, .composer-menu, .row-actions-menu, .nw-menu, .nw-popover,
+  .neo-chat-message.is-arriving .message-stack, .chat-bg-layer, .neo-title, .neo-subtitle { animation: none; }
+  .pending-message-bubble::after { display: none; }
+  [data-chat-field="bright"] .chat-bg-layer, .bg-card-preview canvas { transition: none; }
 }

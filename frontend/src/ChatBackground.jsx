@@ -27,20 +27,25 @@
  * observers, no loop.
  */
 
-import { memo, useEffect, useRef } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 import { effectById } from "./backgrounds/effects.js";
 import { intensityById } from "./backgrounds/index.js";
 import { createEngine } from "./backgrounds/engine.js";
-import { noteFrameInterval, renderTier, subscribeRenderTier } from "./performance.js";
+import { subscribeFieldPulse } from "./fieldPulse.js";
+import { isGenerating, noteFrameInterval, renderTier, subscribeRenderTier } from "./performance.js";
 
 const isLight = () => renderTier() === "light";
 
-function ChatBackground({ background, intensity }) {
+//: What a browser without WebGL gets in place of a background that needs it.
+const WITHOUT_WEBGL = "gradient";
+
+function ChatBackground({ background, intensity, calm = false }) {
   const hostRef = useRef(null);
   const canvasRef = useRef(null);
   const bloomRef = useRef(null);
-  const effect = effectById(background);
+  const [refused, setRefused] = useState(null);
+  const effect = effectById(refused && refused === background ? WITHOUT_WEBGL : background);
 
   useEffect(() => {
     if (!effect || !hostRef.current || !canvasRef.current) return undefined;
@@ -53,13 +58,19 @@ function ChatBackground({ background, intensity }) {
       isLight,
       subscribeTier: subscribeRenderTier,
       onFrameInterval: noteFrameInterval,
+      isBusy: isGenerating,
+      onUnsupported: () => setRefused(effect.id),
     });
+    const unsubscribe = subscribeFieldPulse(() => engine.pulse());
     //: The cleanup is the whole contract with StrictMode, which mounts this
     //: twice in development. It also runs on every change of effect or
     //: intensity, because both are in the dependency list -- switching
     //: backgrounds tears the old engine down before building the new one
     //: rather than leaving its loop running against the same canvas.
-    return () => engine.destroy();
+    return () => {
+      unsubscribe();
+      engine.destroy();
+    };
   }, [effect, intensity]);
 
   if (!effect) return null;
@@ -73,7 +84,7 @@ function ChatBackground({ background, intensity }) {
 
   return (
     <div
-      className={`chat-bg-layer ${sparse ? "has-wash" : ""}`.trim()}
+      className={`chat-bg-layer${sparse ? " has-wash" : ""}${calm ? " is-calm" : ""}`}
       ref={hostRef}
       aria-hidden="true"
     >
@@ -87,7 +98,9 @@ function ChatBackground({ background, intensity }) {
           of the field to be a backdrop on its own, so it gets no second canvas
           and no reduction rather than an element the engine would skip. */}
       {sparse && <canvas className="chat-bg-diffusion" ref={bloomRef} />}
-      <canvas className="chat-bg-marks" ref={canvasRef} />
+      {/* Keyed by effect, because a canvas that has once been drawn on in 2D
+          can never be given a WebGL context, nor the other way round. */}
+      <canvas className="chat-bg-marks" key={effect.id} ref={canvasRef} />
     </div>
   );
 }

@@ -62,6 +62,24 @@ export const THEMES = [
     swatch: ["#7c83ff", "#16161c", "#202029", "#464657", "#e8e9f7"],
   },
   {
+    id: "sakura",
+    name: "Sakura",
+    description: "Blossom pink on midnight plum. Made for Petals and Koi pond.",
+    swatch: ["#ff9ec4", "#120a11", "#1d121b", "#523449", "#fdeef5"],
+  },
+  {
+    id: "lagoon",
+    name: "Lagoon",
+    description: "Sea-glass green over deep water. Made for Aurora and Moonlit sea.",
+    swatch: ["#2ee6c5", "#04100f", "#0a1c1a", "#255049", "#e4fbf6"],
+  },
+  {
+    id: "dusk",
+    name: "Dusk",
+    description: "Peach light on a violet evening. Made for Black hole and Silk.",
+    swatch: ["#ffa26b", "#130f1e", "#1e1830", "#4f4173", "#fbeee8"],
+  },
+  {
     id: "paper",
     name: "Paper",
     description: "The light one: ink on warm off-white, for working in daylight.",

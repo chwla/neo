@@ -18,6 +18,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { reveal } from "./reveal.js";
 import { DEFAULT_THEME_ID, THEMES, applyTheme } from "./themes.js";
 
 /** One theme's card: its name, what it is for, and its palette. */
@@ -28,7 +29,7 @@ function ThemeCard({ theme, selected, onChoose }) {
       role="radio"
       aria-checked={selected}
       className={`theme-card ${selected ? "is-selected" : ""}`.trim()}
-      onClick={() => onChoose(theme.id)}
+      onClick={(event) => onChoose(theme.id, event)}
     >
       <span className="theme-card-swatch" aria-hidden="true">
         {theme.swatch.map((color, i) => (
@@ -60,7 +61,7 @@ export default function AppearanceSettings({ theme, onThemeChange }) {
 
   useEffect(() => () => { aliveRef.current = false; }, []);
 
-  const choose = useCallback(async (next) => {
+  const choose = useCallback(async (next, event) => {
     if (next === theme) return;
     const previous = theme;
     const write = (writeRef.current += 1);
@@ -68,8 +69,18 @@ export default function AppearanceSettings({ theme, onThemeChange }) {
     // Paint first: the point of the picker is seeing the change, and waiting for
     // a round trip to the local server before showing it makes the choice feel
     // like it did not take.
-    applyTheme(next);
-    onThemeChange(next);
+    let undone = false;
+    //: From the card that was chosen; a key press has no position, so its card's
+    //: middle stands in for one.
+    const card = event?.currentTarget?.getBoundingClientRect?.();
+    const point = event?.detail && event.clientX
+      ? { x: event.clientX, y: event.clientY }
+      : card && { x: card.left + card.width / 2, y: card.top + card.height / 2 };
+    reveal(point, () => {
+      if (undone) return;
+      applyTheme(next);
+      onThemeChange(next);
+    });
     setError("");
     setSaving(true);
     try {
@@ -80,6 +91,7 @@ export default function AppearanceSettings({ theme, onThemeChange }) {
       applyTheme(config.theme);
       onThemeChange(config.theme);
     } catch (caught) {
+      undone = true;
       if (!current()) return;
       applyTheme(previous);
       onThemeChange(previous);

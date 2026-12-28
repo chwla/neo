@@ -20,6 +20,9 @@
 //: select; nothing is mounted for it: `ChatBackground` renders null.
 export const DEFAULT_BACKGROUND_ID = "jellyfish";
 
+//: `bright` marks a background that fills the window with light instead of
+//: scattering marks over it. The glass panes over one of those need a firmer
+//: tint for their small text to stay readable, see `[data-chat-field]`.
 export const BACKGROUNDS = [
   {
     id: "none",
@@ -30,6 +33,48 @@ export const BACKGROUNDS = [
     id: "jellyfish",
     name: "Jellyfish",
     description: "Translucent bells drifting upward, trailing tentacles behind them.",
+  },
+  {
+    id: "aurora",
+    bright: true,
+    name: "Aurora",
+    description: "Curtains of light folding over a night sky.",
+  },
+  {
+    id: "blackhole",
+    bright: true,
+    name: "Black hole",
+    description: "A burning disc, bent over and under the shadow it circles.",
+  },
+  {
+    id: "galaxy",
+    bright: true,
+    name: "Galaxy",
+    description: "Thousands of stars turning on two long arms.",
+  },
+  {
+    id: "tide",
+    bright: true,
+    name: "Moonlit sea",
+    description: "Moonlight breaking up on slow water.",
+  },
+  {
+    id: "silk",
+    bright: true,
+    name: "Silk",
+    description: "Folds of cloth catching the light as they slide.",
+  },
+  {
+    id: "koi",
+    bright: true,
+    name: "Koi pond",
+    description: "Koi gliding under lily pads. They hurry when you send a message.",
+  },
+  {
+    id: "petals",
+    bright: true,
+    name: "Petals",
+    description: "Blossom tumbling past on the wind, some of it close enough to blur.",
   },
   {
     id: "stars",
@@ -95,4 +140,6 @@ export function applyBackground(id, root = document.documentElement) {
   } else {
     delete root.dataset.chatBg;
   }
+  if (BY_ID.get(id)?.bright) root.dataset.chatField = "bright";
+  else delete root.dataset.chatField;
 }

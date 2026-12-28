@@ -100,13 +100,38 @@ const MAX_BLOOM_GAIN = 16;
 //: it arrives as a glow instead of as a staircase.
 const BLOOM_BLUR = 1;
 
+//: What a shader background may cost while a reply is being written. The model
+//: may be running on the same graphics chip, and the reply matters more.
+const BUSY_FPS = 30;
+
+/**
+ * A WebGL context for the marks canvas, and whether it is a real one.
+ *
+ * Without a graphics driver a browser draws WebGL on the processor, which is
+ * exactly the machine that cannot spare it. That one still gets the picture,
+ * as a single still frame.
+ */
+function openWebgl(canvas) {
+  const asked = { alpha: true, antialias: false, depth: false, stencil: false, powerPreference: "low-power" };
+  const gl = canvas.getContext("webgl", { ...asked, failIfMajorPerformanceCaveat: true });
+  if (gl) return { gl, software: false };
+  return { gl: canvas.getContext("webgl", asked), software: true };
+}
+
 export function createEngine(canvas, host, options) {
   const effect = options.effect;
   const intensity = options.intensity;
-  const ctx = canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-  if (!ctx || !host || !effect) {
-    return { destroy() {} };
+  const shaded = effect?.surface === "webgl";
+  const usable = canvas && typeof canvas.getContext === "function" && host && effect;
+  const opened = usable && shaded ? openWebgl(canvas) : null;
+  const gl = opened ? opened.gl : null;
+  const ctx = usable && !shaded ? canvas.getContext("2d") : gl;
+  if (!ctx) {
+    //: No WebGL at all. `ChatBackground` answers with one that needs none.
+    if (usable && shaded) options.onUnsupported?.();
+    return { destroy() {}, pulse() {} };
   }
+  const softwareGl = Boolean(opened && opened.software);
 
   //: Declared by the effect, because how much diffusion a field needs is a
   //: property of what it paints. An effect that names no gain wants none: Waves
@@ -157,7 +182,10 @@ export function createEngine(canvas, host, options) {
   const tierIsLight = typeof options.isLight === "function" ? options.isLight : () => false;
   const onFrameInterval = typeof options.onFrameInterval === "function" ? options.onFrameInterval : null;
 
-  const wantsStillness = () => Boolean(motionQuery && motionQuery.matches) || tierIsLight();
+  const wantsStillness = () => Boolean(motionQuery && motionQuery.matches) || tierIsLight() || softwareGl;
+
+  const isBusy = typeof options.isBusy === "function" ? options.isBusy : () => false;
+  const frameRate = () => Math.min(budget.fps, effect.fps || 60, shaded && isBusy() ? BUSY_FPS : 60);
 
   /**
    * Reduce the frame just painted into the diffusion buffer.
@@ -216,9 +244,15 @@ export function createEngine(canvas, host, options) {
     //: Reset the state an effect is allowed to change, so a module that leaves
     //: the context in "lighter" cannot tint the one that replaces it -- the
     //: canvas outlives the effect when the picker switches.
-    ctx.globalCompositeOperation = "source-over";
-    ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, width, height);
+    if (shaded) {
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    } else {
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, width, height);
+    }
 
     //: Taking the frame apart, in development only. Two halves of the paint can
     //: each be switched off and each be timed, because "the background is slow"
@@ -260,7 +294,7 @@ export function createEngine(canvas, host, options) {
     }
     lastRefresh = now;
     const since = lastMs === null ? 0 : now - lastMs;
-    const period = 1000 / budget.fps;
+    const period = 1000 / frameRate();
     if (lastMs !== null && now < nextPaintMs - FRAME_SLACK_MS) return;
     // Carry the deadline remainder so 144Hz does not collapse to 48fps.
     nextPaintMs = lastMs === null ? now + period : nextPaintMs + period;
@@ -276,14 +310,21 @@ export function createEngine(canvas, host, options) {
     paint(dt);
     if (budget.record(now, performance.now() - started)) {
       resizePending = true;
-      nextPaintMs = now + 1000 / budget.fps;
+      nextPaintMs = now + 1000 / frameRate();
     }
+    if (instance.failed?.()) giveUp();
   }
 
   function stop() {
     running = false;
     if (frameHandle) cancelAnimationFrame(frameHandle);
     frameHandle = 0;
+  }
+
+  /** The driver refused the shader. Rare, and not something to leave a hole for. */
+  function giveUp() {
+    stop();
+    options.onUnsupported?.();
   }
 
   /**
@@ -294,7 +335,14 @@ export function createEngine(canvas, host, options) {
   function paintStill() {
     stop();
     if (destroyed || !instance || !width || !height || document.hidden) return;
-    paint(0);
+    //: A shader may still be compiling, and a still field gets one chance to
+    //: be drawn. Held in the same handle as the loop, so `stop` cancels it.
+    if (instance.ready && !instance.ready()) {
+      frameHandle = requestAnimationFrame(paintStill);
+      return;
+    }
+    if (instance.failed?.()) giveUp();
+    else paint(0);
   }
 
   function start() {
@@ -320,7 +368,7 @@ export function createEngine(canvas, host, options) {
   }
 
   function sizeCanvas() {
-    dpr = backgroundDpr(width, height, window.devicePixelRatio, budget.level);
+    dpr = backgroundDpr(width, height, window.devicePixelRatio, budget.level) * (effect.resolution || 1);
     //: Assigning width/height resets the whole 2D state, transform included,
     //: so the scale has to go on afterwards or every effect draws at 1x in the
     //: corner of a 2x buffer.
@@ -328,7 +376,7 @@ export function createEngine(canvas, host, options) {
     canvas.height = Math.max(1, Math.floor(height * dpr));
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
-    ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+    if (!shaded) ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
 
     //: Deliberately not scaled by the device pixel ratio: this buffer is meant
     //: to be coarse, and it is stretched back over the field by the compositor.
@@ -350,6 +398,26 @@ export function createEngine(canvas, host, options) {
     }
   }
 
+  const build = () => effect.create({ width, height, palette, intensity, gl, dpr: () => dpr });
+
+  //: A browser may take a WebGL context back: a driver restarts, a laptop
+  //: changes graphics chips. Everything made in it is gone, so the background is
+  //: made again when the browser offers a new one.
+  function onContextLost(event) {
+    event.preventDefault?.();
+    stop();
+    instance = null;
+  }
+  function onContextRestored() {
+    if (destroyed || !width || !height) return;
+    instance = build();
+    start();
+  }
+  if (shaded) {
+    canvas.addEventListener?.("webglcontextlost", onContextLost);
+    canvas.addEventListener?.("webglcontextrestored", onContextRestored);
+  }
+
   function measure() {
     if (destroyed) return;
     const rect = host.getBoundingClientRect();
@@ -360,7 +428,8 @@ export function createEngine(canvas, host, options) {
       stop();
       return;
     }
-    const nextDpr = backgroundDpr(nextWidth, nextHeight, window.devicePixelRatio, budget.level);
+    const nextDpr = backgroundDpr(nextWidth, nextHeight, window.devicePixelRatio, budget.level)
+      * (effect.resolution || 1);
     if (nextWidth === width && nextHeight === height && nextDpr === dpr) return;
     const resized = nextWidth !== width || nextHeight !== height;
     width = nextWidth;
@@ -372,7 +441,7 @@ export function createEngine(canvas, host, options) {
     if (instance && resized) {
       instance.resize(width, height);
     } else if (!instance) {
-      instance = effect.create({ width, height, palette, intensity });
+      instance = build();
     }
 
     if (wantsStillness()) paintStill();
@@ -418,6 +487,10 @@ export function createEngine(canvas, host, options) {
   measure();
 
   return {
+    /** Something was sent. A field that is standing still stays still. */
+    pulse() {
+      if (running) instance?.pulse?.();
+    },
     getStats() {
       return { quality: budget.level, fps: budget.fps, dpr, pixels: canvas.width * canvas.height };
     },
@@ -431,6 +504,10 @@ export function createEngine(canvas, host, options) {
       document.removeEventListener("visibilitychange", onVisibility);
       if (motionQuery) motionQuery.removeEventListener("change", onMotionPreferenceChange);
       unsubscribeTier?.();
+      if (shaded) {
+        canvas.removeEventListener?.("webglcontextlost", onContextLost);
+        canvas.removeEventListener?.("webglcontextrestored", onContextRestored);
+      }
       instance?.destroy?.();
       instance = null;
       // Release GPU backing stores even if a detached DOM node is retained.

@@ -19,16 +19,20 @@ import {
   INTENSITIES,
   applyBackground,
 } from "./backgrounds/index.js";
+import { paintPreviews } from "./backgrounds/preview.js";
 
-function BackgroundCard({ background, selected, onChoose }) {
+function BackgroundCard({ background, selected, onChoose, canvasRef }) {
   return (
     <button
       type="button"
       role="radio"
       aria-checked={selected}
-      className={`theme-card ${selected ? "is-selected" : ""}`.trim()}
+      className={`theme-card bg-card ${selected ? "is-selected" : ""}`.trim()}
       onClick={() => onChoose(background.id)}
     >
+      <span className="bg-card-preview" aria-hidden="true">
+        {background.id !== "none" && <canvas ref={canvasRef} width="480" height="240" />}
+      </span>
       <span className="theme-card-text">
         <strong>{background.name}</strong>
         <small>{background.description}</small>
@@ -41,6 +45,7 @@ function BackgroundCard({ background, selected, onChoose }) {
 }
 
 export default function BackgroundSettings({
+  theme,
   background,
   intensity,
   onBackgroundChange,
@@ -57,6 +62,13 @@ export default function BackgroundSettings({
   const writeRef = useRef(0);
 
   useEffect(() => () => { aliveRef.current = false; }, []);
+
+  //: The cards' pictures, drawn again when the theme changes under them.
+  const canvases = useRef(new Map());
+  useEffect(() => paintPreviews(
+    [...canvases.current].map(([id, canvas]) => ({ id, canvas })),
+    (id) => { canvases.current.get(id)?.classList.add("is-painted"); },
+  ), [theme]);
 
   const save = useCallback(async (patch) => {
     const previous = { background, intensity };
@@ -104,13 +116,17 @@ export default function BackgroundSettings({
         system asks for reduced motion.
       </p>
 
-      <div className="theme-grid" role="radiogroup" aria-label="Background">
+      <div className="theme-grid bg-grid" role="radiogroup" aria-label="Background">
         {BACKGROUNDS.map((entry) => (
           <BackgroundCard
             key={entry.id}
             background={entry}
             selected={entry.id === background}
             onChoose={(id) => save({ background: id })}
+            canvasRef={(canvas) => {
+              if (canvas) canvases.current.set(entry.id, canvas);
+              else canvases.current.delete(entry.id);
+            }}
           />
         ))}
       </div>

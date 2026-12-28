@@ -42,6 +42,9 @@ VALID_THEMES = (
     "ice",
     "mono",
     "indigo",
+    "sakura",
+    "lagoon",
+    "dusk",
     "paper",
 )
 
@@ -55,6 +58,13 @@ DEFAULT_BACKGROUND = "jellyfish"
 VALID_BACKGROUNDS = (
     "none",
     "jellyfish",
+    "aurora",
+    "blackhole",
+    "galaxy",
+    "tide",
+    "silk",
+    "koi",
+    "petals",
     "stars",
     "rain",
     "gradient",

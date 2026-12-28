@@ -18,6 +18,7 @@ import { visibleSystemNav } from "./systemNav.js";
 import { replaceRange } from "./voice/insertion.js";
 import { useDictation } from "./voice/useDictation.js";
 import ChatBackground from "./ChatBackground.jsx";
+import { pulseField } from "./fieldPulse.js";
 import { DEFAULT_THEME_ID, applyTheme } from "./themes.js";
 import {
   DEFAULT_BACKGROUND_ID,
@@ -4656,6 +4657,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     if (requestId === null) {
       return;
     }
+    pulseField();
 
     const selectedSource = sharedChatMessage?.chatId === activeChat?.id
       ? sharedChatMessage : null;
@@ -5564,7 +5566,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             chat by name, and the mode is a live control in the composer -- so
             the bar was a rule drawn across the field for two labels. The other
             six views keep theirs. */}
-        <ChatBackground background={background} intensity={intensity} />
+        <ChatBackground background={background} intensity={intensity} calm={!showEmptyState} />
         <section className="neo-shell" ref={transcriptRef}>
           {showEmptyState && (
             <div className="neo-empty-state">

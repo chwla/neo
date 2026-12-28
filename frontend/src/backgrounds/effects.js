@@ -3,19 +3,26 @@
  *
  * Separate from `index.js` so that the catalogue stays importable without
  * pulling in any drawing code -- the picker and both test suites read the
- * catalogue, and none of them wants four canvas modules loaded to do it.
+ * catalogue, and none of them wants eleven canvas modules loaded to do it.
  *
  * "none" has no entry here on purpose. It is not an effect that draws nothing;
  * it is the absence of an effect, and `ChatBackground` returns null for it so
  * no canvas and no engine are ever created.
  */
 
+import aurora from "./aurora.js";
+import blackhole from "./blackhole.js";
+import galaxy from "./galaxy.js";
 import gradient from "./gradient.js";
 import jellyfish from "./jellyfish.js";
+import koi from "./koi.js";
+import petals from "./petals.js";
 import rain from "./rain.js";
+import silk from "./silk.js";
 import stars from "./stars.js";
+import tide from "./tide.js";
 
-const MODULES = [jellyfish, stars, rain, gradient];
+const MODULES = [jellyfish, aurora, blackhole, galaxy, tide, silk, koi, petals, stars, rain, gradient];
 
 const BY_ID = new Map(MODULES.map((module) => [module.id, module]));
 
