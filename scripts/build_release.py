@@ -21,8 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 #: What running Neo needs; the rest of the repository stays out.
-SHIPPED = ["app", "scripts/setup_searxng.py", "scripts/setup_native_runtime.py", "pyproject.toml",
-           "uv.lock", "README.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+SHIPPED = ["app", "docker/searxng/settings.yml", "scripts/setup_searxng.py",
+           "scripts/setup_native_runtime.py", "pyproject.toml", "uv.lock", "README.md", "LICENSE",
+           "NOTICE", "THIRD_PARTY_NOTICES.md"]
 
 
 def main() -> None:

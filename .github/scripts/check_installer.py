@@ -96,6 +96,14 @@ def main() -> None:
         neo = Installed(home, release)
         assert neo.install().returncode == 0 and len(neo.versions()) == 1, "the install failed"
 
+        # Files Neo reads beside its code: without this one the built-in search never starts.
+        app = home / neo.versions()[0]
+        subprocess.run(
+            [str(app / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")), "-c",
+             "from app.services.search.searxng_embedded import _settings_path as path; "
+             "assert path().is_file(), path()"],
+            cwd=app, env={**neo.env, "NEO_DATA_DIR": str(work / "check")}, check=True)
+
         first, _ = neo.start()
         page = get(PORT)
         script = re.search(r'/assets/[^"]+\.js', page)
