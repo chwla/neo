@@ -78,8 +78,13 @@ def stop(process: subprocess.Popen, port: int) -> None:
     else:
         process.send_signal(signal.SIGINT)
     process.wait(60)
-    with socket.socket() as probe:
-        assert probe.connect_ex(("127.0.0.1", port)) != 0, "Neo still answers after it was stopped"
+    # On Windows the process waited for is neo.cmd: the Neo it started ends a moment later.
+    for _ in range(40):
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                return
+        time.sleep(0.25)
+    raise AssertionError("Neo still answers after it was stopped")
 
 
 def main() -> None:
