@@ -100,6 +100,17 @@ const MAX_BLOOM_GAIN = 16;
 //: it arrives as a glow instead of as a staircase.
 const BLOOM_BLUR = 1;
 
+//: The same softening for Safari, whose canvas has no filters: the buffer drawn
+//: three times, a cell and a fifth apart, once across and once down. Between two
+//: cells the browser mixes them, so three draws weigh five cells 1 4 6 4 1, which
+//: is a Gaussian of one cell. [how far, how much]; the shares add up to one.
+const SOFTEN = [[-1.2, 5 / 16], [0, 6 / 16], [1.2, 5 / 16]];
+
+//: Safari also stretches a small canvas over the page in visible steps, though
+//: `drawImage` stretches it smoothly. There the buffer is drawn this much larger
+//: first, which leaves the page steps of three pixels to hide instead of twelve.
+const SMOOTH_STRETCH = 4;
+
 //: What a shader background may cost while a reply is being written. The model
 //: may be running on the same graphics chip, and the reply matters more.
 const BUSY_FPS = 30;
@@ -164,6 +175,10 @@ export function createEngine(canvas, host, options) {
   let bloomHeight = 0;
   //: Canvas2D filters are not universal; the field must work without them.
   let bloomBlurs = false;
+  //: Where the light is gathered and amplified: the bloom canvas itself, or without
+  //: filters a small canvas of our own, with a second one `beside` it to soften in.
+  let cells = bloomCtx;
+  let beside = null;
 
   const motionQuery =
     typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
@@ -201,6 +216,33 @@ export function createEngine(canvas, host, options) {
   const isBusy = typeof options.isBusy === "function" ? options.isBusy : () => false;
   const frameRate = () => Math.min(budget.fps, effect.fps || 60, shaded && isBusy() ? BUSY_FPS : 60);
 
+  /** Draw `from` onto an empty `to`, spread along one axis and `gain` times as bright. */
+  function spread(from, to, across, gain) {
+    to.clearRect(0, 0, bloomWidth, bloomHeight);
+    to.globalCompositeOperation = "lighter";
+    for (const [offset, share] of SOFTEN) {
+      to.globalAlpha = share * gain;
+      to.drawImage(from.canvas, across ? offset : 0, across ? 0 : offset);
+    }
+    to.globalAlpha = 1;
+    to.globalCompositeOperation = "source-over";
+  }
+
+  /**
+   * What `blur()` does, without it. Returns how many of the doublings are done.
+   *
+   * Each of the two passes may already double, and does while there are doublings
+   * to do: the faintest marks are one or two parts in 255 here, and a share of that
+   * would be rounded away before the gain could bring it back.
+   */
+  function soften() {
+    const first = bloomDoublings > 0 ? 1 : 0;
+    const second = bloomDoublings > 1 ? 1 : 0;
+    spread(cells, beside, true, 1 + first);
+    spread(beside, cells, false, 1 + second);
+    return first + second;
+  }
+
   /**
    * Reduce the frame just painted into the diffusion buffer.
    *
@@ -220,29 +262,34 @@ export function createEngine(canvas, host, options) {
     //: Entered with the context in its default state and left that way, which
     //: is what the restore at the end is for -- nothing else touches this
     //: context, so it does not need resetting on the way in as well.
-    bloomCtx.clearRect(0, 0, bloomWidth, bloomHeight);
+    cells.clearRect(0, 0, bloomWidth, bloomHeight);
     //: Feature-detected rather than assumed: a browser without Canvas2D filters
-    //: gets the reduction it always got, which is the faceted version rather
-    //: than a broken one.
+    //: has the same softening done by hand.
     // Keep reduction and blur in one draw. A separate reduced scratch canvas
     // added a copy; keeping this direct reduced measured diffusion time 12–28%.
-    if (bloomBlurs) bloomCtx.filter = `blur(${BLOOM_BLUR}px)`;
-    bloomCtx.drawImage(canvas, 0, 0, bloomWidth, bloomHeight);
-    if (bloomBlurs) bloomCtx.filter = "none";
+    if (bloomBlurs) cells.filter = `blur(${BLOOM_BLUR}px)`;
+    cells.drawImage(canvas, 0, 0, bloomWidth, bloomHeight);
+    if (bloomBlurs) cells.filter = "none";
+    const done = beside ? soften() : 0;
 
     //: The amplification passes are deliberately unfiltered. Each one is the
     //: buffer drawn onto itself, so a filter here would blur what is already
     //: blurred, once per doubling, and the spread would compound into a wash.
-    bloomCtx.globalCompositeOperation = "lighter";
-    for (let pass = 0; pass < bloomDoublings; pass += 1) {
-      bloomCtx.drawImage(bloom, 0, 0);
+    const buffer = beside ? cells.canvas : bloom;
+    cells.globalCompositeOperation = "lighter";
+    for (let pass = done; pass < bloomDoublings; pass += 1) {
+      cells.drawImage(buffer, 0, 0);
     }
     if (bloomRemainder > 0.01) {
-      bloomCtx.globalAlpha = bloomRemainder;
-      bloomCtx.drawImage(bloom, 0, 0);
-      bloomCtx.globalAlpha = 1;
+      cells.globalAlpha = bloomRemainder;
+      cells.drawImage(buffer, 0, 0);
+      cells.globalAlpha = 1;
     }
-    bloomCtx.globalCompositeOperation = "source-over";
+    cells.globalCompositeOperation = "source-over";
+    if (beside) {
+      bloomCtx.clearRect(0, 0, bloom.width, bloom.height);
+      bloomCtx.drawImage(buffer, 0, 0, bloom.width, bloom.height);
+    }
   }
 
   function paint(dt) {
@@ -407,16 +454,24 @@ export function createEngine(canvas, host, options) {
     if (bloomCtx) {
       bloomWidth = Math.max(1, Math.round(width / BLOOM_SCALE));
       bloomHeight = Math.max(1, Math.round(height / BLOOM_SCALE));
-      bloom.width = bloomWidth;
-      bloom.height = bloomHeight;
-      //: Assigning the size reset the context, so the smoothing that does the
-      //: averaging has to be re-asked for here rather than once at startup.
-      bloomCtx.imageSmoothingEnabled = true;
-      bloomCtx.imageSmoothingQuality = "high";
-      //: Re-checked here for the same reason the smoothing is: assigning the
-      //: size resets the context, and a stub context in a test has neither.
       bloomBlurs = typeof bloomCtx.filter === "string";
-
+      if (!bloomBlurs && !beside && typeof document !== "undefined") {
+        const [first, second] = [0, 1].map(() => document.createElement("canvas").getContext("2d"));
+        if (first && second) [cells, beside] = [first, second];
+      }
+      const stretch = beside ? SMOOTH_STRETCH : 1;
+      bloom.width = bloomWidth * stretch;
+      bloom.height = bloomHeight * stretch;
+      if (beside) {
+        for (const { canvas: small } of [cells, beside]) [small.width, small.height] = [bloomWidth, bloomHeight];
+      }
+      //: Assigning the size reset the contexts, so the smoothing that does the
+      //: averaging has to be re-asked for here rather than once at startup.
+      for (const context of new Set([bloomCtx, cells, beside])) {
+        if (!context) continue;
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = "high";
+      }
     }
   }
 
@@ -539,6 +594,7 @@ export function createEngine(canvas, host, options) {
       // Release GPU backing stores even if a detached DOM node is retained.
       canvas.width = canvas.height = 0;
       if (bloom) bloom.width = bloom.height = 0;
+      if (beside) for (const { canvas: small } of [cells, beside]) small.width = small.height = 0;
       host.style?.removeProperty("--bg-wash-transform");
     },
   };

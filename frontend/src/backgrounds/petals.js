@@ -36,6 +36,12 @@ function petalPath(ctx, s) {
   ctx.closePath();
 }
 
+//: The picture the branch is drawn in, and where the corner of the window is in it.
+const BRANCH = { width: 700, height: 470, corner: 40, detail: 1.5 };
+//: A twig ends this far from the picture's edge: a flower and its stalk fit in
+//: between, and none is cut off in a straight line.
+const ROOM = 46;
+
 /** Where a branch goes and what is on it, in its own space, from the corner. */
 function growBranch() {
   const wood = [];
@@ -59,6 +65,7 @@ function growBranch() {
       bend *= 0.86;
       const turn = angle + bend + (Math.random() - 0.5) * 0.16;
       const [nx, ny] = [x + Math.cos(turn) * step, y + Math.sin(turn) * step];
+      if (nx < BRANCH.corner + ROOM - BRANCH.width || ny > BRANCH.height - BRANCH.corner - ROOM) break;
       wood.push([x, y, nx, ny, Math.max(0.9, girth * (1 - 0.8 * u))]);
       angle += bend;
       [x, y] = [nx, ny];
@@ -85,8 +92,6 @@ function growBranch() {
   limb(20, 60, 2.42, 330, 7, 0);
   return { wood, flowers };
 }
-
-const BRANCH = { width: 700, height: 470, detail: 1.5 };
 
 export default {
   id: "petals",
@@ -164,7 +169,7 @@ export default {
       const ctx = picture.getContext("2d");
       ctx.scale(BRANCH.detail, BRANCH.detail);
       //: The corner is the branch's origin; it grows down and to the left.
-      ctx.translate(BRANCH.width - 40, 40);
+      ctx.translate(BRANCH.width - BRANCH.corner, BRANCH.corner);
       ctx.lineCap = "round";
       ctx.strokeStyle = rgba(blend(accent, isLight ? ink : bg, isLight ? 0.45 : 0.42), 1);
       for (const [x, y, nx, ny, girth] of grown.wood) {
@@ -233,7 +238,7 @@ export default {
         ctx.rotate(swing - gust * 0.03);
         ctx.scale(reach, reach);
         ctx.globalAlpha = Math.min(1, 0.62 * lift);
-        ctx.drawImage(branch, -(BRANCH.width - 40), -40, BRANCH.width, BRANCH.height);
+        ctx.drawImage(branch, BRANCH.corner - BRANCH.width, -BRANCH.corner, BRANCH.width, BRANCH.height);
         ctx.restore();
 
         for (const petal of petals) {
