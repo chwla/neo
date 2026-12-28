@@ -1,16 +1,54 @@
 # Neo
 
-Neo is a local-first personal AI and software-work platform. It combines persistent
-conversation, typed long-term memory, grounded web and live-data answers, project and
-knowledge management, guarded coding workflows, agents, and user-configured connectors in
-one profile-scoped application.
+Neo is a personal AI that runs on your own computer. Chat with a model on your machine, ask
+questions that need the web and see the sources, get a researched report, keep notes and tasks,
+let Neo remember what you tell it, and have an agent work on your code with your approval.
 
-The production image serves the current React interface and the FastAPI API from the same
-origin. Data stays in local SQLite databases and local workspace directories unless a user
-explicitly invokes a configured model, search provider, GitHub connection, or connected
-Google account.
+Your chats, notes and memories are files on your computer. They stay there unless you use a
+model, search provider, GitHub connection or Google account that is somewhere else; a web search
+sends its search words to the search provider.
 
-## What the platform includes
+## Install
+
+One command installs Neo for you alone; no administrator, Python or Node.js is needed.
+
+**macOS or Linux**, in a terminal:
+
+```bash
+curl -LsSf https://github.com/chwla/neo/releases/latest/download/install.sh | sh
+```
+
+**Windows**, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/chwla/neo/releases/latest/download/install.ps1 | iex"
+```
+
+Then:
+
+1. Install [Ollama](https://ollama.com/download), which runs the models, and open it.
+2. Start **Neo** from Spotlight, your applications menu or the Start menu. It opens in your
+   browser. Keep the window it starts in open: closing it stops Neo.
+3. Create a profile. If Ollama has no chat model yet, Neo suggests one that fits your computer.
+
+The first start also fetches Neo's built-in web search in the background (about 100 MB on disk);
+other search providers answer until it is ready.
+
+**Update:** run the same command again. Your data is kept.
+
+**Remove:** delete Neo's folder, which deletes your data too, and the shortcut:
+
+| | Neo's folder (your data is in `data`) | Shortcut |
+|---|---|---|
+| macOS | `~/Library/Application Support/Neo` | `~/Applications/Neo.app` and `~/.local/bin/neo` |
+| Linux | `~/.local/share/neo` | `~/.local/share/applications/neo.desktop` and `~/.local/bin/neo` |
+| Windows | `%LOCALAPPDATA%\Neo` | **Neo** in the Start menu |
+
+macOS on Apple Silicon is the main target of this beta. What works where is under
+[Supported platforms](#supported-platforms-and-browsers); Docker and running from source are
+under [Other ways to run Neo](#other-ways-to-run-neo).
+
+## What Neo includes
 
 - Persistent chat with resumable background generations, progressive output, editable and
   rerunnable user messages, model-provided thinking traces, and provider/model/token/timing
@@ -165,30 +203,7 @@ handled; separate multiple roots with `;` when configuring a native Windows Neo,
 Line endings are preserved: editing one line of a CRLF file leaves the rest of the file
 untouched, on every platform.
 
-## Quick start
-
-### Install
-
-One command installs Neo for you alone; no administrator, Python or Node.js is needed. On macOS
-or Linux, in a terminal:
-
-```bash
-curl -LsSf https://github.com/chwla/neo/releases/latest/download/install.sh | sh
-```
-
-On Windows, in PowerShell:
-
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/chwla/neo/releases/latest/download/install.ps1 | iex"
-```
-
-Then start **Neo** from Spotlight, your applications menu or the Start menu; it opens in your
-browser. To run models on your computer, install [Ollama](https://ollama.com/download) as well.
-
-Run the same command again to update. The program and your data are kept apart, in
-`~/Library/Application Support/Neo` (macOS), `~/.local/share/neo` (Linux) or
-`%LOCALAPPDATA%\Neo` (Windows): an update replaces the `app-*` folder and never touches `data`.
-To remove Neo, delete that folder; that deletes your data too.
+## Other ways to run Neo
 
 ### Local development
 
@@ -220,8 +235,9 @@ lower bounds, and installing from it alone resolves to a different, untested set
 server with Ctrl+C: it exits within a few seconds even while a browser tab holds a stream open.
 
 Web search needs no setup: the first start installs Neo's built-in SearXNG in the background
-(about 20 MB into `data/searxng`, its packages kept apart from Neo's), and it is the default
-search provider. Run `python scripts/setup_searxng.py` to install it ahead of time instead.
+(about 100 MB, into your application-data folder, its packages kept apart from Neo's), and it is
+the default search provider. Run `python scripts/setup_searxng.py` to install it ahead of time
+instead.
 
 In another terminal:
 

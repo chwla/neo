@@ -172,8 +172,10 @@ NEO_DEFAULT_MODEL=llama3.2:3b
 ```
 
 Web search works with nothing to configure. Neo's built-in SearXNG is the default provider, and
-Neo installs it by itself the first time it starts (about 20 MB, into `data/searxng`, with its
-packages kept apart from Neo's own); searches use DuckDuckGo and Bing until it is ready. To do
+Neo installs it by itself the first time it starts (about 100 MB, into your application-data
+folder: `~/Library/Application Support/Neo/searxng` on macOS, `%LOCALAPPDATA%\Neo\searxng` on
+Windows, `~/.local/share/neo/searxng` on Linux; its packages are kept apart from Neo's own).
+Searches use DuckDuckGo, Bing and Wikipedia until it is ready. To do
 that ahead of time, or on a machine that should not download on its own
 (`NEO_SEARXNG_AUTO_INSTALL=false`), run `python scripts/setup_searxng.py` once. Each profile can
 pick another provider, or turn search off, in Settings > Web search.
@@ -268,7 +270,7 @@ Set `NEO_SEARCH_PROVIDER` to one of:
 
 | Value | Needs |
 |---|---|
-| `searxng` | **Default.** Built into the Docker image; a local install fetches it on first start, or with `python scripts/setup_searxng.py`, into `NEO_SEARXNG_SOURCE_DIR` (default `data/searxng`). Runs on Windows, macOS and Linux. |
+| `searxng` | **Default.** Built into the Docker image; a local install fetches it on first start, or with `python scripts/setup_searxng.py`, into `NEO_SEARXNG_SOURCE_DIR` (default: `searxng` in Neo's application-data folder). Runs on Windows, macOS and Linux. |
 | `external_searxng` | `NEO_SEARXNG_URL` pointing at your own instance. |
 | `duckduckgo`, `bing_html` | Nothing (keyless; can be rate-limited or blocked on some networks). |
 | `tavily`, `brave`, `serper` | An API key: `NEO_TAVILY_API_KEY`, `NEO_BRAVE_API_KEY`, `NEO_SERPER_API_KEY`. |
