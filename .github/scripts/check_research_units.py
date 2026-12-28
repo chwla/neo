@@ -758,10 +758,13 @@ class ResultsWorthOpening(unittest.TestCase):
         from app.services.research.types import Action
 
         plan = plan_for(f.EIFFEL)
+        plan.query = "When was the iron tower in Paris finished?"
         target = plan.targets[0]
+        target.text = "On which date was construction of the Eiffel Tower completed?"
         action = Action.model_validate({
             "id": "a1", "target_id": target.id, "step": 1, "intent": "direct_answer",
-            "need": "insufficient", "query": "Eiffel Tower completion date", "subject_ids": ["e1"]})
+            "need": "insufficient", "query": "Eiffel Tower completion official academic record",
+            "subject_ids": ["e1"]})
         retriever = object.__new__(Retriever)
         retriever.plan = plan
         found = [
@@ -779,14 +782,19 @@ class ResultsWorthOpening(unittest.TestCase):
         self.assertEqual(self.opened(self.JUNK, page), [page[0]])
         self.assertEqual(self.opened(self.JUNK), [])
 
-    def test_one_shared_word_is_enough(self):
+    def test_a_word_of_the_subject_or_of_the_question_as_typed_is_enough(self):
         for page in (
             ("https://a.example/1", "Gustave Eiffel", "French engineer."),
-            ("https://b.example/2", "Paris landmarks", "Listed by date of completion."),
+            ("https://b.example/2", "Iron in architecture", "A short history."),
             ("https://c.example/eiffel-tower", "Untitled", ""),
         ):
             with self.subTest(page):
                 self.assertEqual(self.opened(page), [page[0]])
+
+    def test_words_only_the_plan_used_must_be_several(self):
+        few = ("https://a.example/1", "Hosting models for academic use", "An official pilot.")
+        several = ("https://b.example/2", "Date of completion", "Construction ended in March.")
+        self.assertEqual(self.opened(few, several), [several[0]])
 
     def test_a_page_the_evidence_cited_is_opened_as_it_is(self):
         self.assertEqual(self.opened(self.JUNK, lead_id="l1"), [self.JUNK[0]])
@@ -1023,6 +1031,27 @@ class AgreeingPassages(unittest.TestCase):
         self.assertEqual(len(groups("It is 330 metres tall.", "It rises to 300 m.")), 1)
         self.assertEqual(
             len(groups("It is 330 m tall.", "It is not 330 m tall.", polarity="negates")), 1)
+
+
+class WordsOfASearch(unittest.TestCase):
+    """Seen live: the search on mouldy bread ended in "academic publication", and seven of the
+    fifteen pages opened were papers about universities and language models."""
+
+    def test_the_kind_of_record_is_named_only_where_one_is_sought(self):
+        from app.services.research.evidence_map import EvidenceMap
+        from app.services.research.policy import POLICIES
+        from app.services.research.strategy import _action_payload
+        from app.services.research.types import Action
+
+        plan = plan_for(f.EIFFEL)
+        told = {}
+        for intent in ("direct_answer", "corroborate", "locate_origin", "accessible_copy"):
+            action = Action.model_validate({"id": "a1", "target_id": plan.targets[0].id, "step": 1,
+                                            "intent": intent, "need": "insufficient"})
+            payload = _action_payload(
+                action, plan, EvidenceMap(plan, POLICIES[DepthMode.QUICK]), {}, [])
+            told[intent] = {"authority_kind", "record_form", "published_by"} & set(payload)
+        self.assertEqual([len(told[i]) for i in told], [0, 0, 3, 3])
 
 
 class SourceStanding(unittest.TestCase):

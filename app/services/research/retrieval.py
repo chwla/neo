@@ -66,6 +66,8 @@ ENCYCLOPEDIA = "wikipedia"
 LOOKUPS_PER_RUN = 4
 ARTICLES_PER_LOOKUP = 3
 LOOKUP_CHARS = 160
+#: How many words of the plan's own make a result worth opening that has none of the person's.
+PLANNED_WORDS = 3
 #: Pages a site whose readability is unknown may have in one fetch wave.
 _PROBES_PER_SITE = 1
 #: Account and app screens, recognised by the first path segment or the query string only, so
@@ -550,10 +552,13 @@ class Retriever:
         return chosen
 
     def _unrelated(self, candidate: Candidate, by_action: dict[str, Action]) -> bool:
-        """Whether a result names neither the subject nor one word of what was asked.
+        """Whether a result names neither the subject nor what was asked.
 
         Seen live: a search for the depth of a lake also returned an adult site and a page on a
         video game. Reading what is left over costs time, and nothing on such a page can help.
+        One word of the person's own will do. Words only the plan uses are often no more than
+        "official" or "academic", which got 147 pages opened on record and gave four facts, so a
+        page needs several of those.
         """
         if candidate.lead_id is not None:
             return False  # a page the evidence cited, which a snippet need not describe
@@ -563,10 +568,13 @@ class Retriever:
         # Part of a name counts too: "Python (programming language)" for "Python 3.14".
         entities = [self.plan.entity(subject_id) for subject_id in candidate.subject_ids]
         asked = {s for e in entities if e for name in e.names() for s in stem_set(name)}
+        asked |= stem_set(self.plan.query)
+        planned: set[str] = set()
         for action_id in candidate.action_ids:
             if action_id in by_action:
-                asked |= {stem(token) for token in self._target_tokens(by_action[action_id])}
-        return bool(asked) and not asked & stem_set(text)
+                planned |= {stem(token) for token in self._target_tokens(by_action[action_id])}
+        says = stem_set(text)
+        return bool(asked) and not asked & says and len(planned & says) < PLANNED_WORDS
 
     def _score(
         self,

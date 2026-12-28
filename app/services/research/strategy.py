@@ -97,10 +97,9 @@ _QUERY_OUTPUT_TOKENS = 40
 QUERY_INSTRUCTIONS = """\
 Write one web search query for each research action.
 
-Each action gives the research question, its subjects, what kind of authority would settle it,
-the form an original record would take, the intent, queries already tried, and any record the
-evidence has already cited. Intents:
-- direct_answer: find sources that state the answer.
+Each action gives the research question, its subjects, the intent, queries already tried, and any
+record the evidence has already cited. Intents:
+- direct_answer: find sources that state the answer, in the words such a page would use.
 - locate_origin: find the original record itself (the publication, filing, legal text,
   dataset, documentation, announcement or release notes that first established it). The action
   gives the kind of body that publishes such a record and the form it takes: word the query in
@@ -668,12 +667,14 @@ def _action_payload(
             for sid in action.subject_ids
             if (entity := plan.entity(sid))
         ],
-        "authority_kind": target.profile.authority_kind.value,
-        "record_form": target.profile.record_form.value,
-        "published_by": target.profile.originator.value,
         "tried_queries": tried[-6:],
     }
     if action.intent in (Intent.LOCATE_ORIGIN, Intent.ACCESSIBLE_COPY):
+        # Told for every search, a model put "academic publication" into the one on mouldy
+        # bread, and papers about universities were opened.
+        payload["authority_kind"] = target.profile.authority_kind.value
+        payload["record_form"] = target.profile.record_form.value
+        payload["published_by"] = target.profile.originator.value
         payload["record_terms"] = origin_terms(target, action.attempt)
     lead = by_lead.get(action.lead_id or "")
     if lead is not None:
