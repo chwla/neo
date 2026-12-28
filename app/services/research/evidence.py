@@ -1596,7 +1596,7 @@ def _subject_attribution(
             return RejectionReason.WRONG_ENTITY, "stated"
         if not besides and not heading & alike:
             return RejectionReason.WRONG_ENTITY, "stated" if names_it else "inferred"
-    if in_excerpt & asked:
+    if in_excerpt & asked or _names_what_the_question_does(plan, target, excerpt):
         return None, "stated"
     if in_excerpt & rivals:
         return RejectionReason.WRONG_ENTITY, "stated"
@@ -1612,6 +1612,16 @@ def _subject_attribution(
     # With no other subject in sight there is nothing to confuse the fact with, whether or not
     # the passage repeats the subject's name: it stands as inferred, which the audit checks.
     return None, "inferred"
+
+
+def _names_what_the_question_does(plan: ResearchPlan, target: EvidenceTarget, text: str) -> bool:
+    """Whether ``text`` has the name the question itself uses for a subject the plan describes.
+
+    Seen live: "Saturn has 293 moons" was refused as being about something else, for the subject
+    was "second largest planet", though the question read "How many moons does Saturn have?".
+    """
+    name = plan.name_put_for_subject(target)
+    return bool(name) and names_as_words(text, [name])
 
 
 def _stated_scope(plan: ResearchPlan, value: str | None) -> str | None:

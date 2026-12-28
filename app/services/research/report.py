@@ -33,6 +33,7 @@ from app.services.research.textutil import (
     mentions_any,
     name_forms,
     named_years,
+    names_as_words,
     names_entity,
     normalize_ws,
     scope_tokens,
@@ -190,6 +191,7 @@ class ReportContext:
     #: Filled while rendering: what each line of the report stands on.
     sentences: list[ReportSentence] = field(default_factory=list)
     section: str = ""
+    today: date | None = None
     _by_id: dict[str, Claim] = field(default_factory=dict)
 
     def of_type(self, *types: ClaimType) -> list[Claim]:
@@ -357,9 +359,12 @@ def render(
     metrics: ResearchMetrics,
     llm_factory: LLMFactory,
     llm_budget: LLMBudget,
+    today: date | None = None,
 ) -> RenderedReport:
     if not isinstance(verified, VerifiedClaimSet):
         raise TypeError("report.render requires claims produced by verify.audit")
+    items = {item.id: item for item in evidence}
+    pages = {source.id: source for source in sources}
     context = ReportContext(
         query=query,
         depth=depth,
@@ -367,12 +372,15 @@ def render(
         claims=_select_findings(
             verified.claims,
             depth,
-            {e.id: e for e in evidence},
-            lambda claim: _figure_words(plan, query, claim) or _states_cause(plan, query, claim),
+            items,
+            lambda claim: _figure_words(
+                plan, query, claim, _on_its_page(plan, items, pages, claim)
+            )
+            or _states_cause(plan, query, claim),
         ),
         removed_count=len(verified.removed),
-        evidence_by_id={item.id: item for item in evidence},
-        sources_by_id={source.id: source for source in sources},
+        evidence_by_id=items,
+        sources_by_id=pages,
         emap=emap,
         groups=groups,
         comparison=comparison,
@@ -382,6 +390,7 @@ def render(
         stop_detail=stop_detail,
         metrics=metrics,
         unverified=verified.unverified,
+        today=today,
     )
     used_sources: list[str] = []
     cited_ids = [e for claim in context.claims for e in claim.evidence_ids]
@@ -697,14 +706,32 @@ def _names_subject(plan: ResearchPlan, question_id: str | None, text: str) -> bo
         names_entity(text, e.names(), [n for o in entities if o.id != e.id for n in o.names()])
         for e in subjects
     }
+    if target and (name := plan.name_put_for_subject(target)) and names_as_words(text, [name]):
+        return True
     return True if True in answers else None if None in answers or not answers else False
 
 
-def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
+def _speaks_of_it(text: str) -> bool:
+    """Whether a sentence says "it" of the page's subject, having named nothing else before.
+
+    "With an estimated population of 54.2 million, it is the 26th-most populous country": yes.
+    "Nairobi has 4.4 million people, and it is the capital": that is Nairobi.
+    """
+    found = re.search(r"\b(?:it|its|they|their)\b", text, re.IGNORECASE)
+    before = text[: found.start()].split() if found else []
+    return bool(found) and not tokens(" ".join(before[:1])) and not any(
+        word[:1].isupper() for word in before[1:]
+    )
+
+
+def _figure_words(
+    plan: ResearchPlan, query: str, claim: Claim, on_its_page: bool = False
+) -> int:
     """How many of the question's own words stand beside the figure it asks for, else 0.
 
     "How many" is answered by a number, of the subject asked about, next to more of the
     question than the subject's name. Always 0 for a question that asks for something else.
+    ``on_its_page`` says the claim is cited to a page titled with that subject, which "it" is.
     """
     target = plan.target(claim.question_id)
     if target is None or (_QUESTION.match(query) and not ASKS_FIGURE.search(query)):
@@ -715,7 +742,10 @@ def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
     if len(core) == 1 and core[0].id in (target.id, target.parent_id):
         asked.append(query)
     kinds = [kind for question in asked if (kind := ASKS_FIGURE.search(question))]
-    if not kinds or _names_subject(plan, claim.question_id, claim.text) is False:
+    if not kinds or (
+        _names_subject(plan, claim.question_id, claim.text) is False
+        and not (on_its_page and _speaks_of_it(claim.text))
+    ):
         return 0
     names = {word for e in plan.understanding.entities for n in e.names() for word in _words(n)}
     wanted = [
@@ -740,19 +770,38 @@ def _measured_as(question: str) -> set[str]:
     return _words(" ".join(_MEASURED_AS.get(word, "") for word in words))
 
 
-def _titled_with_subject(context: ReportContext, claim: Claim, source_id: str) -> bool:
+def _on_its_page(
+    plan: ResearchPlan,
+    evidence: dict[str, EvidenceItem],
+    sources: dict[str, ResearchSource],
+    claim: Claim,
+) -> bool:
+    """Whether all a claim cites is on pages titled with the subject it is filed under."""
+    cited = [item for eid in claim.evidence_ids if (item := evidence.get(eid))]
+    return bool(cited) and all(
+        _titled_with_subject(plan, claim, sources.get(item.source_id)) for item in cited
+    )
+
+
+def _figure_given(context: ReportContext, claim: Claim) -> int:
+    on_its_page = _on_its_page(context.plan, context.evidence_by_id, context.sources_by_id, claim)
+    return _figure_words(context.plan, context.query, claim, on_its_page)
+
+
+def _titled_with_subject(
+    plan: ResearchPlan, claim: Claim, source: ResearchSource | None
+) -> bool:
     """Whether a page's title is the subject's name: "African bush elephant - Wikipedia".
 
     Such a page says "fully grown males weigh 6 t" and has no need to repeat of what.
     """
-    source = context.sources_by_id.get(source_id)
-    target = context.plan.target(claim.question_id)
+    target = plan.target(claim.question_id)
     if source is None or target is None:
         return False
     title = compact(re.split(r"\s+[-\u2013\u2014|]\s+", source.title or "")[0])
     return bool(title) and any(
         title in (compact(name), f"{compact(name)}s")
-        for e in context.plan.understanding.entities
+        for e in plan.understanding.entities
         if e.id in target.subject_ids
         for name in e.names()
     )
@@ -760,10 +809,19 @@ def _titled_with_subject(context: ReportContext, claim: Claim, source_id: str) -
 
 def _states_figure(context: ReportContext, claim: Claim) -> bool:
     """Whether a claim gives the figure asked for, as its source states it of the subject."""
-    if not _figure_words(context.plan, context.query, claim):
+    if not _figure_given(context, claim):
         return False
     if claim.support == SupportStatus.SUPPORTED:
         return True
+    # "Rising 5,642 m above sea level" is how tall it is, in words the question does not use.
+    given = _telling_figures(context.query, claim.text)
+    if any(
+        other.support == SupportStatus.SUPPORTED
+        and _answers_core(context, other)
+        and given & _telling_figures(context.query, other.text)
+        for other in context.claims
+    ):
+        return False
     notes = set(claim.verification_notes)
     if (
         claim.support != SupportStatus.PARTIALLY_SUPPORTED
@@ -775,7 +833,7 @@ def _states_figure(context: ReportContext, claim: Claim) -> bool:
         return False
     return INFERRED_NOTE not in notes or any(
         _names_subject(context.plan, claim.question_id, item.excerpt) is True
-        or _titled_with_subject(context, claim, item.source_id)
+        or _titled_with_subject(context.plan, claim, context.sources_by_id.get(item.source_id))
         for eid in claim.evidence_ids
         if (item := context.evidence_by_id.get(eid)) is not None
     )
@@ -796,6 +854,14 @@ def _own_figures(query: str, text: str) -> set[str]:
     return set(_NUMBER.findall(text)) - set(_NUMBER.findall(query))
 
 
+def _telling_figures(query: str, text: str) -> set[str]:
+    """Those that two sentences do not share by chance, as they do a year or "two of 3"."""
+    return {n for n in _own_figures(query, text) if len(n) >= 3 and not named_years(n)}
+
+
+#: Years between two World Cups or elections. The latest of something is no older: "1930
+#: champions Uruguay" does not say who won the last one.
+_HELD_EVERY = 5
 _ASKS_WHO = re.compile(r"\W*(?:who|whom|whose|which)\b", re.IGNORECASE)
 
 
@@ -808,13 +874,15 @@ def _sourced_years(context: ReportContext, claim: Claim) -> set[str]:
     target = context.plan.target(claim.question_id)
     if (
         target is None
+        or context.today is None
         or target.profile.recency.kind != RecencyKind.CURRENT
         or not _ASKS_WHO.match(context.query)
     ):
         return set()
     cited = [item for e in claim.evidence_ids if (item := context.evidence_by_id.get(e))]
     years = [named_years(item.excerpt) for item in cited]
-    return {str(year) for year in set.intersection(*years)} if years else set()
+    since = context.today.year - _HELD_EVERY
+    return {str(year) for year in set.intersection(*years) if year >= since} if years else set()
 
 
 def _asked_numbers(query: str, text: str) -> int:
@@ -939,7 +1007,7 @@ def _summary_claims(context: ReportContext) -> list[Claim]:
     # about, which the summary reports as a disagreement.
     settled = any(
         claim.support in (SupportStatus.SUPPORTED, SupportStatus.CONFLICTING_EVIDENCE)
-        and _figure_words(context.plan, context.query, claim)
+        and _figure_given(context, claim)
         for claim in core
     )
     leads = set() if settled else figures

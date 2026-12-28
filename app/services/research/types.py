@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from app.services.research.textutil import name_put_for
 from app.services.search.types import PageLink
 
 
@@ -545,6 +546,12 @@ class ResearchPlan(BaseModel):
 
     def entity(self, entity_id: str) -> Entity | None:
         return next((e for e in self.understanding.entities if e.id == entity_id), None)
+
+    def name_put_for_subject(self, target: EvidenceTarget) -> str | None:
+        """The name a target's question uses for a subject that the plan only describes."""
+        subjects = [n for i in target.subject_ids if (e := self.entity(i)) for n in e.names()]
+        everything = [name for entity in self.understanding.entities for name in entity.names()]
+        return name_put_for(target.text, subjects, everything) if subjects else None
 
     def question(self, question_id: str | None) -> ResearchQuestion | None:
         return next((q for q in self.decomposition.questions if q.id == question_id), None)

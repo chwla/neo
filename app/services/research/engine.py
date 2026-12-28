@@ -1123,6 +1123,7 @@ class _Run:
             metrics=metrics,
             llm_factory=self.deps.llm_factory,
             llm_budget=self.llm_budget,
+            today=self.deps.today(),
         )
         self.trace.confidence_reasons = reasons
         self.trace.report_sentences = rendered.sentences

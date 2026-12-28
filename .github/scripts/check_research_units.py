@@ -1782,7 +1782,8 @@ class PartsAreNotRivals(unittest.TestCase):
     """Seen live: the page of the 2026 World Cup said who won "the final", and the plan listed
     the final beside the cup, so the winner was thrown away as a fact about something else."""
 
-    def attribution(self, other, kind, excerpt, *, heading="", passage="", asked_kind="event"):
+    def attribution(self, other, kind, excerpt, *, heading="", passage="", asked_kind="event",
+                    planned=None):
         from app.services.research.evidence import EvidencePool, _subject_attribution
         from app.services.research.types import Entity
 
@@ -1796,6 +1797,8 @@ class PartsAreNotRivals(unittest.TestCase):
                       "record_form": "other"}]))
         # Planning leaves out what the question does not name, which is not the point here.
         plan.understanding.entities.append(Entity(id="e2", name=other, type=kind))
+        if planned:
+            plan.target("t1").text = planned
         chunk = Chunk(id="s1-c1", source_id="s1", text=f"{excerpt} {passage}".strip(),
                       heading_path=[heading] if heading else [])
         pool = EvidencePool()
@@ -1803,6 +1806,24 @@ class PartsAreNotRivals(unittest.TestCase):
         reason, basis = _subject_attribution(
             plan, plan.target("t1"), excerpt, chunk, pool.sources["s1"], pool)
         return ("wrong" if reason else "kept"), basis
+
+    def test_the_name_a_planned_question_uses_is_its_subject(self):
+        # Seen live: "Saturn has 293 moons" was refused, for the plan's subject was "second
+        # largest planet", though its own question read "How many moons does Saturn have?".
+        won = "Merrow United won it twice, a record in the Orrin Cup."
+        for planned, kept in (("How often did Merrow United win it?", ("kept", "stated")),
+                              ("How often did it get won?", ("wrong", "stated")),
+                              # One that names the subject itself, or two others, says nothing.
+                              ("Did Merrow United win the Halden Cup?", ("wrong", "stated"))):
+            with self.subTest(planned):
+                self.assertEqual(self.attribution(
+                    "Orrin Cup", "event", won, planned=planned), kept)
+        from app.services.research.textutil import name_put_for
+
+        self.assertIsNone(name_put_for("Did Merrow United beat Selby?", ["the winner"], []))
+        self.assertEqual(self.attribution(
+            "Orrin Cup", "event", "Selby won the Orrin Cup twice.",
+            planned="How often did Merrow United win it?"), ("wrong", "stated"))
 
     def test_a_part_of_the_subject_is_not_another_subject(self):
         won = "Merrow won the final by one goal."
@@ -1918,15 +1939,15 @@ class TheFigureAskedFor(unittest.TestCase):
 
     def summary(self, question, *findings, planned=None, reworded=None, excerpt=None,
                 opposed=False, prose=None, subject="Halden Bridge", rest=False,
-                advice=False, now=False):
+                advice=False, now=False, title=None):
         """The summary of a report whose findings are (text, supported, notes...).
 
         ``planned`` is the planner's wording of the question, ``reworded`` a second one of its
         own, which the last finding answers, ``excerpt`` what the source says where that is
         not the finding's own text, ``opposed`` whether another source speaks against it, and
         ``prose`` the sentences the model writes the summary in. ``rest`` gives what follows
-        the summary instead, ``advice`` makes the first finding a recommendation, and ``now``
-        makes the question one about the present.
+        the summary instead, ``advice`` makes the first finding a recommendation, ``now``
+        makes the question one about the present, and ``title`` is the page's.
         """
         from app.services.research import report, verify
         from app.services.research.evidence_map import EvidenceMap
@@ -1982,12 +2003,13 @@ class TheFigureAskedFor(unittest.TestCase):
         text = report.render(
             query=question, depth=DepthMode.QUICK, plan=plan,
             verified=verify.VerifiedClaimSet(claims, [], [], _token=verify._FACTORY_TOKEN),
-            evidence=evidence, sources=[source("s1", "https://halden.example/a")],
+            evidence=evidence,
+            sources=[source("s1", "https://halden.example/a", **({"title": title} if title else {}))],
             emap=EvidenceMap(plan, POLICIES[DepthMode.QUICK]), groups=[], comparison=[],
             confidence=Confidence.LOW, confidence_reasons=[],
             completion=CompletionStatus.CEILING_REACHED, stop_detail="",
             metrics=ResearchMetrics(), llm_factory=(lambda n: Writer()) if prose else None,
-            llm_budget=LLMBudget(1 if prose else 0, 0),
+            llm_budget=LLMBudget(1 if prose else 0, 0), today=date(2026, 12, 28),
         ).text
         self.assertEqual(claims, before, "writing the report changed what was verified")
         return text.partition("## Summary")[2].partition("\n## ")[2 if rest else 0]
@@ -2123,6 +2145,46 @@ class TheFigureAskedFor(unittest.TestCase):
         # Where nothing else is asked, the measure's own word is what there is to go by.
         self.assertIn("412", self.summary("How long is the Halden Bridge?", body))
 
+    def test_a_figure_of_the_name_a_planned_question_uses_leads(self):
+        listed = ("The moons were found by three observatories.", False)
+        found = ("Orrin has 293 moons.", False)
+        for planned, given in (("How many moons does Orrin have?", True),
+                               ("How many moons are there?", False)):
+            with self.subTest(planned):
+                self.assertEqual("293" in self.summary(
+                    "What is the biggest Merrow planet and how many moons does it have?",
+                    listed, found, planned=planned, subject="biggest Merrow planet"), given)
+
+    def test_it_on_a_page_of_its_own_is_the_subject(self):
+        # Seen live: "How many people live in Kenya?" opened with "this is a list of the counties",
+        # for the sentence with the 54.2 million says "it", and names Africa.
+        question = "How many people live in Halden?"
+        listed = ("This is a list of the districts of Halden by population.", False)
+        inferred = "cited evidence does not name the entity; attribution was inferred"
+        found = ("With an estimated population of 54,200, it is the largest town in Merrow.",
+                 False, inferred)
+        more = {"subject": "Halden", "title": "Halden - Wikipedia"}
+        self.assertIn("54,200", self.summary(question, listed, found, **more))
+        # On any other page it is that page's subject, however sure the audit was.
+        for sure in (found, found[:2]):
+            with self.subTest(sure):
+                self.assertNotIn("54,200", self.summary(
+                    question, listed, sure, **more | {"title": "Merrow - Wikipedia"}))
+        for elsewhere in ("Orrin has a population of 9,900, and it is the oldest town in Merrow.",
+                          "The town of Orrin has a population of 9,900 on its two islands."):
+            with self.subTest(elsewhere):
+                self.assertNotIn("9,900", self.summary(
+                    question, listed, (elsewhere, False, inferred), **more))
+
+    def test_a_weaker_sentence_does_not_replace_the_same_figure(self):
+        # Seen on saved reports: "Mount Elbrus rises 5,642 m", well supported, gave way.
+        summary = self.summary(
+            "How tall is Halden?", ("Halden rises 5,642 m above the sea.", True),
+            ("It has a height of 5,642 m, more than any in Merrow.", False), subject="Halden",
+            title="Halden - Wikipedia")
+        self.assertIn("Halden rises", summary)
+        self.assertNotIn("more than any", summary)
+
     def test_a_range_is_a_figure_and_two_years_are_none(self):
         question = "How long does the Halden Bridge stay closed?"
         remark = ("The Halden Bridge closed early last winter.", False)
@@ -2144,9 +2206,11 @@ class TheFigureAskedFor(unittest.TestCase):
         for more in ({}, {"now": True, "excerpt": "Merrow ran the Halden Bridge race."}):
             with self.subTest(more):
                 self.assertNotIn("Merrow", self.summary(who, ran, **more))
-        self.assertNotIn("2011", self.summary(
+        self.assertNotIn("1930", self.summary(
+            who, ("Merrow, which ran the race of 1930, was back.", False), now=True))
+        self.assertNotIn("2025", self.summary(
             "What is the toll of the Halden Bridge?",
-            ("The Halden Bridge got a new toll in 2011.", False), now=True))
+            ("The Halden Bridge got a new toll in 2025.", False), now=True))
 
     def test_prose_does_not_give_a_date_to_something_else(self):
         # Seen live: "the first country to recognize Finland's independence on 4 January 1918"

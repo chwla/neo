@@ -242,6 +242,22 @@ def names_entity(text: str, names: list[str], other_names: list[str]) -> bool | 
     return False
 
 
+_PROPER_NAME = re.compile(r"(?<=\s)[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*")
+
+
+def name_put_for(question: str, subjects: list[str], others: list[str]) -> str | None:
+    """The one name a planned question uses for a subject the plan only describes.
+
+    Asked for the second largest planet and its moons, a plan lists "second largest planet" and
+    asks "How many moons does Saturn have?". None where the question names a subject itself.
+    """
+    if any(compact(name) in compact(question) for name in subjects if compact(name)):
+        return None
+    known = {token for name in others for token in tokens(name)}
+    names = {m[0] for m in _PROPER_NAME.finditer(question) if not known & set(tokens(m[0]))}
+    return names.pop() if len(names) == 1 else None
+
+
 #: What separates the items of a list, a tag cloud or a navigation trail.
 _ITEM_BREAK = re.compile(r"\s*(?:[,;|\u2022\u00b7\u203a\u00bb\n]|\s[/>\u2013\u2014-]\s)\s*")
 #: A label introducing a value, as metadata writes "Published: ..." or "Keywords: ...".
