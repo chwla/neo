@@ -221,9 +221,9 @@ def effects_of_choosing(model_name: str, base_url: str | None) -> list[dict[str,
         return None
     provider, model = target
     instead = {name: target for name in PICKER_ROUTES}
-    for name, follower in service.followers(provider, model):
-        instead[name] = (service.get_provider(follower["provider_id"]) or {}, follower)
     seen: dict[str, set[str] | None] = {}
+    for name, follower in service.followers(provider, model, seen):
+        instead[name] = (service.get_provider(follower["provider_id"]) or {}, follower)
     before = {row["feature"]: row for row in feature_status(seen=seen)}
     alike: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in feature_status(instead, seen):

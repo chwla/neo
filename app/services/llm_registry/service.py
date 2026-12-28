@@ -866,7 +866,8 @@ class LLMRegistryService:
             )
 
     def followers(
-        self, provider: dict[str, Any], model: dict[str, Any] | None
+        self, provider: dict[str, Any], model: dict[str, Any] | None,
+        seen: dict[str, set[str] | None] | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
         """The routes that would move along with this chat model, and to which model.
 
@@ -875,18 +876,32 @@ class LLMRegistryService:
         picture descriptions and memory search would go on calling it. From then on these
         routes follow the model chosen for chat, as long as it runs on this machine:
         choosing a hosted one for chat says nothing about what else may be sent out. A
-        route someone set is never touched, nor is a profile that stays with Ollama.
+        route someone set is never touched. With Ollama a route stays where it is while its
+        model is there; when only the chosen one is, the route follows too.
+
+        ``seen`` keeps what each Ollama server said it has, so that it is asked once.
         """
 
         if model is None or not runs_on_this_machine(provider, model):
             return []
+        from app.services.llm_registry.features import _problem
+
+        seen = {} if seen is None else seen
         moving: list[tuple[str, dict[str, Any]]] = []
-        managed = engine_traits(provider).managed
+        traits = engine_traits(provider)
+        managed = traits.managed
         for route in self.list_routes():
             name, source = route["route_name"], (route.get("metadata") or {}).get("source")
             if name in PICKER_ROUTES or source not in _UNCHOSEN:
                 continue
-            if not managed and source != "follows_chat":
+            if not managed and source != "follows_chat" and not (
+                traits.local
+                and _problem(
+                    self.get_provider(route["provider_id"]) or {},
+                    self.get_model(route["model_id"]) or {}, seen,
+                )
+                and not _problem(provider, model, seen)
+            ):
                 continue
             target: dict[str, Any] | None = model
             capability = _ROUTE_CAPABILITY.get(name)
@@ -900,7 +915,8 @@ class LLMRegistryService:
                     continue  # it works, and another embedding model means re-indexing
                 target = next(
                     (m for m in self.list_models(provider["id"])
-                     if m.get(capability) and m.get("enabled")),
+                     if m.get(capability) and m.get("enabled")
+                     and (managed or not _problem(provider, m, seen))),
                     None,
                 )
             if target is not None and target["id"] != route["model_id"]:
