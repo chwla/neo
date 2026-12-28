@@ -791,6 +791,15 @@ class ResultsWorthOpening(unittest.TestCase):
             with self.subTest(page):
                 self.assertEqual(self.opened(page), [page[0]])
 
+    def test_the_page_titled_as_asked_comes_first(self):
+        kinds = [(f"https://enc.example/{n}", f"Eiffel Tower {kind} - Enc",
+                  "Its date of completion, and when construction of it was completed.")
+                 for n, kind in enumerate(("replica in Selva", "climbing records"), 1)]
+        for title in ("Eiffel Tower - Enc", "Iron tower (Paris)"):
+            with self.subTest(title):
+                itself = ("https://enc.example/itself", title, "The Eiffel Tower is in Paris.")
+                self.assertEqual(self.opened(*kinds, itself)[0], itself[0])
+
     def test_words_only_the_plan_used_must_be_several(self):
         few = ("https://a.example/1", "Hosting models for academic use", "An official pilot.")
         several = ("https://b.example/2", "Date of completion", "Construction ended in March.")
@@ -829,7 +838,8 @@ class AskedInWholeQuestions(unittest.TestCase):
     def test_the_question_as_typed_and_as_planned(self):
         found = self.run_with(typed="When was that tower in Paris finished?")
         asked = [query for query, _ in self.articles.queries]
-        self.assertEqual(asked[:2], [self.plan.query, self.plan.targets[0].text])
+        name = self.plan.entity("e1").name
+        self.assertLessEqual({self.plan.query, name, self.plan.targets[0].text}, set(asked))
         self.assertNotIn(self.plan.query, [query for query, _ in self.other.queries])
         self.assertIn("wikipedia", {c.provider for c in found.candidates})
         self.assertIn(("wikipedia", self.plan.query),

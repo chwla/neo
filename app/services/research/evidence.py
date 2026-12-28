@@ -31,6 +31,7 @@ from app.services.research.llm_json import (
     truncations,
 )
 from app.services.research.textutil import (
+    TITLE_REST,
     compact,
     grounding_form,
     is_grounded,
@@ -552,10 +553,6 @@ def share_passages(
             selections[question_id] = [*selections.get(question_id, []), *shared[:_SHARED]]
 
 
-#: What follows a page's own title: its site, a subtitle, or which of several things is meant.
-_TITLE_REST = re.compile(r"\s+[-\u2013\u2014|\u00b7]\s.*|\s*[:(|].*", re.DOTALL)
-
-
 def _pages_about(
     plan: ResearchPlan, target: EvidenceTarget, source_ids: set[str], pool: EvidencePool
 ) -> set[str]:
@@ -567,7 +564,7 @@ def _pages_about(
     entities = [entity for i in target.subject_ids if (entity := plan.entity(i))]
     names = [stem_set(name) for entity in entities for name in _own_names(entity)]
     asked = stem_set(f"{target.text} {plan.query}")
-    titles = {i: stem_set(_TITLE_REST.sub("", pool.sources[i].title)) for i in source_ids}
+    titles = {i: stem_set(TITLE_REST.sub("", pool.sources[i].title)) for i in source_ids}
     return {
         source_id
         for source_id, title in titles.items()
@@ -1235,7 +1232,7 @@ def _with_what_it_is(
     says = told.endswith((".", "!", "?")) and len(_WORDS.findall(told)) >= 4
     if says and len(" ".join([*led_by, *cited])) <= _QUOTE_SHOWN:
         return "", [*led_by, *cited], [*range(before, first), *numbers]
-    title = normalize_ws(_TITLE_REST.sub("", source.title))
+    title = normalize_ws(TITLE_REST.sub("", source.title))
     begins = rf"(?:the\s+)?{re.escape(title)}\s*(?:[(,]|(?:is|are|was|were|has|have|had)\b)"
     if (
         title
@@ -1365,7 +1362,7 @@ def _accept(
         row = _facts_row(excerpt)
     if row:
         # The page's title says whose value it is, so the quote carries it from here on.
-        title = _TITLE_REST.sub("", source.title)
+        title = TITLE_REST.sub("", source.title)
         claim, excerpt = f"{title}: {row}"[:400], f"{title}: {excerpt}"[:600]
         entity_ids = entity_ids or list(question.subject_ids)
 
@@ -1531,7 +1528,7 @@ def _page_on_a_rival(
     begins, "Saturn is the sixth planet from the Sun", says it is about a planet, and not Jupiter.
     Asked about planets, it is one of them.
     """
-    title = normalize_ws(_TITLE_REST.sub("", source.title))
+    title = normalize_ws(TITLE_REST.sub("", source.title))
     entities = plan.understanding.entities
     if not title or any(names_entity(title, e.names(), []) is not False for e in entities):
         return title, "", set()

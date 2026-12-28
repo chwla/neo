@@ -27,6 +27,7 @@ from typing import Protocol
 
 from app.services.disclosure import Label, Labeled, from_json, label_of
 from app.services.research.textutil import (
+    TITLE_REST,
     canonicalize_url,
     host_group,
     host_of,
@@ -63,7 +64,8 @@ RESULTS_PER_SEARCH = 8
 #: The encyclopedia is asked in whole questions at the start of a run: how many, how many
 #: articles are kept of each, and the longest question that is a question and not a brief.
 ENCYCLOPEDIA = "wikipedia"
-LOOKUPS_PER_RUN = 4
+LOOKUPS_PER_RUN = 6
+NAMES_PER_RUN = 2
 ARTICLES_PER_LOOKUP = 3
 LOOKUP_CHARS = 160
 #: How many words of the plan's own make a result worth opening that has none of the person's.
@@ -362,30 +364,39 @@ class Retriever:
         return SearchOutcome(list(discovered.values()), found_leads)
 
     def _lookups(self, actions: list[Action]) -> list[Action]:
-        """What to ask the encyclopedia as a run starts: the question as it was typed, then each
-        of its parts as the plan words it.
+        """What to ask the encyclopedia as a run starts: the question as it was typed, the first
+        subjects by name, then each of its parts as the plan words it.
 
         Seen live: "why do cats purr" was searched for as "cat purring physical production
         mechanism Felis catus", ten papers were read, and the article "Purr" never was. The
         encyclopedia's search answers whole questions far better than strings of keywords, and
         as the last of the providers it was asked only where the others had found too little.
+        A name finds the article on the thing itself: "Hamster", where the question as planned
+        ("typical lifespan range for hamsters of different species") found a snowy owl.
         """
         if not any(provider.name == ENCYCLOPEDIA for provider in self.providers):
             return []
+        first = [a for a in actions if a.step == 1 and a.intent == Intent.DIRECT_ANSWER]
+        named: dict[str, Action] = {}
+        for action in first:
+            for subject_id in action.subject_ids:
+                if entity := self.plan.entity(subject_id):
+                    named.setdefault(entity.name, action)
+        wordings = [
+            *((self.plan.query, action) for action in first[:1]),
+            *list(named.items())[:NAMES_PER_RUN],
+            *((t.text, a) for a in first if (t := self.plan.target(a.target_id)) is not None),
+        ]
         lookups: list[Action] = []
         asked: list[set[str]] = []
-        for typed in (True, False):
-            for action in actions:
-                target = self.plan.target(action.target_id)
-                if action.step != 1 or action.intent != Intent.DIRECT_ANSWER or target is None:
-                    continue
-                text = normalize_ws(self.plan.query if typed else target.text)
-                wanted = token_set(text)
-                if not wanted or len(text) > LOOKUP_CHARS:
-                    continue
-                if all(jaccard(wanted, other) < QUERY_DUPLICATE_THRESHOLD for other in asked):
-                    asked.append(wanted)
-                    lookups.append(action.model_copy(update={"query": text}))
+        for text, action in wordings:
+            text = normalize_ws(text)
+            wanted = token_set(text)
+            if not wanted or len(text) > LOOKUP_CHARS:
+                continue
+            if all(jaccard(wanted, other) < QUERY_DUPLICATE_THRESHOLD for other in asked):
+                asked.append(wanted)
+                lookups.append(action.model_copy(update={"query": text}))
         return lookups[:LOOKUPS_PER_RUN]
 
     def _look_up(self, question: str) -> WebSearchResponse | Exception:
@@ -576,6 +587,19 @@ class Retriever:
         says = stem_set(text)
         return bool(asked) and not asked & says and len(planned & says) < PLANNED_WORDS
 
+    def _titled_as_asked(self, candidate: Candidate) -> bool:
+        """Whether a page's title says what was asked about and nothing besides.
+
+        "Hamster" and "Purr" do. "Winter white dwarf hamster" shares more words with a plan that
+        lists the species, and with two such pages the site had had its turn: the page on
+        hamsters stayed closed, and papers on white dwarf stars were read instead.
+        """
+        names = [
+            name for i in candidate.subject_ids if (e := self.plan.entity(i)) for name in e.names()
+        ]
+        title = stem_set(TITLE_REST.sub("", candidate.title))
+        return bool(title) and title <= stem_set(" ".join([self.plan.query, *names]))
+
     def _score(
         self,
         candidate: Candidate,
@@ -610,6 +634,8 @@ class Retriever:
         forms = self._subject_forms(candidate.subject_ids)
         if forms:
             score += 1.0 if mentions_any(f"{text} {candidate.url}", forms) else -2.0
+        if self._titled_as_asked(candidate):
+            score += 3.0  # more than any number of shared words
         score += _PROVENANCE_BONUS.get(host_grade.get(candidate.host_group), 0.0)
         if candidate.host_group not in read_groups:
             score += 0.5

@@ -472,6 +472,10 @@ def same_answer(question: str, left: str, right: str) -> bool:
     return True
 
 
+#: What follows a page's own title: its site, a subtitle, or which of several things is meant.
+TITLE_REST = re.compile(r"\s+[-\u2013\u2014|\u00b7]\s.*|\s*[:(|].*", re.DOTALL)
+
+
 def parse_number(value: str | None) -> float | None:
     if not value:
         return None
