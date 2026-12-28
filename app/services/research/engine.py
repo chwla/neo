@@ -980,7 +980,9 @@ class _Run:
         self.roles.update(judged.roles)
         self._add_leads(judged.leads)
         self._grade_evidence()
-        self.groups = detect_contradictions(self.evidence, self.groups, judged.conflict_links)
+        self.groups = detect_contradictions(
+            self.evidence, self.groups, judged.conflict_links, self.plan
+        )
         for action in actions:
             if action.intent == Intent.RESOLVE_CONFLICT:
                 target = self.plan.target(action.target_id)
@@ -1055,7 +1057,7 @@ class _Run:
             trace=self.trace,
         )
         if links:
-            self.groups = detect_contradictions(self.evidence, self.groups, links)
+            self.groups = detect_contradictions(self.evidence, self.groups, links, self.plan)
             self.emap.update(self.evidence, self.sources, self.groups, self.leads)
         self._emit(
             "verifying", 84, "Checking citations", "Checking every claim against its evidence"
@@ -1228,7 +1230,7 @@ class _Run:
             trace=self.trace,
         )
         if links:
-            self.groups = detect_contradictions(self.evidence, self.groups, links)
+            self.groups = detect_contradictions(self.evidence, self.groups, links, self.plan)
             self.emap.update(self.evidence, self.sources, self.groups, self.leads)
         family = {
             member

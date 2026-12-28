@@ -961,6 +961,70 @@ class WhatIsTrueNow(unittest.TestCase):
         self.assertEqual(freshness_fit(target, "2026-11-27", said, date(2026, 12, 28)), "stale")
 
 
+class AgreeingPassages(unittest.TestCase):
+    """Seen live: "1,637 metres" and "1,637 m" were named as a disagreement by the model, and the
+    report on the deepest lake opened with "sources disagree" and gave no depth."""
+
+    def same(self, question, left, right):
+        from app.services.research.textutil import same_answer
+
+        one, other = same_answer(question, left, right), same_answer(question, right, left)
+        self.assertEqual(one, other)
+        return one
+
+    def test_the_same_figure_is_no_disagreement(self):
+        for question, left, right in (
+            ("How deep is Lake Orrin?", "Its bottom is at 1,637 metres.",
+             "The record there is 1,642 m, set in 1990."),
+            ("How far is Selva from Orrin?", "384 399 km [ 1 ]", "384 784 km [ 2 ]"),
+            ("What is the half-life of orrium?", "Half-life | 5700 \u00b1 30 years",
+             "It is about 5,730 years, not the 5,568 years of older books."),
+            ("How many moons does Orrin have?", "At least 115 moons orbit it; four are large.",
+             "Known satellites | 115 (as of 2026)"),
+            ("When was the school founded?", "It was founded in 1088.",
+             "Established c. 1088, it had a charter by 1158."),
+            ("Is it safe?", "Not all studies agree on it.", "Not all studies agree on it."),
+        ):
+            with self.subTest(question):
+                self.assertTrue(self.same(question, left, right))
+
+    def test_different_figures_stay_a_disagreement(self):
+        for question, left, right in (
+            ("How deep is Lake Orrin?", "It is 1,637 m deep.", "It is 1,741 m deep."),
+            ("How many moons does Orrin have?", "115 moons orbit it.", "293 moons orbit it."),
+            ("How many people live there?", "484,630 in June 2025", "521,049 in June 2025"),
+            ("When was it founded?", "It was founded in 1928.", "It was founded in 1929."),
+            ("How much should adults take?", "10 mg up to 75, and 20 mg from 75.",
+             "15 mg until 70, and 20 mg from 71."),
+            ("How long does it last?", "It lasts 22 months.", "It lasts under two years."),
+            # Only a question for a figure is answered by one.
+            ("Is it safe?", "At 300 mg a day it is safe.", "At 300 mg a day it is harmful."),
+        ):
+            with self.subTest(question):
+                self.assertFalse(self.same(question, left, right))
+
+    def test_only_a_real_disagreement_is_recorded(self):
+        from app.services.research.evidence import detect_contradictions
+        from app.services.research.types import EvidenceItem
+
+        plan = plan_for(f.EIFFEL)
+        target = plan.targets[0]
+        target.text = "How tall is the Eiffel Tower?"
+
+        def groups(left, right, polarity="affirms"):
+            items = [EvidenceItem.model_validate({
+                "id": f"ev{n}", "chunk_id": f"s{n}-c1", "source_id": f"s{n}", "claim": text,
+                "question_id": target.id, "excerpt": text, "polarity": says,
+                "status": "accepted"})
+                for n, (text, says) in enumerate(((left, "affirms"), (right, polarity)), 1)]
+            return detect_contradictions(items, [], [("ev2", "ev1")], plan)
+
+        self.assertEqual(groups("It is 330 metres tall.", "It rises to 330 m."), [])
+        self.assertEqual(len(groups("It is 330 metres tall.", "It rises to 300 m.")), 1)
+        self.assertEqual(
+            len(groups("It is 330 m tall.", "It is not 330 m tall.", polarity="negates")), 1)
+
+
 class SourceStanding(unittest.TestCase):
     """Ownership is decided conservatively from signals, never from a name alone."""
 
@@ -1923,15 +1987,15 @@ class TheFigureAskedFor(unittest.TestCase):
         ))
 
     def test_only_a_question_about_a_figure_asks_for_one(self):
-        from app.services.research.report import _ASKS_FIGURE
+        from app.services.research.textutil import ASKS_FIGURE
 
         for question in ("How long is it?", "When did it open?", "What year did it open?",
                          "What is the boiling point of nitrogen?", "What is the population?",
                          "Who built it and when?"):
-            self.assertTrue(_ASKS_FIGURE.search(question), question)
+            self.assertTrue(ASKS_FIGURE.search(question), question)
         for question in ("What is the point of a bridge?", "Who built it?", "Why is it long?",
                          "How does it work?", "What is the rate-limiting step?"):
-            self.assertFalse(_ASKS_FIGURE.search(question), question)
+            self.assertFalse(ASKS_FIGURE.search(question), question)
 
     def test_a_loose_figure_never_leads(self):
         from app.services.research.verify import (

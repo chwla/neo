@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from collections import defaultdict
 from datetime import date
 from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -385,6 +386,90 @@ def scope_conflict(left: str | None, right: str | None) -> bool:
     if not first or not second:
         return False
     return not (first <= second or second <= first)
+
+
+#: A question whose answer is a figure or a date, in the words people ask it with: the whole
+#: question, or one joined to another ("who painted it and when").
+ASKS_FIGURE = re.compile(
+    r"(?:^\W*|\band\s+|[,;?]\s*)(?:(?:about|at|by|in|on|since|for|from|to|until)\s+)?(?:"
+    r"(?P<date>when|(?:what|which)\s+(?:year|date|day|month|century))"
+    r"|how\s+(?:many|much|long|far|fast|tall|high|deep|wide|big|large|heavy|old|hot|cold"
+    r"|often|soon)"
+    r"|(?:what|which)\s+(?:is\s+|are\s+|was\s+|were\s+)?(?:the\s+)?(?:[a-z]+\s+){0,2}"
+    r"(?:percentage|age|temperature|speed|(?:boiling|melting|freezing)\s+point|height|depth"
+    r"|length|width|weight|mass|distance|size|area|population|price|cost|number|rate"
+    r"|duration|lifespan|half-life)"
+    r")\b(?!-)",
+    re.IGNORECASE,
+)
+
+_CITED = re.compile(r"\[[^\]]*\]|\(\s*\d+(?:st|nd|rd|th)\s*\)|\u00b1\s*[\d.,]+")
+_YEAR = re.compile(r"(?<![\d.,])(?:1\d{3}|20\d{2})(?![\d.,]*\d|\s*(?:%|\u00b0))\b")
+_MEASURE = re.compile(
+    r"(?<![\w.,])((?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:\.\d+)?)(?![.,]?\d)"
+    r"\s*([a-z\u00b5\u03bc\u00b0%][a-z\u00b0]*)?",
+    re.IGNORECASE,
+)
+_UNITS = {
+    form: unit
+    for unit, forms in {
+        "m": "metre metres meter meters",
+        "km": "kilometre kilometres kilometer kilometers",
+        "cm": "centimetre centimetres centimeter centimeters",
+        "mi": "mile miles",
+        "ft": "foot feet",
+        "kg": "kilogram kilograms kilo kilos",
+        "t": "tonne tonnes",
+        "\u00b0c": "\u00b0c celsius",
+        "%": "percent",
+    }.items()
+    for form in forms.split()
+}
+#: How far apart two measurements of one thing may lie and still be the same answer.
+_SAME_MEASURE = 0.02
+
+
+def _measures(text: str) -> dict[str, list[float]]:
+    """The figures a passage gives, by unit; "" holds counts of three digits or more."""
+    found: dict[str, list[float]] = defaultdict(list)
+    for match in _MEASURE.finditer(_CITED.sub(" ", text)):
+        value = float(re.sub(r"[, ]", "", match[1]))
+        unit = (match[2] or "").lower()
+        unit = _UNITS.get(unit, unit)
+        if value >= 100 and not _YEAR.fullmatch(match[1].strip()):
+            found[""].append(value)
+        if unit and unit not in _STOPWORDS:
+            found[unit].append(value)
+    return found
+
+
+def same_answer(question: str, left: str, right: str) -> bool:
+    """Whether two passages give the same figure or year to a question that asks for one.
+
+    A small model asked for disagreements also names passages that agree. Seen on record:
+    "founded in 1088" against "established in AD 1088", and 384,399 km against 384,784 km, each
+    of which turned a right answer into "sources disagree". Two passages say the same when all
+    the figures one gives are among the other's; what only one of them adds is no disagreement.
+    """
+    if compact(left) == compact(right):
+        return True
+    asks = ASKS_FIGURE.search(question)
+    if asks is None:
+        return False
+    if asks["date"]:
+        years = sorted((set(_YEAR.findall(left)), set(_YEAR.findall(right))), key=len)
+        return bool(years[0]) and years[0] <= years[1]
+    first, second = _measures(left), _measures(right)
+    units = [unit for unit in first if unit and unit in second]
+    if not units:
+        units, slack = [""], 0.0
+    else:
+        slack = _SAME_MEASURE
+    for unit in units:
+        few, many = sorted((first.get(unit, []), second.get(unit, [])), key=len)
+        if not few or not all(any(abs(a - b) <= slack * max(a, b) for b in many) for a in few):
+            return False
+    return True
 
 
 def parse_number(value: str | None) -> float | None:

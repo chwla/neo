@@ -42,6 +42,7 @@ from app.services.research.textutil import (
     names_entity,
     normalize_ws,
     parse_date,
+    same_answer,
     split_sentences,
     stem,
     stem_set,
@@ -1717,8 +1718,13 @@ def detect_contradictions(
     evidence: list[EvidenceItem],
     groups: list[ContradictionGroup],
     model_links: list[tuple[str, str]],
+    plan: ResearchPlan | None = None,
 ) -> list[ContradictionGroup]:
-    """Group materially conflicting accepted evidence. Returns the updated group list."""
+    """Group materially conflicting accepted evidence. Returns the updated group list.
+
+    A disagreement the model names is checked where code can: two passages that give the same
+    figure or year to a question asking for one do not disagree.
+    """
     accepted = {
         item.id: item
         for item in evidence
@@ -1736,6 +1742,12 @@ def detect_contradictions(
                     pairs.append((left.id, right.id, detail, "deterministic"))
     for left_id, right_id in model_links:
         if left_id in accepted and right_id in accepted:
+            left, right = accepted[left_id], accepted[right_id]
+            target = plan.target(left.question_id) if plan else None
+            if left.polarity == right.polarity and same_answer(
+                target.text if target else "", left.excerpt, right.excerpt
+            ):
+                continue
             pairs.append((left_id, right_id, "model flagged a material disagreement", "model"))
 
     membership = {evidence_id: group for group in groups for evidence_id in group.evidence_ids}

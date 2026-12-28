@@ -27,6 +27,7 @@ from app.services.research.llm_json import (
 from app.services.research.policy import POLICIES
 from app.services.research.report_depth import REPORT_DEPTH
 from app.services.research.textutil import (
+    ASKS_FIGURE,
     compact,
     jaccard,
     mentions_any,
@@ -578,20 +579,6 @@ _MEASURED_AS = {
     "speed": "fast",
     "age": "old",
 }
-#: A question whose answer is a figure or a date, in the words people ask it with: the whole
-#: question, or one joined to another ("who painted it and when").
-_ASKS_FIGURE = re.compile(
-    r"(?:^\W*|\band\s+|[,;?]\s*)(?:(?:about|at|by|in|on|since|for|from|to|until)\s+)?(?:"
-    r"(?P<date>when|(?:what|which)\s+(?:year|date|day|month|century))"
-    r"|how\s+(?:many|much|long|far|fast|tall|high|deep|wide|big|large|heavy|old|hot|cold"
-    r"|often|soon)"
-    r"|(?:what|which)\s+(?:is\s+|are\s+|was\s+|were\s+)?(?:the\s+)?(?:[a-z]+\s+){0,2}"
-    r"(?:percentage|age|temperature|speed|(?:boiling|melting|freezing)\s+point|height|depth"
-    r"|length|width|weight|mass|distance|size|area|population|price|cost|number|rate"
-    r"|duration|lifespan|half-life)"
-    r")\b(?!-)",
-    re.IGNORECASE,
-)
 #: "How long does it", unlike "how long is it", asks for a time and not for a length.
 _ASKS_TIME = re.compile(
     r"\bhow\s+long\s+(?:do|does|did|can|could|will|would|should|must|may|has|have|had)\b",
@@ -715,14 +702,14 @@ def _figure_words(plan: ResearchPlan, query: str, claim: Claim) -> int:
     question than the subject's name. Always 0 for a question that asks for something else.
     """
     target = plan.target(claim.question_id)
-    if target is None or (_QUESTION.match(query) and not _ASKS_FIGURE.search(query)):
+    if target is None or (_QUESTION.match(query) and not ASKS_FIGURE.search(query)):
         return 0
     core = [t for t in plan.top_targets() if t.tier == Tier.CORE]
     asked = [target.text]
     # The question as typed says it best, where the plan did not split it into several.
     if len(core) == 1 and core[0].id in (target.id, target.parent_id):
         asked.append(query)
-    kinds = [kind for question in asked if (kind := _ASKS_FIGURE.search(question))]
+    kinds = [kind for question in asked if (kind := ASKS_FIGURE.search(question))]
     if not kinds or _names_subject(plan, claim.question_id, claim.text) is False:
         return 0
     names = {word for e in plan.understanding.entities for n in e.names() for word in _words(n)}
