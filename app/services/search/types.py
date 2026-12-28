@@ -116,6 +116,8 @@ class PageBlock(BaseModel):
     level: int = 0
     heading_path: list[str] = Field(default_factory=list)
     link_chars: int = 0
+    #: A caption or a note beside the article's own text.
+    aside: bool = False
 
 
 class PageLink(BaseModel):

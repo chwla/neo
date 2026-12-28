@@ -84,6 +84,17 @@ _JUNK_CLASSES = re.compile(
     r"top-nav|bottom-nav|main-nav|global-nav|page-header|page-footer)(?:\s|$)",
     re.IGNORECASE,
 )
+#: Marks inside a sentence ("as of June 2026[update]"): leaving one out must not cut the
+#: sentence in two.
+_INLINE_TAGS = frozenset(
+    {"a", "abbr", "b", "cite", "em", "i", "mark", "small", "span", "strong", "sub", "sup", "u"}
+)
+#: Text beside an article rather than in it: a picture's caption, or a note above the opening
+#: ("This article is about the planet", "This article needs more citations").
+_ASIDE_TAGS = frozenset({"figcaption", "caption"})
+_ASIDE_CLASSES = re.compile(
+    r"(?:^|[\s_-])(?:thumb)?(?:caption|hatnote|ambox)(?:$|[\s_-])", re.IGNORECASE
+)
 _CONTENT_TAGS = frozenset({"main", "article"})
 _CONTENT_CLASSES = re.compile(
     r"\b(mw-body-content|mw-parser-output|mw-content-text|"
@@ -182,6 +193,8 @@ class _ReadableHTMLParser(HTMLParser):
         self._block_level = 0
         self._block_link_chars = 0
         self._link_depth = 0
+        # Open elements inside an aside, outermost first; empty outside one.
+        self._aside_tags: list[str] = []
         self._headings: list[tuple[int, str]] = []
         # Links in readable content: the anchor being read, and the ones in the current block.
         self._raw_links: list[dict] = []
@@ -242,7 +255,7 @@ class _ReadableHTMLParser(HTMLParser):
             in {"navigation", "site navigation", "main navigation", "footer", "sidebar"}
         )
         if is_junk:
-            if not self._junk_depth:
+            if not self._junk_depth and tag not in _INLINE_TAGS:
                 self._flush_block()
             self._junk_depth += 1
             self._junk_tag_stack.append(tag)
@@ -269,6 +282,7 @@ class _ReadableHTMLParser(HTMLParser):
                 self._block_kind, self._block_level = _BLOCK_KINDS.get(tag, ("paragraph", 0))
             elif tag in {"td", "th"} and self._block_parts:
                 self._block_parts.append("|")
+            self._note_aside(tag, role, cls)
         if tag in {
             "article",
             "br",
@@ -289,6 +303,29 @@ class _ReadableHTMLParser(HTMLParser):
         }:
             target = self._active_list()
             target.append("\n")
+
+    def _note_aside(self, tag: str, role: str, cls: str) -> None:
+        """Follow whether the text being read stands beside the article.
+
+        Pages leave tags open, so an aside also ends where it must have: a paragraph at the next
+        block, a table's caption at its first row, and any of them at a heading.
+        """
+
+        if self._aside_tags:
+            outer = self._aside_tags[0]
+            if (
+                _BLOCK_KINDS.get(tag, ("", 0))[0] == "heading"
+                or (outer == "p" and tag in _BLOCK_BOUNDARY_TAGS)
+                or (outer == "caption" and tag in {"thead", "tbody", "tr"})
+            ):
+                self._aside_tags = []
+            elif tag == outer:
+                self._aside_tags.append(tag)
+        if not self._aside_tags and (
+            tag in _ASIDE_TAGS
+            or (tag in {"div", "p", "table"} and (role == "note" or _ASIDE_CLASSES.search(cls)))
+        ):
+            self._aside_tags.append(tag)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "script" and self._jsonld_active:
@@ -313,6 +350,8 @@ class _ReadableHTMLParser(HTMLParser):
                 self._close_link()
             if tag in _BLOCK_BOUNDARY_TAGS:
                 self._flush_block()
+            if self._aside_tags and tag == self._aside_tags[0]:
+                self._aside_tags.pop()
         if self._content_depth and self._content_tag_stack and self._content_tag_stack[-1] == tag:
             self._content_depth -= 1
             self._content_tag_stack.pop()
@@ -406,6 +445,7 @@ class _ReadableHTMLParser(HTMLParser):
                 "heading_path": path,
                 "link_chars": min(link_chars, len(text)),
                 "in_content": bool(self._content_depth),
+                "aside": bool(self._aside_tags),
             }
         )
 
@@ -472,6 +512,7 @@ class _ReadableHTMLParser(HTMLParser):
                 level=block["level"],
                 heading_path=block["heading_path"],
                 link_chars=block["link_chars"],
+                aside=block["aside"],
             )
             for block in chosen
         ]
@@ -1526,10 +1567,12 @@ def _lead_chunks(page: FetchedPage) -> list[str]:
     title_words = _content_words(page.title or "")
     needed = 2 if len(title_words) > 2 else 1
     paragraphs: list[str] = []
-    for block in page.blocks[:120]:
+    # A long fact box stands before the opening in the page's order: more than 120 rows for a
+    # country or a company.
+    for block in page.blocks[:400]:
         if block.kind == "heading" and block.level >= 2:
             break
-        if block.kind != "paragraph" or len(block.text) < 60:
+        if block.kind != "paragraph" or block.aside or len(block.text) < 60:
             continue
         if block.link_chars > len(block.text) * 0.6:
             continue
