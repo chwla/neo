@@ -87,6 +87,15 @@ class SentenceReferences(unittest.TestCase):
         self.assertEqual(item.status, "accepted", item.rejection_reason)
         self.assertIn("1889", item.excerpt)
 
+    def test_a_dated_quote_is_as_old_as_it_says(self):
+        self.pool.sources["s1"].modified_date = "2026-11-01"
+        target = self.plan.target("t2").profile.recency
+        target.kind, target.max_age_days = "current", 365
+        said = "As of April 2021 the Eiffel Tower has 1,665 steps."
+        self.chunk.text = said
+        item = self.accept(sentence_ids=[1], claim=said)
+        self.assertEqual((item.status, item.freshness_fit), ("accepted", "stale"))
+
     def test_number_past_the_end_is_recovered_from_the_claim(self):
         item = self.accept(sentence_ids=[9], claim="The Eiffel Tower was finished on 31 March 1889.")
         self.assertEqual(item.status, "accepted", item.rejection_reason)
@@ -848,6 +857,108 @@ class AskedInWholeQuestions(unittest.TestCase):
         found = self.run_with(encyclopedia={"down": True})
         self.assertTrue(found.candidates)
         self.assertFalse(self.retriever.search_unavailable)
+
+
+class WhatIsTrueNow(unittest.TestCase):
+    """Seen live, on 28 December 2026: asked for the UK's minimum wage, the searches said "2024",
+    and the opening gave the rate "as of April 2021" from a page edited the month before."""
+
+    def asked(self, query, *, kind="current", typed="What is the minimum wage in Osten?"):
+        from app.services.research.strategy import _without_guessed_year
+        from app.services.research.types import Action
+
+        plan = plan_for(f.EIFFEL)
+        plan.query, target = typed, plan.targets[0]
+        target.profile.recency.kind = kind
+        action = Action.model_validate({"id": "a1", "target_id": target.id, "step": 1,
+                                        "intent": "direct_answer", "need": "insufficient"})
+        return _without_guessed_year(query, action, plan, date(2026, 12, 28))
+
+    def test_a_guessed_year_is_not_searched_for(self):
+        self.assertEqual(self.asked("Osten minimum wage 2024 official"),
+                         "Osten minimum wage official")
+        self.assertEqual(self.asked("Osten minimum wage 2024/25 rate"), "Osten minimum wage rate")
+
+    def test_the_search_that_is_run_has_no_guessed_year(self):
+        from app.services.research import strategy
+        from app.services.research.types import Action, ResearchTrace
+
+        plan = plan_for(f.EIFFEL)
+        plan.targets[0].profile.recency.kind = "current"
+        action = Action.model_validate({"id": "a1", "target_id": plan.targets[0].id, "step": 1,
+                                        "intent": "direct_answer", "need": "insufficient"})
+        wrote = strategy._QueryOutput.model_validate(
+            {"queries": [{"action_id": "a1", "query": "Eiffel Tower ticket price 2024"}]})
+        with patch.object(strategy, "call_json", lambda *_, **__: wrote), \
+                patch.object(strategy, "_action_payload", lambda *_: {}):
+            strategy.write_queries(
+                [action], plan, None, [], tried={}, used_hosts=[], llm_factory=None,
+                budget=LLMBudget(9, 0),
+                trace=ResearchTrace(run_id="r", query="q", depth="quick", started_at=""),
+                today=date(2026, 12, 28))
+        self.assertEqual(action.query, "Eiffel Tower ticket price")
+
+    def test_a_year_that_was_given_or_is_this_one_stays(self):
+        self.assertEqual(self.asked("Osten minimum wage 2026"), "Osten minimum wage 2026")
+        typed = "What was the minimum wage in Osten in 2024?"
+        self.assertEqual(self.asked("Osten minimum wage 2024", typed=typed),
+                         "Osten minimum wage 2024")
+        self.assertEqual(self.asked("Osten independence 1917", kind="timeless"),
+                         "Osten independence 1917")
+
+    def picked(self, *, kind="current", today=date(2026, 12, 28), heading=(), year="2026",
+               about="Eiffel Tower completed construction"):
+        """Which passage is judged first: one in the question's words, or a dated table."""
+        from app.services.research.evidence import EvidencePool, select_candidates
+
+        plan = plan_for(f.EIFFEL)
+        target = plan.targets[0]
+        target.profile.recency.kind = kind
+        words = Chunk(id="s1-c1", source_id="s1", text=f"{target.text} It was so in April 2021.")
+        table = Chunk(id="s2-c1", source_id="s2", heading_path=list(heading),
+                      text=f"{about}. April {year} | 12.71 | 10.85")
+        pool = EvidencePool()
+        for chunk, host in ((words, "a"), (table, "b")):
+            pool.add(source(chunk.source_id, f"https://{host}.example/x", site=host), [chunk])
+        chosen = select_candidates(plan, target, pool, 2, seed="x", today=today)
+        return {s.chunk.id: s.priority for s in chosen}["s2-c1"]
+
+    def test_a_passage_naming_this_year_is_worth_more(self):
+        plain = self.picked(year="2021")
+        self.assertGreater(self.picked(), plain + 0.05)
+        self.assertEqual(self.picked(year="2025"), plain)
+        self.assertGreater(self.picked(year="2025", today=date(2026, 2, 1)), plain + 0.05)
+
+    def test_a_passage_about_something_else_gains_nothing_by_it(self):
+        other = "A party leader was named in Scotland"
+        self.assertEqual(self.picked(about=other), self.picked(about=other, year="2021"))
+
+    def test_only_for_what_holds_now_and_not_in_a_list_of_references(self):
+        self.assertEqual(self.picked(kind="timeless"), self.picked(kind="timeless", year="2021"))
+        self.assertEqual(self.picked(heading=["References"]),
+                         self.picked(heading=["References"], year="2021"))
+
+    def test_a_fact_is_as_old_as_it_says(self):
+        from app.services.research.evidence import _says_as_of
+
+        for text, said in (
+            ("The current wage, as of April 2021 is £ 8.91 per hour.", "April 2021"),
+            ("As of 31 March 2026, 4,100 people live there.", "31 March 2026"),
+            ("It had 40 shops as of 2019 and 52 as of 2023.", "2023"),
+            ("As at the end of 2020 it was closed.", "2020"),
+            ("The law has applied since April 2021.", None),
+            ("It is known as of old as the City.", None),
+        ):
+            with self.subTest(text):
+                self.assertEqual(_says_as_of(text), said)
+
+    def test_its_own_date_counts_before_the_pages(self):
+        from app.services.research.evidence import _says_as_of, freshness_fit
+
+        target = plan_for(f.EIFFEL).targets[0]
+        target.profile.recency.kind, target.profile.recency.max_age_days = "current", 365
+        said = _says_as_of("The current wage, as of April 2021 is £ 8.91 per hour.")
+        self.assertEqual(freshness_fit(target, "2026-11-27", said, date(2026, 12, 28)), "stale")
 
 
 class SourceStanding(unittest.TestCase):

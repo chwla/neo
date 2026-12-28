@@ -879,6 +879,7 @@ class _Run:
             llm_factory=self.deps.llm_factory,
             budget=self.llm_budget,
             trace=self.trace,
+            today=self.deps.today(),
             reserved=first,
         )
         before = {a.target_id: list(self.emap.state(a.target_id).fingerprint) for a in actions}
@@ -954,6 +955,7 @@ class _Run:
                 seed=self.trace.run_id,
                 semantic_scores=self.semantic.scores(target, self.pool.eligible()),
                 only_sources=(fetched_for.get(target_id, set()) | restored) if improving else None,
+                today=self.deps.today(),
             )
             if chunks:
                 selections[target_id] = chunks

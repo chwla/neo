@@ -16,7 +16,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from itertools import zip_longest
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
@@ -365,6 +365,31 @@ class EvidencePool:
 _OPENING_PARTS = 2
 
 
+#: What naming the present year adds to the priority of a passage in the question's words, for
+#: a question about now; a passage about something else gains in proportion less.
+_UP_TO_DATE = 0.2
+_BACK_MATTER = re.compile(
+    r"^(?:references|external links|see also|further reading|notes|sources|bibliography|"
+    r"citations|footnotes)$",
+    re.IGNORECASE,
+)
+
+
+def _speaks_of_now(target: EvidenceTarget, chunk: Chunk, today: date | None) -> bool:
+    """Whether a passage names the present year, where a question is about what holds now.
+
+    Seen live: "April 2026 | £12.71 | £10.85" on the official page of minimum wage rates came
+    42nd of 349 passages, having few words to match, behind "as of April 2021 is £8.91". In the
+    first half of a year most pages still speak of the one before.
+    """
+    if today is None or target.profile.recency.kind != RecencyKind.CURRENT:
+        return False
+    if any(_BACK_MATTER.match(heading.strip()) for heading in chunk.heading_path):
+        return False  # "Retrieved 19 February 2026" dates a reading, not a fact
+    years = {str(today.year), str((today - timedelta(days=180)).year)}
+    return bool(years & set(re.findall(r"\b20\d\d\b", chunk.text)))
+
+
 def select_candidates(
     plan: ResearchPlan,
     target: EvidenceTarget,
@@ -375,6 +400,7 @@ def select_candidates(
     *,
     only_sources: set[str] | None = None,
     per_source: int = 2,
+    today: date | None = None,
 ) -> list[Selection]:
     """The chunks most worth judging for one target.
 
@@ -428,12 +454,14 @@ def select_candidates(
         heading = min(1.0, 3 * jaccard(token_set(heading_text), signature))
         grade = source.assessment.provenance if source.assessment else None
         standing[chunk.id] = _PROVENANCE_SCORE.get(grade, 0.5)
+        fit = lexical.get(chunk.id, 0.0) / top_lexical
         priority = (
-            0.45 * (lexical.get(chunk.id, 0.0) / top_lexical)
+            0.45 * fit
             + 0.2 * (1.0 if alias_hit else (0.0 if forms else 0.5))
             + 0.15 * heading
             + 0.2 * standing[chunk.id]
             + 0.3 * (semantic_scores or {}).get(chunk.id, 0.0)
+            + _UP_TO_DATE * min(1.0, fit + heading) * _speaks_of_now(target, chunk, today)
         )
         priorities[chunk.id] = round(priority, 4)
 
@@ -1412,7 +1440,10 @@ def _accept(
         source_class=source.source_class,
         extraction_quality=source.extraction_quality,
         freshness_fit=freshness_fit(
-            question, source.modified_date or source.published_date, finding.as_of, today
+            question,
+            source.modified_date or source.published_date,
+            _says_as_of(excerpt) or finding.as_of,
+            today,
         ),
         host_group=source.host_group,
         status="rejected" if reason else "accepted",
@@ -1599,6 +1630,23 @@ def _stated_scope(plan: ResearchPlan, value: str | None) -> str | None:
         echoes.add(compact(entity.id))
         echoes.update(compact(name) for name in entity.names())
     return None if compact(scope) in echoes else scope
+
+
+#: A sentence dating what it says: "as of April 2021", "as at 31 March 2026", "as of 2019".
+_AS_OF = re.compile(
+    r"\b[Aa]s\s+(?:of|at|on)\s+(?:the\s+)?(?:(?:early|mid|late|end\s+of|start\s+of)[\s-]+)?"
+    r"((?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:[A-Z][a-z]{2,8}\.?,?\s+)?(?:\d{1,2},\s*)?(?:19|20)\d\d)\b"
+)
+
+
+def _says_as_of(excerpt: str) -> str | None:
+    """The date a quote gives for what it says, which counts before the page's own.
+
+    Seen live: "The current minimum wage in the UK, as of April 2021 is £8.91" stood on a page
+    edited a month ago, passed as fresh, and led a report on what the wage is now.
+    """
+    dated = [(day, text) for text in _AS_OF.findall(excerpt) if (day := parse_date(text))]
+    return max(dated)[1] if dated else None
 
 
 def freshness_fit(

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from datetime import date
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -471,6 +472,23 @@ def time_filter_for(target: EvidenceTarget) -> str | None:
 
 # --- writing queries ------------------------------------------------------------------------
 
+_YEAR = re.compile(r"\b((?:19|20)\d\d)(?:\s?[/\u2013-]\s?(?:20)?\d\d)?\b")
+
+
+def _without_guessed_year(query: str, action: Action, plan: ResearchPlan, today: date) -> str:
+    """The query without a year nobody gave, where the question is about now.
+
+    A model takes the last year it read about for this one: asked in December 2026 for today's
+    minimum wage it searched for "2024". For a settled matter the year it adds is often part of
+    the answer ("Finland independence 1917").
+    """
+    target = plan.target(action.target_id)
+    if target is None or target.profile.recency.kind != RecencyKind.CURRENT:
+        return query
+    given = f"{plan.query} {target.text} {today.year}"
+    kept = _YEAR.sub(lambda m: m.group(0) if m.group(1) in given else " ", query)
+    return normalize_ws(kept)
+
 
 def write_queries(
     actions: list[Action],
@@ -483,6 +501,7 @@ def write_queries(
     llm_factory: LLMFactory,
     budget: LLMBudget,
     trace: ResearchTrace,
+    today: date,
     reserved: bool = False,
 ) -> None:
     """Fill in each action's query: one model call for the step, code where it cannot help."""
@@ -531,7 +550,7 @@ def write_queries(
         if action.intent == Intent.FOLLOW_LEAD and _lead_href(action, by_lead):
             action.query = ""
             continue
-        candidate = written.get(action.id, "")
+        candidate = _without_guessed_year(written.get(action.id, ""), action, plan, today)
         previous = [*tried.get(action.target_id, []), *chosen]
         if not candidate or _repeats(candidate, previous):
             candidate = fallback_query(action, plan, by_lead, previous)
