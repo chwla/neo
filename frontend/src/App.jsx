@@ -3792,6 +3792,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // The chat a click has asked for while its thread is still on the way, so
   // the sidebar marks it at once. Only the newest navigation sets or clears it.
   const [pendingChatId, setPendingChatId] = useState(null);
+  const sendWhenOpen = useRef(null);
   // One keyed writer per chat (see `createKeyedWriter`): a chat's PATCHes never
   // overlap, and a slow reply never repaints a newer choice.
   const chatWritersRef = useRef(new Map());
@@ -5146,6 +5147,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     if (!prompt) {
       return;
     }
+    // The chat just clicked is still opening, and what is on screen is the one before it.
+    // The words stay in the box and go once the right chat is there.
+    if (pendingChatId != null) {
+      sendWhenOpen.current = { chatId: pendingChatId, now };
+      return;
+    }
     if (sending && !activeChat?.id) {
       return;
     }
@@ -5166,6 +5173,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     else await sendPrompt(prompt, chatMode === "agent" ? "agent" : "chat", imageIds, putBack, attachmentsBeforeSend);
   }
 
+  useEffect(() => {
+    const waiting = sendWhenOpen.current;
+    if (!waiting || pendingChatId != null) return;
+    sendWhenOpen.current = null;
+    // It did not open, or another one did: nothing is sent, and the words are still there.
+    if (activeChat?.id === waiting.chatId) handleSendMessage({ preventDefault() {} }, waiting.now);
+  }, [pendingChatId]);
+
   /** Persist a composer chip onto the chat it belongs to. */
   async function updateChatAgentSettings(changes) {
     setChatAgentMessage("");
@@ -5173,7 +5188,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       // With no chat yet there is nothing to paint onto, so it is made first, as
       // before. From then on the chip shows the choice on the click and the
       // chat's writer saves it (see `writerFor`).
-      const chat = activeChat ?? (await createActiveChat(selectedProjectId, { resetMessages: false }));
+      const chat = pendingChatId != null
+        ? (await api.getChat(pendingChatId)).chat
+        : activeChat ?? (await createActiveChat(selectedProjectId, { resetMessages: false }));
       writerFor(chat.id).set(changes, chat);
     } catch (error) {
       setChatAgentMessage(`Could not save that: ${errorMessage(error)}`);

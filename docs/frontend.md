@@ -151,6 +151,10 @@ While a chat is busy the composer keeps working: what is sent then is written ah
 change with all of it. `chatStream.js` holds back the events of the turn that follows until the
 ended one is in the transcript, so an answer never disappears for a moment.
 
+A click on a chat marks its row at once and the thread follows. A message sent in between waits in
+the box and goes into the chat that was clicked (`sendWhenOpen`); if that one does not open,
+nothing is sent.
+
 Flow of one turn: composer -> `sendGuard.begin` -> `api` starts a generation -> the event stream
 reducer shows progressive text/thinking -> on a terminal event (`run.completed`, `run.failed`,
 `run.cancelled`) the transcript is reloaded from message rows and the live state returns to idle.

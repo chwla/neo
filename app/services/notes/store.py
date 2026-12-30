@@ -1168,11 +1168,14 @@ def restore_from_trash(note_id: str, folder_id: str | None = None) -> dict:
         conn.close()
 
 
-def permanently_delete(note_id: str, *, require_trashed: bool = True) -> bool:
+def permanently_delete(
+    note_id: str, *, require_trashed: bool = True, more_to_come: bool = False
+) -> bool:
     """Remove a note and every row that points at it, in one transaction.
 
     Returns False when the note was already gone. Attachment files the note made
     are queued for collection; they are removed only once nothing refers to them.
+    Whoever erases several says ``more_to_come`` and calls ``empty_log`` once at the end.
     """
 
     conn = _connect()
@@ -1224,8 +1227,25 @@ def permanently_delete(note_id: str, *, require_trashed: bool = True) -> bool:
                 _enqueue(conn, "collect_files", {"file_ids": list(dict.fromkeys(file_ids))})
     finally:
         conn.close()
+    if not more_to_come:
+        empty_log()
     run_pending_operations()
     return True
+
+
+def empty_log() -> None:
+    """Fold the write-ahead log into the database, so that erased text isn't left in it.
+
+    It empties by itself only when the last connection closes, and while Neo runs one is
+    nearly always open. Somebody reading right now is waited for, but not for long.
+    """
+
+    conn = _connect()
+    try:
+        conn.execute("PRAGMA busy_timeout=2000")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
 
 
 def trashed_note_ids(*, older_than: datetime | None = None) -> list[str]:
@@ -2008,8 +2028,11 @@ def run_maintenance(*, now: datetime | None = None, force: bool = False) -> None
     last = get_setting("maintenance_last_run")
     if not force and last and now - datetime.fromisoformat(last) < MAINTENANCE_INTERVAL:
         return
-    for note_id in trashed_note_ids(older_than=now - TRASH_RETENTION):
-        permanently_delete(note_id)
+    expired = trashed_note_ids(older_than=now - TRASH_RETENTION)
+    for note_id in expired:
+        permanently_delete(note_id, more_to_come=True)
+    if expired:
+        empty_log()
     conn = _connect()
     try:
         with _tx(conn):

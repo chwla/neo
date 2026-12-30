@@ -14,7 +14,7 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from app.api.routes.accounts import session_for
-from app.db.session import get_db
+from app.db.session import empty_log, get_db
 from app.models.chat import Chat
 from app.models.memory import MemoryCandidate, MemoryRecord, MemorySource
 from app.models.project import Project
@@ -547,7 +547,9 @@ def forget_many(payload: ForgetRequest, request: Request, db: Database) -> dict[
 
     runtime = _runtime(request)
     if payload.everything:
-        return {"forgotten": keeping.forget_everything(db, runtime.execution.owner_id)}
+        forgotten = keeping.forget_everything(db, runtime.execution.owner_id)
+        empty_log(db)
+        return {"forgotten": forgotten}
     kept = {item["id"]: item["revision"] for item in _records(runtime, db)}
     chosen = [one for one in dict.fromkeys(payload.ids) if str(one) in kept]
     for memory_id in chosen:
@@ -555,6 +557,7 @@ def forget_many(payload: ForgetRequest, request: Request, db: Database) -> dict[
     db.expire_all()
     shelf.tidy(db)
     db.commit()
+    empty_log(db)
     return {"forgotten": len(chosen)}
 
 
@@ -958,6 +961,7 @@ def forget_memory(memory_id: UUID, request: Request, db: Database) -> dict[str, 
     db.expire_all()
     shelf.tidy(db)
     db.commit()
+    empty_log(db)
     return result.mutation.model_dump(mode="json")
 
 

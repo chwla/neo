@@ -395,7 +395,9 @@ class NotesService:
     def empty_trash(self) -> int:
         deleted = 0
         for note_id in store.trashed_note_ids():
-            deleted += bool(store.permanently_delete(note_id))
+            deleted += bool(store.permanently_delete(note_id, more_to_come=True))
+        if deleted:
+            store.empty_log()
         return deleted
 
     def duplicate(self, note_id: str) -> Note | None:

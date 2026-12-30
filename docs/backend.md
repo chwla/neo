@@ -524,6 +524,9 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   The list goes on by itself, with no window open, after a turn that ended well; after a stop, a
   failure or a restart it waits for the person. "Send now" is read by Neo's own agent before its
   next step; a plain reply and the other engines are stopped and go on with it.
+- **Deleting is final** (`db/session.py`): deleted text is overwritten in the file, and after a note,
+  memory, chat or project is erased its words are folded out of the write-ahead log too (`empty_log`).
+  Copies a person made themselves, such as backups, are theirs to delete.
 - `services/disclosure/` labels data provenance and gates outbound disclosure.
   A private disclosure runs in a separate full copy and its changes need exact-diff review.
 

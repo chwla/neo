@@ -1,3 +1,4 @@
+import sqlite3
 from collections.abc import Generator
 from threading import Lock
 
@@ -28,8 +29,9 @@ def configure_sqlite(created_engine) -> None:
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA foreign_keys=ON")
-        # What is deleted is overwritten where that costs no extra write.
-        cursor.execute("PRAGMA secure_delete=FAST")
+        # What is deleted is overwritten. FAST would leave it in pages that become empty,
+        # which is most of it when much is deleted at once; the cost is not noticeable.
+        cursor.execute("PRAGMA secure_delete=ON")
         cursor.close()
 
 
@@ -91,6 +93,29 @@ def checkpoint_databases() -> None:
                 connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:  # noqa: BLE001 - best effort; the log is replayed on next open
             continue
+
+
+def empty_log(db: Session) -> None:
+    """Fold the write-ahead log into the database, so that what a person just deleted isn't
+    left in it. Call it after the commit.
+
+    The log empties by itself only when the last connection closes, and while Neo runs one is
+    nearly always open. Somebody reading right now is waited for, but not for long.
+    """
+
+    url = db.get_bind().engine.url
+    if not str(url).startswith("sqlite") or not url.database or url.database == ":memory:":
+        return
+    try:
+        conn = sqlite3.connect(url.database, timeout=2)
+    except sqlite3.Error:
+        return
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass  # It is folded in later; the deletion itself is done.
+    finally:
+        conn.close()
 
 
 class _ProfileAwareSessionFactory:

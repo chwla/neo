@@ -25,7 +25,7 @@ from app.api.deps import get_store
 from app.api.routes.accounts import session_for
 from app.core import shutdown
 from app.core.config import active_profile_storage_dir, get_settings
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, empty_log
 from app.models import Chat, ChatGeneration, ChatMessage, Project
 from app.models.enums import ProjectStatus
 from app.models.memory import MemoryRecord, MemorySource
@@ -3579,6 +3579,7 @@ def delete_chat(
     ended = _end_agent_runs([chat_id])
     store.delete_chat(chat_id)
     store.db.commit()
+    empty_log(store.db)
     if ended and profile is not None:
         _pump_turn_queue(profile)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -3642,6 +3643,7 @@ def _delete_chat_project(
     ended = _end_agent_runs([chat.id for chat in project.chats])
     store.delete_project(project_id)
     store.db.commit()
+    empty_log(store.db)
     if ended and profile is not None:
         _pump_turn_queue(profile)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

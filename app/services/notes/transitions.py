@@ -479,15 +479,5 @@ def _commit(note_id: str, transition_id: str, payload: dict) -> dict:
     store.run_pending_operations()
     if failure is not None:
         raise failure
-    _checkpoint()
+    store.empty_log()  # so the old form isn't left in it
     return {"transition": transition_id, "replayed": False, **result}
-
-
-def _checkpoint() -> None:
-    """Fold the write-ahead log into the database, so the old form isn't left in it."""
-
-    conn = store._connect()
-    try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        conn.close()
