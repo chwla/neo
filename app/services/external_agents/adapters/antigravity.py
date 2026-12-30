@@ -32,9 +32,9 @@ _FILE_LINK = re.compile(r"\[([^\]\n]+)\]\(file://[^)\s]*\)")
 
 #: Said with every request, or the model spends its first steps finding it out.
 _LIMITS = (
-    "In this project you can read, search and edit files. You cannot run commands, open web "
-    "pages or reach files outside the project, so do not try to. If something would have to "
-    "be run, such as tests, say so at the end."
+    "In this project you can read, search and edit files. With your own tools you cannot run "
+    "commands, open web pages or reach files outside the project, so do not try to. If something "
+    "would have to be run, such as tests, say so at the end."
 )
 
 

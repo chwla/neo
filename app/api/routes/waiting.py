@@ -47,6 +47,7 @@ class WaitingMessage(BaseModel):
     mode: str | None = None
     executor: str | None = None
     image_ids: list[str] = Field(default_factory=list)
+    file_ids: list[str] = Field(default_factory=list)
     #: Neo's own run reads it before its next step.
     next_step: bool = False
     problem: str | None = None
@@ -212,6 +213,7 @@ def _shown(chat_id: int) -> WaitingList:
                 id=one.id, prompt=one.prompt, mode=one.message.get("mode"),
                 executor=one.message.get("executor"),
                 image_ids=one.message.get("image_ids") or [],
+                file_ids=one.message.get("file_ids") or [],
                 next_step=one.into_session in going, problem=one.problem,
             )
             for one in queue

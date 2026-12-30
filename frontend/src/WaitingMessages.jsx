@@ -97,6 +97,11 @@ export default function WaitingMessages({
             ) : (
               <>
                 <span className="ahead-words" title={message.prompt}>{message.prompt}</span>
+                {message.file_ids?.length ? (
+                  <span className="ahead-note">
+                    {message.file_ids.length > 1 ? `${message.file_ids.length} files` : "1 file"}
+                  </span>
+                ) : null}
                 {message.image_ids?.length ? (
                   <span className="ahead-note">
                     {message.image_ids.length > 1 ? `${message.image_ids.length} pictures` : "1 picture"}

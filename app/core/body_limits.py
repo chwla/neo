@@ -35,9 +35,9 @@ def limit_for(path: str) -> int:
     """The largest body ``path`` accepts, in bytes."""
 
     settings = get_base_settings()
-    if path in {"/api/files/upload", "/api/notes/attachments"} or _NOTE_TRANSITION_FILES.match(
-        path
-    ):
+    if path == "/api/files/upload":
+        return max(settings.workspace_file_max_bytes, settings.document_max_bytes) + _ENVELOPE
+    if path == "/api/notes/attachments" or _NOTE_TRANSITION_FILES.match(path):
         return settings.workspace_file_max_bytes + _ENVELOPE
     if path == "/api/gallery/items":
         return settings.gallery_image_max_bytes + _ENVELOPE

@@ -133,7 +133,8 @@ function reduce(state, event) {
     case "chunk":
       return moved.kind === "agent"
         ? { ...moved, entries: [...moved.entries, entryFromEvent(event)].filter(Boolean) }
-        : { ...moved, text: moved.text + (event.content || "") };
+        // The words arrive: what was being waited for is over.
+        : { ...moved, text: moved.text + (event.content || ""), statusText: "" };
     case "replace":
       // The whole answer, re-stated. A reply that had to be validated and
       // rewritten arrives this way, and appending it would show both drafts.
@@ -204,7 +205,7 @@ export function applyEvents(streams, events) {
  * other request in the app. The log's sequence is profile-wide, so a single
  * cursor orders all of them and each record says which chat it belongs to.
  */
-export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting } = {}) {
+export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting, onAsk, onNews } = {}) {
   const [streams, setStreams] = useState(() => new Map());
   // null means "server, you decide" -- and it answers on the stream itself.
   const cursorRef = useRef(null);
@@ -214,6 +215,10 @@ export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting } = {}) {
   workflowRef.current = onWorkflow;
   const waitingRef = useRef(onWaiting);
   waitingRef.current = onWaiting;
+  const askRef = useRef(onAsk);
+  askRef.current = onAsk;
+  const newsRef = useRef(onNews);
+  newsRef.current = onNews;
 
   /** Drop a turn's live state. With the event that ended it, a turn that followed is kept. */
   const clear = useCallback((chatId, ended) => {
@@ -268,6 +273,9 @@ export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting } = {}) {
       queue = [];
       if (batch.length) setStreams((current) => applyEvents(current, batch));
       for (const event of lists) waitingRef.current?.(event.chat_id, event);
+      for (const event of batch) {
+        if (event.type === "approval.required") askRef.current?.(event.chat_id, event);
+      }
       // The caller decides when to drop the buffer: a background chat's text
       // has to survive until its transcript has been reloaded, or switching
       // to it would show an empty pane for a turn that just finished.
@@ -313,6 +321,10 @@ export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting } = {}) {
       if (event.type.startsWith("workflow.")) {
         // About the run, not about a reply: it must not look like one being written.
         workflowRef.current?.(event.chat_id, event);
+        return;
+      }
+      if (event.type.startsWith("research.")) {
+        newsRef.current?.(event);
         return;
       }
       queue.push(event);

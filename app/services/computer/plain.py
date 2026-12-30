@@ -82,6 +82,25 @@ def asks_how(text: str) -> bool:
     )
 
 
+_SHOWN = re.compile(
+    rf"^{_ASKING}(?:"
+    r"(?:show|teach|tell) me (?:on (?:the|my) screen )?(?:how|where|which|what to)\b|"
+    r"(?:guide|walk|talk|take) me through\b|point me to\b|teach me\b|"
+    r"zeige? mir,? (?:wie|wo|welche)|montre[- ]moi (?:comment|où|quel)|"
+    r"(?:mu[eé]strame|ens[eé][ñn]ame) (?:c[oó]mo|d[oó]nde|a )|mostrami (?:come|dove)|"
+    r"(?:mostre-me|me mostr[ae]) (?:como|onde)|laat me zien (?:hoe|waar)"
+    r")|\bI(?:'ll| will| want to| would like to|'d like to)? (?:press|click|do)\b[^.!?]{0,40}"
+    r"\bmyself\b",
+    re.I,
+)
+
+
+def to_be_shown(text: str) -> bool:
+    """Whether the person wants to do it with their own hands and only be shown the way."""
+
+    return _SHOWN.search(" ".join(text.replace("\u2019", "'").split())) is not None
+
+
 def into_an_app(text: str, installed: Iterable[str] | None = None) -> bool:
     """Whether a text that is asked for is to go into an app: "in Notes", "the Mail app"."""
 

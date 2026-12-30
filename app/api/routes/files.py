@@ -6,6 +6,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 
 from app.core.config import get_settings
+from app.services.documents import reading
 from app.services.files import store
 from app.services.files.service import WorkspaceFilesService
 from app.services.files.types import (
@@ -30,7 +31,11 @@ async def upload_file(
     task_id: Annotated[str | None, Form()] = None,
     note_id: Annotated[str | None, Form()] = None,
 ) -> dict:
-    content = await file.read(get_settings().workspace_file_max_bytes + 1)
+    settings = get_settings()
+    # The service knows which kind of file may be how large.
+    content = await file.read(
+        max(settings.workspace_file_max_bytes, settings.document_max_bytes) + 1
+    )
     links = [
         (kind, value)
         for kind, value in (
@@ -82,6 +87,11 @@ def list_files(
         limit=limit,
         offset=offset,
     )
+    # A document can hold half a million characters, which a list has no use for. One in Trash
+    # is shown from its row here, so that keeps more.
+    most = 20_000 if trashed else 500
+    for item in items:
+        item["extracted_text"] = (item.get("extracted_text") or "")[:most] or None
     return {"files": [WorkspaceFile.model_validate(item) for item in items], "total": total}
 
 
@@ -94,6 +104,8 @@ def read_file(file_id: str) -> dict:
     return {
         "file": WorkspaceFile.model_validate(item),
         "links": [FileLink.model_validate(link) for link in store.list_links(file_id)],
+        # How far a document is, while its text is being read.
+        "progress": dict(zip(("done", "total"), reading.progress(file_id) or (0, 0), strict=True)),
     }
 
 

@@ -31,7 +31,7 @@ from app.models.enums import ProjectStatus
 from app.models.memory import MemoryRecord, MemorySource
 from app.repositories.app_store import AppStore
 from app.schemas.chat import ProjectRead
-from app.services import chat_events, chat_prefs
+from app.services import chat_events, chat_prefs, new_version, stay_awake
 from app.services.agent_core import events as agent_events
 from app.services.agent_core import store as agent_store
 from app.services.agent_core import worker as agent_worker
@@ -39,6 +39,7 @@ from app.services.agent_core.types import EXTERNAL_EXECUTORS, EngineChoice
 from app.services.chat import NeoChatService
 from app.services.disclosure.chat_rows import derived_metadata, joined_rows
 from app.services.disclosure.labels import Label, public, to_json
+from app.services.documents import chat as documents
 from app.services.llm import (
     LLMClient,
     LLMMessage,
@@ -354,6 +355,8 @@ class ChatSendRequest(BaseModel):
     #: the image is already stored, and the whole point of the gallery is that it
     #: is not uploaded again on every turn that refers to it.
     image_ids: list[str] = Field(default_factory=list, max_length=8)
+    #: Documents and other files that came with it: rows of the Files page.
+    file_ids: list[str] = Field(default_factory=list, max_length=20)
     #: Which kind of turn this message starts. Chosen per message, defaulting to
     #: whatever the chat was last set to, so a thread can answer a question and
     #: then go and do the work without changing where the user is.
@@ -904,6 +907,7 @@ def _generation_service(
     memory_enabled: bool,
     memory_incognito: bool,
     image_ids: list[str] | None = None,
+    file_ids: list[str] | None = None,
     effort: str = "low",
     asked: str | None = None,
 ) -> NeoChatService:
@@ -924,6 +928,7 @@ def _generation_service(
         memory_enabled=memory_enabled,
         memory_incognito=memory_incognito,
         image_ids=image_ids,
+        file_ids=file_ids,
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=effort,
         asked=asked or route_name,
@@ -941,6 +946,7 @@ def _chat_service(
     memory_incognito: bool = False,
     active_project_id: str | None = None,
     image_ids: list[str] | None = None,
+    file_ids: list[str] | None = None,
     effort: str = "low",
     asked: str,
 ) -> NeoChatService:
@@ -980,6 +986,7 @@ def _chat_service(
         memory_context_factory=runtime.context_factory if runtime is not None else None,
         memory_runtime=mutation_runtime,
         image_ids=image_ids,
+        file_ids=file_ids,
         active_project_id=active_project_id,
         active_project_name=(
             db.scalar(select(Project.name).where(Project.id == int(active_project_id)))
@@ -1186,7 +1193,10 @@ class _ChatEventEmitter:
 def _run_chat_generation(profile: dict, generation_id: str) -> None:
     """Finish a response independently of the browser connection."""
 
-    with profile_database(profile["id"], guest=bool(profile.get("is_guest"))):
+    with (
+        profile_database(profile["id"], guest=bool(profile.get("is_guest"))),
+        stay_awake.working(),
+    ):
         db = SessionLocal()
         lease_token = str(uuid.uuid4())
         # Captured as a plain value so the failure handler below never has to
@@ -1238,6 +1248,7 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 # effort follows its chat's setting, and a chat without one is Low.
                 effort=str(generation_options.get("effort") or chat.effort or "low"),
                 image_ids=list(generation_options.get("image_ids") or []),
+                file_ids=list(generation_options.get("file_ids") or []),
             )
             prepare_next = functools.partial(
                 _prepare_chat,
@@ -1249,6 +1260,7 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
             )
             # A step of a workflow has a kind of its own, and it is not for this one to change.
             service.can_use_apps = not workflow_step
+            service.apps_blocked = lambda: _apps_blocked(chat)
             if generation_options.get("offline"):
                 service.stay_offline()
             # A new answer preference changes the prompt that was read ahead below.
@@ -1787,6 +1799,7 @@ def _start_chat_generation(
                     # transcript never reads, so without this the picture reached the
                     # model and then vanished from the conversation it was part of.
                     **({"image_ids": payload.image_ids} if payload.image_ids else {}),
+                    **documents.sent_with(payload.file_ids),
                 },
             )
             store.rename_chat_from_prompt(chat.id, cleaned_prompt)
@@ -1799,6 +1812,15 @@ def _start_chat_generation(
                 or user_message.role != "user"
             ):
                 raise HTTPException(status_code=404, detail="User message not found")
+            # A message whose words were changed still has what came with it.
+            before = _json_object(user_message.metadata_json)
+            kept_images = payload.image_ids or before.get("image_ids") or []
+            kept_files = payload.file_ids or [
+                one["id"] for one in documents.notes_on(user_message.metadata_json)
+            ]
+            payload = payload.model_copy(
+                update={"image_ids": kept_images, "file_ids": kept_files}
+            )
         generation = ChatGeneration(
             id=generation_id,
             chat_id=chat.id,
@@ -1815,6 +1837,7 @@ def _start_chat_generation(
                     "memory_enabled": payload.memory_enabled,
                     "memory_incognito": payload.memory_incognito,
                     "image_ids": payload.image_ids,
+                    "file_ids": payload.file_ids,
                     "effort": payload.effort or chat.effort,
                     **({"offline": True} if offline else {}),
                 }
@@ -2237,6 +2260,7 @@ def _acquire_sync_claim(
                 "memory_enabled": payload.memory_enabled,
                 "memory_incognito": payload.memory_incognito,
                 "image_ids": payload.image_ids,
+                "file_ids": payload.file_ids,
                 "transport": "sync",
             }
         ),
@@ -2379,6 +2403,7 @@ def send_chat_message(
         memory_enabled=request.memory_enabled,
         memory_incognito=request.memory_incognito,
         image_ids=request.image_ids,
+        file_ids=request.file_ids,
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=request.effort or chat.effort,
         asked=route_name,
@@ -2493,6 +2518,17 @@ TOO_LONG_FOR_A_TASK = (
 )
 
 
+def _apps_blocked(chat: Chat) -> str:
+    """Why whoever does this chat's tasks may not use the person's apps, or nothing."""
+
+    from app.services.external_agents import auto
+
+    return auto.apps_blocked(
+        chat.executor or auto.NEO, mode=chat.agent_mode or "normal", chat_id=chat.id,
+        repo_id=chat.repo_id,
+    )
+
+
 def _hand_to_agent(db, chat: Chat, prompt: str) -> int:
     """Let the agent take over a message of an ordinary chat, which it can carry out.
 
@@ -2565,6 +2601,11 @@ def _start_agent_turn(
     cleaned_prompt = payload.prompt.strip()
     if len(cleaned_prompt) > MAX_OBJECTIVE:
         raise HTTPException(status_code=400, detail=TOO_LONG_FOR_A_TASK)
+    if payload.file_ids and (name := documents.still_reading(payload.file_ids, 20)):
+        # A task is told everything at its start, so it cannot begin before that is there.
+        raise HTTPException(
+            status_code=409, detail=f"Neo is still reading {name}. Send this again in a moment"
+        )
     if payload.client_request_id:
         # Checked before anything is written: a retried submit must not add a
         # second pair of rows to the transcript for one send.
@@ -2589,14 +2630,22 @@ def _write_agent_turn(
     """The rows of an agent's turn, and its start or its place in the queue."""
 
     from app.services.agent_core import store as agent_store
-    from app.services.agent_core.service import AgentCoreService, AgentCoreValidationError
+    from app.services.agent_core.service import (
+        MAX_OBJECTIVE,
+        AgentCoreService,
+        AgentCoreValidationError,
+    )
 
     _apply_agent_settings(store, chat, payload)
+    objective, material = documents.for_a_task(cleaned_prompt, payload.file_ids, MAX_OBJECTIVE)
     asked = store.add_chat_message(
         chat.id,
         "user",
         cleaned_prompt,
-        metadata={"client_request_id": payload.client_request_id},
+        metadata={
+            "client_request_id": payload.client_request_id,
+            **({"files": material.kept} if material.kept else {}),
+        },
     )
     store.rename_chat_from_prompt(chat.id, cleaned_prompt)
     anchor = store.add_chat_message(chat.id, "assistant", "", response_kind="agent_run")
@@ -2641,7 +2690,7 @@ def _write_agent_turn(
                     queue_reason = "external_cap"
             session = AgentCoreService().create(
                 _agent_request(
-                    chat, cleaned_prompt, anchor.id, executor=executor, handoff=handoff,
+                    chat, objective, anchor.id, executor=executor, handoff=handoff,
                     client_request_id=payload.client_request_id,
                 ),
                 start=admitted,
@@ -2830,6 +2879,7 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
         if after is None:
             yield json.dumps({"type": "cursor", "seq": cursor}) + "\n"
         idle_since = time.monotonic()
+        told = chat_events.news_start()
         last_pump = 0.0
         with chat_events.event_reader() as read_events:
             while True:
@@ -2837,6 +2887,9 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
                     yield shutdown.SHUTDOWN_LINE
                     return
                 seen = chat_events.event_counter()
+                news, told = chat_events.news_after(told, storage)
+                for event in news:
+                    yield json.dumps(event, default=str) + "\n"
                 batch = read_events(after=cursor)
                 for event in batch:
                     cursor = event["seq"]
@@ -3017,6 +3070,7 @@ def stream_chat_message(
         memory_enabled=request.memory_enabled,
         memory_incognito=request.memory_incognito,
         image_ids=request.image_ids,
+        file_ids=request.file_ids,
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=request.effort or chat.effort,
         asked=route_name,
@@ -3596,6 +3650,9 @@ def _delete_chat_project(
 class ChatConfig(BaseModel):
     """How this profile runs its chats."""
 
+    #: Whether the computer stays awake while Neo works; None where Neo cannot ask for it.
+    stay_awake: bool | None
+
     max_concurrent_turns: int = Field(
         ge=chat_prefs.MIN_CONCURRENT_TURNS, le=chat_prefs.MAX_CONCURRENT_TURNS
     )
@@ -3612,10 +3669,14 @@ class ChatConfigUpdate(BaseModel):
     max_concurrent_turns: int | None = Field(
         default=None, ge=chat_prefs.MIN_CONCURRENT_TURNS, le=chat_prefs.MAX_CONCURRENT_TURNS
     )
+    stay_awake: bool | None = None
 
 
 def _chat_config() -> ChatConfig:
-    return ChatConfig(max_concurrent_turns=chat_prefs.max_concurrent_turns())
+    return ChatConfig(
+        max_concurrent_turns=chat_prefs.max_concurrent_turns(),
+        stay_awake=stay_awake.wanted() if stay_awake.available() else None,
+    )
 
 
 @router.get("/chat-config", response_model=ChatConfig)
@@ -3635,7 +3696,26 @@ def update_chat_config(request: ChatConfigUpdate) -> ChatConfig:
 
     if request.max_concurrent_turns is not None:
         chat_prefs.set_max_concurrent_turns(request.max_concurrent_turns)
+    if request.stay_awake is not None:
+        stay_awake.choose(request.stay_awake)
     return _chat_config()
+
+
+class NewVersionChoice(BaseModel):
+    looks: bool
+
+
+@router.get("/new-version")
+def read_new_version() -> dict:
+    """This version, and a newer one if the person lets Neo look for it."""
+
+    return new_version.look()
+
+
+@router.post("/new-version")
+def choose_new_version(request: NewVersionChoice) -> dict:
+    new_version.choose(request.looks)
+    return new_version.look()
 
 
 @router.get("/chat-projects", response_model=list[ProjectRead])

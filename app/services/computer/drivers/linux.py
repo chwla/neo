@@ -641,7 +641,7 @@ def _shown(node: dict) -> str | None:
 # -- doing ------------------------------------------------------------------------------
 
 
-def _again(number: int, careful: bool = False) -> Element:
+def _again(number: int, careful: bool = False, to_use: bool = True) -> Element:
     """The control Neo saw under this number, if it is still that control (see ``mac.py``)."""
 
     window, title = _seen_window
@@ -666,12 +666,24 @@ def _again(number: int, careful: bool = False) -> Element:
             f"The screen changed: that is now “{name}”, not “{element.name}”. Look again.",
             "changed",
         )
+    if not to_use:
+        element.now = node.get("text")
+        return element
     if element.role == _PASSWORD:
         raise Failed("That is a password field. Only the person may fill it in.", "refused")
     if not node["states"] & {_ENABLED, _SENSITIVE}:
         raise Failed(f"“{element.name}” is switched off in the app right now.", "off")
     element.now = node.get("text")
     return element
+
+
+def frame(number: int) -> dict:
+    """Whether a control is still there, to name it for the person. Nothing is drawn over other
+    windows here: under Wayland no program may, so the sign says it in words."""
+
+    element = _again(number, careful=True, to_use=False)
+    writes = element.role != _PASSWORD and element.kind in {"text field", "text area"}
+    return {"frame": None, "value": str(element.now or "")[:2000] if writes else None}
 
 
 #: What apps call the one thing a control does.
@@ -1161,7 +1173,7 @@ LOOKS_BESIDE = True
 OPERATIONS = {
     "apps": running_apps, "find": find, "open": open_thing, "look": look, "press": press,
     "type": type_text, "key": key, "menu": menu, "scroll": scroll, "picture": picture, "idle": idle,
-    "status": status, "ask": ask,
+    "status": status, "ask": ask, "frame": frame,
 }
 
 

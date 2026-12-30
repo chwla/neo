@@ -21,8 +21,15 @@ from app.services.computer.service import CHANGED, COMPUTER
 
 NAMES = (
     "computer_look", "computer_open", "computer_open_page", "computer_press", "computer_type",
-    "computer_key", "computer_menu", "computer_scroll",
+    "computer_key", "computer_menu", "computer_scroll", "computer_show",
 )
+
+#: These change nothing in an app.
+LOOKS = frozenset({"computer_look", "computer_scroll", "computer_show"})
+
+#: These do. Once Neo has pointed at something they are the person's, whatever a model thinks.
+STEPS = frozenset({"computer_press", "computer_type", "computer_key", "computer_menu"})
+_THEIRS = Ruling("computer_careful", "You wanted to be shown how. Neo would do this step itself.")
 
 
 def _said(value: Any) -> str:
@@ -328,9 +335,22 @@ def _presses(arguments: dict[str, Any]) -> list[dict[str, Any]]:
         names = [names]
     if not names:
         return [arguments]
-    if len(names) == 1:
-        return [{"id": arguments.get("id"), "name": names[0]}]
-    return [{"name": name} for name in names[:MOST_PRESSES]]
+    named = [_numbered(name) for name in names[:MOST_PRESSES]]
+    if len(named) == 1:
+        return [{"id": arguments.get("id"), **named[0]}]
+    return named
+
+
+def _numbered(name: Any) -> dict[str, Any]:
+    """What to press by the number it was shown with, where the number was given for a name."""
+
+    number = re.fullmatch(r"\[?(\d{1,6})\]?", str(name).strip())
+    item = COMPUTER.item(int(number[1])) if number else None
+    called = {_plain(one["name"]) for one in (COMPUTER.screen.controls.values()
+                                              if COMPUTER.screen else ())}
+    if item is None or _plain(name) in called:  # the 7 of a calculator is a name
+        return {"name": name}
+    return {"id": item["id"], "name": item["name"] or item["role"]}
 
 
 _MARGIN = "    "
@@ -355,6 +375,8 @@ def rule(tool: str, arguments: dict[str, Any]) -> Ruling:
     """What a call amounts to. One that cannot work is let through, to fail with a reason."""
 
     ruling = _rule(tool, arguments)
+    if COMPUTER.showing and tool in STEPS and ruling.risk != "forbidden" and ruling is not BROKEN:
+        ruling = _THEIRS if COMPUTER.told_about_showing else BROKEN
     COMPUTER.judged[_judged_as(tool, arguments)] = ruling.risk
     if ruling.risk != "computer_careful" or _did(tool, arguments) not in COMPUTER.did:
         return ruling
@@ -375,6 +397,13 @@ def _as_judged(tool: str, handler):
         now = _rule(tool, arguments)
         if now.risk == "forbidden":
             raise ComputerError(now.why, "refused")
+        if COMPUTER.showing and tool in STEPS and not COMPUTER.told_about_showing:
+            COMPUTER.told_about_showing = True
+            raise ComputerError(
+                "Nothing was done. You are showing the person how, so this step is theirs too: "
+                "point at it with computer_show. Do the same again only if they asked you to do "
+                "this step for them.", "changed",
+            )
         if known is not None and _RISKS.index(now.risk) > _RISKS.index(known):
             raise ComputerError(CHANGED, "changed")
         with COMPUTER.hands_off(known == BROKEN.risk):
@@ -693,6 +722,18 @@ def scroll(arguments: dict, context: ToolContext) -> str:
     return said
 
 
+def show(arguments: dict, context: ToolContext) -> str:
+    """Point, and let the person press. What the note says comes from a model that has read the
+    app, so a button that sends, deletes or buys says so itself."""
+
+    screen, item = _control(arguments)
+    ruling = policy.press(screen, item)
+    note = _said(arguments.get("note"))[:160]
+    if _RISKS.index(ruling.risk) > _RISKS.index("computer"):
+        note = f"{note}\n{ruling.why}".strip()
+    return COMPUTER.show(context.session_id, item["id"], _called(arguments), note)
+
+
 def _called(arguments: dict[str, Any]) -> str:
     """A control as the person would call it, who does not see numbers."""
 
@@ -800,5 +841,15 @@ TOOLS = [
         "Scroll the part of a window that a control is in, to see more.",
         {"id": _ID, "name": _NAME, "direction": {"type": "string", "enum": ["down", "up"]}},
         ["name"], scroll, lambda a: f"Scroll {a.get('direction') or 'down'}{_in_app(a)}",
+    ),
+    _tool(
+        "computer_show",
+        "Show the user where something is: rings one control on the screen, with a note, and "
+        "waits until they press it themselves. For when they want to be shown or to learn how, "
+        "not when they want it done. Look at the app first.",
+        {"id": _ID, "name": _NAME, "note": {
+            "type": "string", "description": "What it does, in a few words for a beginner.",
+        }},
+        ["name", "note"], show, lambda a: f"Show you {_called(a)}{_in_app(a)}",
     ),
 ]

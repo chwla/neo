@@ -207,9 +207,17 @@ def _apps() -> str:
 
     if not service.enabled():
         return "Neo does not use them."
+    from app.services.computer import choices
+
+    allowed = [f"{one['name']} ({one['maker']})" for one in choices.everything()["plans"]
+               if one["allowed"]]
+    if choices.with_online_models():
+        allowed.insert(0, "online AIs")
+    if not allowed:
+        return "Only AIs on this computer may use them, so what they show stays here."
     return (
-        "What Neo reads in them goes to the model or coding app that does the task. With a model "
-        "on this computer it stays here."
+        f"You let {', '.join(allowed)} use them. What an app shows goes to the one that does the "
+        "task. With an AI on this computer it stays here."
     )
 
 

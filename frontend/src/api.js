@@ -281,6 +281,7 @@ function messageBody(prompt, llmId, clientRequestId, context) {
     handoff: context.handoff ?? null,
     effort: context.effort ?? null,
     image_ids: context.imageIds ?? [],
+    file_ids: context.fileIds ?? [],
   };
 }
 
@@ -612,6 +613,9 @@ export const api = {
     return request(`/gallery/items?${search.toString()}`);
   },
   chatConfig: () => request("/chat-config"),
+  newVersion: () => request("/new-version"),
+  lookForNewVersions: (looks) =>
+    request("/new-version", { method: "POST", body: JSON.stringify({ looks }) }),
   updateChatConfig: (payload) =>
     request("/chat-config", { method: "POST", body: JSON.stringify(payload) }),
   keyboardConfig: () => request("/keybindings/config"),
@@ -1310,6 +1314,14 @@ export const api = {
   computer: () => request("/computer"),
   computerEnable: (enabled) =>
     request("/computer/enable", { method: "POST", body: JSON.stringify({ enabled }) }),
+  computerChoose: (choice) =>
+    request("/computer/choices", { method: "PATCH", body: JSON.stringify(choice) }),
+  computerPlace: (place) => request("/computer/places", { method: "PUT", body: JSON.stringify(place) }),
+  computerApps: () => request("/computer/apps"),
+  computerActivity: (before = "") =>
+    request(`/computer/activity${before ? `?before=${encodeURIComponent(before)}` : ""}`),
+  computerForget: (task = "") =>
+    request(`/computer/activity${task ? `?task=${encodeURIComponent(task)}` : ""}`, { method: "DELETE" }),
   computerAsk: (what) => request("/computer/ask", { method: "POST", body: JSON.stringify({ what }) }),
   workflows: () => request("/workflows"),
   workflowDraft: (text, timezone, signal) =>

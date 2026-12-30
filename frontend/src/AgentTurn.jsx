@@ -255,6 +255,7 @@ const CHECKABLE = new Set([
 
 /** For a step in one of the person's own apps: what it is, in words, and nothing else. */
 function ComputerApproval({ approval, busy, onDecide }) {
+  const [always, setAlways] = useState(false);
   return (
     <div className="agent-approval" role="alertdialog" aria-label="Neo asks first">
       <div className="agent-approval-head">
@@ -262,10 +263,16 @@ function ComputerApproval({ approval, busy, onDecide }) {
       </div>
       <div className="agent-approval-summary">{approval.summary || "Use an app"}</div>
       <p className="agent-approval-reason">{approval.reason}</p>
+      {approval.grantable ? (
+        <label className="agent-approval-always">
+          <input type="checkbox" checked={always} disabled={busy} onChange={(event) => setAlways(event.target.checked)} />
+          <span>Do not ask again for this app or website</span>
+        </label>
+      ) : null}
       <div className="agent-approval-actions">
         {approval.grantable ? (
-          <button type="button" className="neo-button primary" disabled={busy} onClick={() => onDecide("allow_always")}>
-            Allow for this task
+          <button type="button" className="neo-button primary" disabled={busy} onClick={() => onDecide(always ? "allow_place" : "allow_always")}>
+            {always ? "Always allow" : "Allow for this task"}
           </button>
         ) : null}
         <button

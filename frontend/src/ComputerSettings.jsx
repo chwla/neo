@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { HowOften, PauseRow, Places, Unnamed, WhatWasDone, WhoMay } from "./ComputerControl.jsx";
 
 const SAFE = [
-  "Neo asks before it uses an app, and you can allow an app for one task at a time. Only a chat set to do it without asking skips this question.",
+  "Neo asks before it uses an app, and you can allow it for one task or for good. Only a chat set to do it without asking skips this question.",
   "It asks every single time before it sends, deletes, buys, installs or changes a setting.",
   "It never types passwords, codes or card numbers, and never uses banking or password apps.",
   "A sign on the screen shows when Neo is at work. Press Stop on it, or Esc twice, to end it.",
   "If you are using the app Neo needs, or typing when it wants to open one, Neo waits until you are done.",
-  "With an AI that runs on this computer, nothing an app shows leaves it. With an online AI, Claude Code or Codex it goes to that service, and Neo says so first.",
+  "With an AI that runs on this computer, nothing an app shows leaves it. An online AI, Claude Code or Codex sees your apps only if you allow it above.",
 ];
 
 // Linux has no sign of Neo's own, and no key that ends it.
@@ -32,8 +33,10 @@ export default function ComputerSettings() {
         setState(next);
         setError("");
       }
+      return true;
     } catch (caught) {
       if (mine === turn.current) setError(caught.message || String(caught));
+      return false;
     }
   }, []);
 
@@ -43,7 +46,7 @@ export default function ComputerSettings() {
   }, [settle]);
 
   // The person flips the system's own switch in another window, so look again until it is on.
-  const waiting = Boolean(state?.enabled && !state.control);
+  const waiting = Boolean(state?.enabled && (!state.control || (state.words && !state.pictures)));
   useEffect(() => {
     if (!waiting || busy) return undefined;
     const timer = setInterval(() => {
@@ -54,11 +57,13 @@ export default function ComputerSettings() {
 
   async function act(question) {
     setBusy(true);
-    await settle(question);
+    const done = await settle(question);
     setBusy(false);
+    return done;
   }
 
   const on = Boolean(state?.enabled);
+  const choose = (choice) => act(() => api.computerChoose(choice));
   return (
     <div className="stg-block">
       <div className="stg-row">
@@ -84,6 +89,7 @@ export default function ComputerSettings() {
           />
         </div>
       </div>
+      {on ? <PauseRow state={state} busy={busy} onChoose={choose} /> : null}
       {state && !state.supported ? <p className="stg-note" role="status">{state.reason}</p> : null}
       {on && state.system === "mac" ? (
         <div className="stg-row">
@@ -169,6 +175,17 @@ export default function ComputerSettings() {
       {error || (on && state.reason) ? (
         <p className="neo-error" role="alert">{error || state.reason}</p>
       ) : null}
+      {on ? (
+        <>
+          <WhoMay state={state} busy={busy} onChoose={choose} />
+          <Places state={state} busy={busy} onRule={(place) => act(() => api.computerPlace(place))} />
+          <HowOften state={state} busy={busy} onChoose={choose} />
+          {state.system === "mac" ? (
+            <Unnamed state={state} busy={busy} onChoose={choose} onAsk={() => act(() => api.computerAsk("pictures"))} />
+          ) : null}
+        </>
+      ) : null}
+      {state?.supported ? <WhatWasDone state={state} busy={busy} onChoose={choose} /> : null}
       <section className="stg-group" aria-label="How it stays safe">
         <h4 className="stg-group-title">How it stays safe</h4>
         <ul className="computer-safe">

@@ -32,6 +32,9 @@ class Screen:
     more: str | None = None
     #: A browser that does not say what its page shows.
     no_page: bool = False
+    #: An app that does not name its controls: "read" from a picture of the window, "not read"
+    #: because the person has not allowed that, "not allowed" by the computer.
+    unnamed: str = ""
     controls: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
@@ -43,6 +46,7 @@ class Screen:
             question=bool(raw.get("question")), items=items,
             menus=tuple(raw.get("menus") or ()), cut=bool(raw.get("cut")),
             more=raw.get("more"), no_page=bool(raw.get("no_page")),
+            unnamed=raw.get("unnamed") or "",
             controls={item["id"]: item for item in items if "id" in item},
         )
 
@@ -124,6 +128,23 @@ _MORE = {
 }
 
 
+#: Some apps draw their windows themselves and tell no other program what is in them.
+_UNNAMED = {
+    "read": (
+        "{app} does not name its controls, so these are the words in its window. Press them like "
+        "buttons. Pictures without words are not listed, and Neo cannot write here."
+    ),
+    "not read": (
+        "{app} does not say what its window shows. The user can let Neo read the words in it: in "
+        "Settings, under Your computer, Windows without names. Tell them, if you need it."
+    ),
+    "not allowed": (
+        "{app} does not say what its window shows, and the Mac does not let Neo read the words in "
+        "it yet. The user can allow it in Settings, under Your computer. Tell them, if you need it."
+    ),
+}
+
+
 def told(screen: Screen, find: str = "") -> str:
     lines = _fit([_line(item) for item in screen.items], find)
     if find and not lines:
@@ -133,6 +154,8 @@ def told(screen: Screen, find: str = "") -> str:
             f"{screen.app} does not say what its page shows right now, so the page is missing "
             f"here. Open {screen.app} with computer_open: that brings it to the front."
         )
+    if screen.unnamed:
+        lines.append(_UNNAMED[screen.unnamed].format(app=screen.app))
     if screen.cut:
         lines.append("… The window has more than Neo could read in time.")
     elif screen.more in _MORE and not find and not screen.no_page:

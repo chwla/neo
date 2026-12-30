@@ -176,6 +176,36 @@ def _coerce_argument(raw: str) -> Any:
         return value
 
 
+_NOTHING = {"null", "none", "undefined"}
+
+
+def _as_described(
+    arguments: dict[str, Any], properties: dict[str, Any], required: set[str]
+) -> dict[str, Any]:
+    """The arguments in the kinds the tool describes, where a small model wrote a list, a number
+    or a yes as a text: ``{"names": "[\\"OK\\"]", "id": "null", "enter": "true"}``.
+
+    A value that does not fit stays as it is, for the tool to refuse with a reason.
+    """
+
+    out = {}
+    for name, value in arguments.items():
+        kind = (properties.get(name) or {}).get("type")
+        if isinstance(value, str):
+            said = value.strip()
+            if name in properties and name not in required and said.casefold() in _NOTHING:
+                continue
+            if kind == "boolean" and said.casefold() in {"true", "false"}:
+                value = said.casefold() == "true"
+            elif kind == "integer" and re.fullmatch(r"-?\d{1,15}", said):
+                value = int(said)
+            elif kind in {"array", "object"} and said[:1] in {"[", "{"}:
+                read = _coerce_argument(said)
+                value = read if isinstance(read, {"array": list, "object": dict}[kind]) else value
+        out[name] = value
+    return out
+
+
 def salvage_tool_calls(text: str, allowed: set[str]) -> list[ToolCall]:
     """Recover tool calls a model wrote into its prose instead of the tool field.
 
@@ -240,6 +270,10 @@ def request_tool_calls(
         for function in functions
         if function.get("name")
     }
+    described = {
+        function["name"]: (function.get("parameters") or {}).get("properties") or {}
+        for function in functions if function.get("name")
+    }
     allowed = set(required)
     call_label = invocation_label(message.source_label for message in messages)
 
@@ -288,6 +322,9 @@ def request_tool_calls(
             for call in calls:
                 if call.name not in allowed:
                     raise ToolProtocolError(f"Tool '{call.name}' is not available.")
+                call.arguments = _as_described(
+                    call.arguments, described[call.name], set(required[call.name])
+                )
                 missing = set(required[call.name]) - call.arguments.keys()
                 if missing:
                     raise ToolProtocolError(

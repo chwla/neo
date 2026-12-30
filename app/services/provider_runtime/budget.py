@@ -99,5 +99,7 @@ def context_check(
         # provider default is what stops a long prompt being silently truncated to fit.
         "num_ctx": fit_context(required, limit),
         "exceeds": exceeds,
-        "suggestion": "Shorten the message or split it across turns." if exceeds else None,
+        "suggestion": (
+            "Send less at a time, start a new chat, or choose another model." if exceeds else None
+        ),
     }

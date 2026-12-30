@@ -83,14 +83,26 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   what it shows, presses buttons and types. It asks before the first step in each app, and
   every single time before it sends, deletes, buys, installs or changes a setting. It never
   fills in passwords or payment details, stays out of banking and password apps, and stops
-  when you press Stop, press Esc twice (not on Linux) or lock the screen.
+  when you press Stop, press Esc twice (not on Linux) or lock the screen. Only an AI on your
+  computer may do it until you allow online AIs, Claude Code, Codex or Antigravity, each by
+  itself. You can close single apps and websites to it, always allow others, be asked before
+  every step, pause it, and see and delete what it did. Say "show me how" and Neo rings one
+  button after the other for you to press, and presses nothing itself.
 - **Workflows**: say in plain words what should happen, look at the steps Neo makes of it, and
   run them when you like or on a schedule. Each run is a chat you can read and answer.
+- **Documents and photos in a chat**: drop in a PDF, Word, PowerPoint, Excel or OpenDocument file, a
+  scan or a photo of a page, and ask about it. The text is read on your computer. A short document
+  goes to the AI whole; of a long one, the passages that fit your question, or all of it part by
+  part when you ask for a summary. Under each answer stands which pages Neo looked at.
 - **Write ahead**: send the next messages while Neo is still busy. They go out one after the
   other; change, reorder or remove them, or press "Send now" to bring one into what is running.
-- **Your own Claude Code, Codex, Antigravity and other coding plans**: pick one, or choose Automatic and Neo
-  gives each task to the plan with the most room left, moves on when one runs out, and falls
-  back to its own model. You sign in with each program itself; Neo never sees the sign-in.
+- **Your own Claude Code, Codex, Antigravity and other coding plans**: pick one, or choose
+  Automatic and Neo gives each task to the plan with the most room left, moves on when one runs
+  out, and falls back to its own model. You sign in with each program itself; Neo never sees the
+  sign-in.
+- **Small comforts**: a notice and a sound when a long answer is ready or Neo needs you, a computer
+  that stays awake while Neo works, a Copy button on code, and a line when a new version is out.
+  Neo looks for one only after you said yes: once a day, on GitHub, sending nothing about you.
 - An optional built-in engine (llama.cpp's `llama-server`, off by default; validated on Apple
   Silicon, a preview elsewhere) that runs local models without Ollama. Neo downloads one
   pinned, fingerprint-checked build, suggests models that fit the computer, and runs each in
@@ -393,6 +405,7 @@ row that says "supported" has that capability working the same way on every plat
 | Using the apps on your computer | supported (macOS asks you to allow "Neo Helper") | preview; under Wayland no keys in other apps | preview; not programs that run as administrator | **no** (a container cannot reach them) |
 | Built-in engine (opt-in) | Apple Silicon: Metal or processor (validated, below); Intel: processor (preview) | preview: x86-64 processor or Vulkan; arm64 processor | preview: x86-64 processor or Vulkan | preview: processor only |
 | Built-in engine protection | Seatbelt: full | Landlock: full on Linux 6.7+, partial on 5.13 to 6.6, basic without it | low integrity: partial (it can read your files) | Landlock where Docker allows it |
+| Text in scans and photos | read by macOS itself | with `tesseract`, if installed | read by Windows itself (preview) | **no** |
 | Browsers | Chrome, Edge 111+ / Firefox 121+ / Safari 16.2+ (iOS 16.2+): the floor in `browserslist` (`frontend/package.json`) |
 
 A Linux or Windows sandbox for Neo's own commands and tests is not in this release; the

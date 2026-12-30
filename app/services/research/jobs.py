@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.db.session import build_engine
 from app.repositories.memory import MemoryRepository
+from app.services import chat_events, stay_awake
 from app.services.disclosure import Labeled, label_of
 from app.services.llm_registry.engines import engine_traits
 from app.services.memory.prompt import (
@@ -484,6 +485,19 @@ def _research_context(job_data: dict[str, Any], user_query: str) -> tuple[str, l
     return "\n\n".join(parts), list(memory_result.canonical_ids)
 
 
+def _tell(job_id: str) -> None:
+    """Say on the open pages that a run ended; one the person stopped is no news."""
+
+    job = load_job(job_id) or {}
+    if job.get("status") in (JobStatus.COMPLETED.value, JobStatus.FAILED.value):
+        done = job["status"] == JobStatus.COMPLETED.value
+        chat_events.tell(
+            "research.done" if done else "research.failed",
+            {"job_id": job_id, "title": str(job.get("user_query") or "Research")[:120]},
+        )
+
+
+@stay_awake.working()
 def _run_research_pipeline(job_id: str, cancel: threading.Event) -> None:
     slot: threading.Lock | None = None
     waited = 0.0
@@ -581,6 +595,7 @@ def _run_research_pipeline(job_id: str, cancel: threading.Event) -> None:
             slot.release()
         with _lock:
             _active_jobs.pop(job_id, None)
+        _tell(job_id)
 
 
 def _update(

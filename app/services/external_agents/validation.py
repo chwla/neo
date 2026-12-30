@@ -196,6 +196,7 @@ def validate(executor: str) -> ValidationResult:
                 timeout=float(TIMEOUT_SECONDS),
                 stdin_text=plan.stdin_text,
                 on_line=on_line,
+                home=home,
             )
         else:
             result = isolation.run(

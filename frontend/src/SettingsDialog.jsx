@@ -30,6 +30,7 @@ import { Modal } from "./App.jsx";
 import { api } from "./api.js";
 import { modelTitle } from "./chatPresentation.js";
 import { NOTIFY_STORAGE_KEY, notificationsEnabled } from "./BackgroundTurnToast.jsx";
+import { SOUND_STORAGE_KEY, playChime, soundWanted } from "./chime.js";
 import { lazyPanel } from "./lazyPanel.jsx";
 import { renderStatus, setPerformanceMode, subscribeRenderTier } from "./performance.js";
 import { createSetWriter } from "./setWriter.js";
@@ -664,8 +665,8 @@ function NotificationsSetting() {
         )}
       >
         <p>
-          When a chat finishes while you are elsewhere, or a calendar reminder is due. Neo also
-          tells you inside the app.
+          When Neo is done or needs your yes while you are elsewhere, or a calendar reminder is
+          due. Neo also tells you inside the app.
         </p>
         {permission === "unsupported" ? (
           <p className="stg-note">This browser cannot show desktop notifications.</p>
@@ -677,6 +678,30 @@ function NotificationsSetting() {
         ) : null}
       </SettingRow>
       {error ? <p className="neo-error" role="alert">{error}</p> : null}
+    </div>
+  );
+}
+
+function SoundSetting() {
+  const [on, setOn] = useState(() => soundWanted());
+  function toggle(next) {
+    try {
+      window.localStorage.setItem(SOUND_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      return;
+    }
+    setOn(next);
+    if (next) playChime();
+  }
+  return (
+    <div className="stg-block">
+      <SettingRow
+        title="Sound"
+        htmlFor="stg-sound"
+        control={<Switch id="stg-sound" checked={on} onChange={toggle} />}
+      >
+        <p>A short, soft sound when Neo is done or needs your yes while you are elsewhere.</p>
+      </SettingRow>
     </div>
   );
 }
@@ -803,6 +828,68 @@ function PerformanceSetting() {
   );
 }
 
+const loadAwake = () => api.chatConfig().then((config) => config.stay_awake ?? null);
+const sendAwake = (value) => api.updateChatConfig({ stay_awake: value })
+  .then((config) => config.stay_awake);
+
+function StayAwakeSetting() {
+  const [on, setOn, error] = useSavedValue(
+    loadAwake,
+    sendAwake,
+    "Could not save that. It is back to how it was last saved.",
+  );
+  return (
+    <>
+      <SettingRow
+        title="Stay awake while working"
+        htmlFor="stg-awake"
+        control={<Switch id="stg-awake" checked={Boolean(on)} disabled={typeof on !== "boolean"} onChange={setOn} />}
+      >
+        <p>
+          The computer does not fall asleep by itself while Neo is in the middle of something. The
+          screen may still go dark, and closing a laptop still puts it to sleep.
+        </p>
+        {on === null ? <p className="stg-note">Neo cannot do this on this computer.</p> : null}
+      </SettingRow>
+      {error ? <p className="neo-error" role="alert">{error}</p> : null}
+    </>
+  );
+}
+
+const loadLooks = () => api.newVersion();
+const sendLooks = (said) => api.lookForNewVersions(Boolean(said.looks));
+
+function NewVersionSetting() {
+  const [said, setSaid, error] = useSavedValue(
+    loadLooks,
+    sendLooks,
+    "Could not save that. It is back to how it was last saved.",
+  );
+  return (
+    <>
+      <SettingRow
+        title="Look for new versions"
+        htmlFor="stg-versions"
+        control={(
+          <Switch id="stg-versions" checked={Boolean(said?.looks)} disabled={!said}
+            onChange={(looks) => setSaid({ ...said, looks })} />
+        )}
+      >
+        <p>
+          Once a day Neo asks GitHub whether a newer version is out. That sends nothing about you,
+          and Neo never installs anything by itself.
+        </p>
+        {said ? (
+          <p className="stg-note">
+            You have Neo {said.version}.{said.newer ? ` Neo ${said.newer.version} is out.` : ""}
+          </p>
+        ) : null}
+      </SettingRow>
+      {error ? <p className="neo-error" role="alert">{error}</p> : null}
+    </>
+  );
+}
+
 function GeneralSection({ profile }) {
   return (
     <>
@@ -811,9 +898,12 @@ function GeneralSection({ profile }) {
       </Group>
       <Group title="Notifications">
         <NotificationsSetting />
+        <SoundSetting />
       </Group>
       <Group title="This computer">
         <PerformanceSetting />
+        <StayAwakeSetting />
+        <NewVersionSetting />
       </Group>
     </>
   );

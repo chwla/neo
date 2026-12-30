@@ -17,6 +17,7 @@ from mac import AK, CG, OBJC, _declare, _send
 _key_down = _declare(CG, "CGEventSourceKeyState", c_bool, ctypes.c_int32, ctypes.c_uint16)
 _ESCAPE = 53
 _WIDTH, _HEIGHT = 330.0, 44.0
+_NOTE = 260.0
 
 
 class Rect(ctypes.Structure):
@@ -49,6 +50,10 @@ class Sign:
         self._up: str | None = None
         self._seen, self._wake = threading.Event(), threading.Event()
         self._escape_at, self._escape_was = 0.0, False
+        #: The place that is ringed for the person, and what stands beside it.
+        self._ring: tuple[list[float], str] | None = None
+        self._ring_shown: tuple[list[float], str] | None = None
+        self._pressed, self._held, self._was_down = False, False, True
         self._app = _send(_class("NSApplication"), "sharedApplication")
         _set(self._app, "setActivationPolicy:", 1, c_long)  # no icon in the Dock
         self._build()
@@ -101,6 +106,117 @@ class Sign:
             _set(back, "addSubview:", view)
         _set(panel, "setContentView:", back)
         self._panel, self._back = panel, back
+        self._build_ring()
+
+    def _over_everything(self) -> int:
+        """A window without a frame that clicks go through."""
+
+        panel = _send(
+            _send(_class("NSPanel"), "alloc"),
+            "initWithContentRect:styleMask:backing:defer:", Rect(0, 0, 10, 10), 128, 2, False,
+            types=(Rect, c_ulong, c_ulong, c_bool),
+        )
+        _set(panel, "setLevel:", 24, c_long)  # under the sign, so that Stop stays free
+        _set(panel, "setCollectionBehavior:", 1 | 16 | 256, c_ulong)
+        for selector, value in (
+            ("setHidesOnDeactivate:", False), ("setReleasedWhenClosed:", False),
+            ("setOpaque:", False), ("setIgnoresMouseEvents:", True),
+        ):
+            _set(panel, selector, value, c_bool)
+        _set(panel, "setBackgroundColor:", _send(_class("NSColor"), "clearColor"))
+        return panel
+
+    def _build_ring(self) -> None:
+        self._round, self._beside = self._over_everything(), self._over_everything()
+        _set(self._round, "setHasShadow:", False, c_bool)
+        ring = _new("NSView", Rect(0, 0, 10, 10))
+        _set(ring, "setWantsLayer:", True, c_bool)
+        layer = _send(ring, "layer")
+        colour = _send(_class("NSColor"), "colorWithSRGBRed:green:blue:alpha:", 0.93, 0.27, 0.41,
+                       1.0, types=(c_double,) * 4)
+        _set(layer, "setBorderColor:", _send(colour, "CGColor"))
+        _set(layer, "setBorderWidth:", 3.0, c_double)
+        _set(layer, "setCornerRadius:", 9.0, c_double)
+        _set(self._round, "setContentView:", ring)
+
+        back = _new("NSVisualEffectView", Rect(0, 0, 10, 10))
+        _set(back, "setMaterial:", 13, c_long)
+        _set(back, "setState:", 1, c_long)
+        _set(back, "setWantsLayer:", True, c_bool)
+        _set(_send(back, "layer"), "setCornerRadius:", 10.0, c_double)
+        _set(_send(back, "layer"), "setMasksToBounds:", True, c_bool)
+        self._note = _new("NSTextField", Rect(12, 9, _NOTE, 20))
+        for selector in ("setBezeled:", "setDrawsBackground:", "setEditable:", "setSelectable:"):
+            _set(self._note, selector, False, c_bool)
+        _set(self._note, "setUsesSingleLineMode:", False, c_bool)
+        _set(self._note, "setLineBreakMode:", 0, c_ulong)
+        _set(self._note, "setPreferredMaxLayoutWidth:", _NOTE, c_double)
+        _set(self._note, "setFont:", _send(
+            _class("NSFont"), "systemFontOfSize:", 14.0, types=(c_double,)
+        ))
+        _set(back, "addSubview:", self._note)
+        _set(self._beside, "setContentView:", back)
+
+    def mark(self, frame: list[float] | None, note: str, fresh: bool = False) -> bool:
+        """From another thread: ring a place, or nothing. Whether the person has pressed there
+        since ``fresh``. The ring shows a place, and presses nothing."""
+
+        pressed = self._pressed
+        if fresh:
+            # A button that is down already was pressed before there was a ring.
+            self._pressed, self._held, self._was_down = False, False, True
+            pressed = False
+        self._ring = (frame, note) if frame else None
+        self._wake.set()
+        return pressed
+
+    def _draw_ring(self) -> None:
+        wanted = self._ring if self._shown else None
+        if wanted == self._ring_shown:
+            return
+        self._ring_shown = wanted
+        if wanted is None:
+            for panel in (self._round, self._beside):
+                _set(panel, "orderOut:", None)
+            return
+        (x, y, wide, high), note = wanted
+        across, down = AK_main_screen_size()
+        gap = 5
+        # The Mac counts windows from the bottom of the screen, and controls from the top.
+        _send(self._round, "setFrame:display:",
+              Rect(x - gap, down - y - high - gap, wide + 2 * gap, high + 2 * gap), True,
+              result=None, types=(Rect, c_bool))
+        _set(self._round, "orderFrontRegardless", None)
+        if not note:
+            _set(self._beside, "orderOut:", None)
+            return
+        _set(self._note, "setStringValue:", _string(note))
+        size = _send(self._note, "intrinsicContentSize", result=Point2)
+        width, height = min(size.x, _NOTE) + 24, size.y + 18
+        below = y + high + 12
+        top = below if below + height < down - 8 else max(8.0, y - 12 - height)
+        left = min(max(8.0, x + wide / 2 - width / 2), across - width - 8) if (
+            0 <= x < across
+        ) else x
+        _send(self._beside, "setFrame:display:", Rect(left, down - top - height, width, height),
+              True, result=None, types=(Rect, c_bool))
+        _send(self._note, "setFrame:", Rect(12, 9, width - 24, size.y), result=None,
+              types=(Rect,))
+        _set(self._beside, "orderFrontRegardless", None)
+
+    def _watch_press(self) -> None:
+        """Whether the person presses what is ringed. Counted once they let go."""
+
+        down = bool(_button_down(1, 0))
+        if down and not self._was_down:
+            event = _event_now(None)
+            at = _event_at(event)
+            _release(event)
+            x, y, wide, high = self._ring_shown[0]
+            self._held = x - 5 <= at.x <= x + wide + 5 and y - 5 <= at.y <= y + high + 5
+        elif self._was_down and not down and self._held:
+            self._held, self._pressed = False, True
+        self._was_down = down
 
     def _stop(self) -> None:
         self._text = ""  # not ``say``, which waits for this very thread
@@ -170,8 +286,11 @@ class Sign:
             ):
                 _set(self._app, "sendEvent:", event)
             self._refresh()
+            self._draw_ring()
             if self._shown:
                 self._watch_escape()
+            if self._ring_shown:
+                self._watch_press()
             _send(pool, "drain", result=None)
             self._wake.wait(0.03 if self._shown else 0.1)
             self._wake.clear()
@@ -186,6 +305,11 @@ def AK_main_screen_size() -> tuple[float, float]:
     bounds = _declare(CG, "CGDisplayBounds", Rect, ctypes.c_uint32)(display)
     return bounds.w, bounds.h
 
+
+_button_down = _declare(CG, "CGEventSourceButtonState", c_bool, ctypes.c_int32, ctypes.c_uint32)
+_event_now = _declare(CG, "CGEventCreate", c_void_p, c_void_p)
+_event_at = _declare(CG, "CGEventGetLocation", Point2, c_void_p)
+_release = _declare(CG, "CFRelease", None, c_void_p)
 
 CTYPES_ACTION = ctypes.CFUNCTYPE(None, c_void_p, c_void_p, c_void_p)
 OBJC.objc_allocateClassPair.restype = c_void_p

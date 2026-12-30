@@ -258,6 +258,31 @@ route to a handler (conversation, memory command, live data, web research, conne
 agent), call the model, persist the reply with metadata, then run **post-response memory
 extraction** in the background.
 
+### Documents in a chat
+
+Package: `services/documents/`. A file added to a chat is a workspace file (`POST /files/upload`);
+the message names it in `file_ids`. The text never travels inside the message.
+
+- **Reading** (`reading.py`, `formats.py`, `ocr.py`) starts at the upload, on one background thread
+  per process. The file's `metadata.reading` is `waiting`, `read` or `failed` (`problem` says why, in
+  words for a person); `GET /files/{id}` carries `progress`. PDF text comes from `pypdf`, Office and
+  OpenDocument files from their XML. Pages without text are scans: macOS (Vision) and Windows
+  (`Windows.Media.Ocr`) read them through a script in `data/`, other systems with `tesseract` where
+  it is installed. Nothing is downloaded and nothing leaves the computer for this.
+- **What the AI gets** (`chat.py`, `passages.py`): documents up to 12,000 characters go whole, once, and
+  stay part of their message, so a local model's prompt cache keeps them. Of longer ones only the
+  passages that fit the question (BM25, no model call), chosen anew each time. Asked about the whole
+  of a long one, Neo reads it part by part first and keeps its notes with the file. `room_for` sets the
+  limit from the model's window and, for a local model, from how fast it was seen to read.
+- **Later messages** use the documents again when they are about them (`concerned`). A message about
+  something else goes the usual way.
+- The answer's `metadata.documents` says which pages it was given. The page shows that under it.
+- Pictures attached to a chat are read the same way, so a model without vision still gets their text.
+  A model's own transcript (`gallery/describe.py`) is used where the computer cannot read them.
+
+Changes must be committed before another connection writes (a sighting of a picture, the text of a
+document): SQLite would keep the second one waiting for its whole busy timeout.
+
 ## Memory
 
 Files: `services/memory/` (~39 modules), `memory_chat.py`, `memory_retrieval/`,
@@ -479,8 +504,21 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   for UI Automation). It decides nothing. `policy.py` puts each step in a risk class,
   the agent's permission resolver asks the person, `client.py` starts and ends the process, and
   `service.py` holds the sign on the screen, Stop and the pause while the person uses the app.
-  A locked computer is left alone. `lend.py` and `bridge.py` offer the same tools, under the
-  same rules, to Claude Code and Codex for one run (MCP over stdio, a secret per run).
+  A locked computer is left alone. `computer_show` rings one control (`mac_sign.py`,
+  `windows_sign.py`; words in a notification on Linux) and waits until the person used it: it
+  has no way to press. Where a Mac app names fewer than four of its controls, `mac_words.py`
+  reads the words in a picture of that window with macOS's own text recognition. The picture
+  stays in memory of that process; this is off until the person allows it, never done for a
+  browser, and a press on such words is asked for every time unless they are plainly harmless.
+  `lend.py` offers the same tools, under the same rules, to Claude Code and Codex for one run
+  through `bridge.py` (MCP over stdio, a secret per run). Antigravity may start no program and
+  reach nothing on this computer, so `door.py` listens on a port that serves these tools alone,
+  and the barrier is opened for that port until the run ends.
+  `choices.py` holds what the person decides, per profile: which AIs may (`service.blocked()` is
+  asked before every call, so a yes that is taken back ends a task under way), rules for single
+  apps and websites, asking before each step, a pause. When a choice cannot be read, the careful
+  answer counts. `activity.py` lists what was done and empties it: the tool calls, both event
+  tables, the messages and the approvals of a task that has ended.
 - **Messages written ahead** (`services/waiting.py`, `api/routes/waiting.py`): one list per chat
   in the profile's database. A message leaves it only once its turn stands or a run has read it.
   The list goes on by itself, with no window open, after a turn that ended well; after a stop, a
@@ -573,6 +611,9 @@ request, because providers match it exactly.
 | `llm_registry/`, `provider_runtime/` | Model registry/routing/health/usage; request audit, retries, rate limits, budgets. |
 | `model_compare/` | Run one prompt across models. |
 | `evaluation/` | Built-in evaluation suites and baselines. |
+| `documents/` | Text of PDF, Office and scanned files, and what a chat gets of it (see [Chat](#chat)). |
+| `new_version.py` | Asks GitHub for the latest release, once a day, only after a yes. Release tags must be plain (`v0.2.0`), and equal `app.__version__` and the versions in `pyproject.toml` and `frontend/package.json`. |
+| `stay_awake.py` | Keeps the computer from sleeping while an answer or a run is under way. |
 | `appearance.py`, `keybindings.py`, `sidebar_nav.py`, `chat_prefs.py` | Per-profile preferences (theme, keys, sidebar entries, chat defaults). |
 
 ## CLI and TUI

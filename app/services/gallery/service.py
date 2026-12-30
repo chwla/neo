@@ -133,8 +133,12 @@ class GalleryService:
         if not content:
             raise GalleryError("Empty files cannot be uploaded.")
         if len(content) > settings.gallery_image_max_bytes:
-            limit = settings.gallery_image_max_bytes
-            raise GalleryError(f"Image exceeds the {limit}-byte upload limit.")
+            limit = settings.gallery_image_max_bytes // (1024 * 1024)
+            raise GalleryError(f"This picture is too large. It can have at most {limit} MB.")
+        if images.is_heic(content):
+            # What iPhones take. Neither a browser nor most models can open it.
+            content, mime_type = images.heic_as_jpeg(content), "image/jpeg"
+            original_filename = f"{Path(original_filename).stem}.jpg"
         images.probe(content)
         record = self.files.import_bytes(
             original_filename=original_filename,

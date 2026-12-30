@@ -35,7 +35,19 @@ def _ask(ticket: dict, what: dict) -> dict:
         return {"text": f"Neo did not answer ({exc}).", "failed": True}
 
 
-def _result(ticket: dict, method: str, given: dict) -> dict | None:
+def reply(message: dict, ask) -> dict | None:
+    """The answer to one message. ``ask`` carries a call to Neo. A notice wants no answer."""
+
+    if "id" not in message or "method" not in message:
+        return None
+    result = _result(ask, message["method"], message.get("params") or {})
+    if result is None:
+        wrong = {"code": -32601, "message": "Neo does not know this method."}
+        return {"jsonrpc": "2.0", "id": message["id"], "error": wrong}
+    return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+
+
+def _result(ask, method: str, given: dict) -> dict | None:
     if method == "initialize":
         return {
             "protocolVersion": given.get("protocolVersion") or "2025-06-18",
@@ -45,10 +57,10 @@ def _result(ticket: dict, method: str, given: dict) -> dict | None:
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": _ask(ticket, {"tool": ""}).get("tools") or []}
+        return {"tools": ask({"tool": ""}).get("tools") or []}
     if method == "tools/call":
-        answer = _ask(
-            ticket, {"tool": given.get("name") or "", "arguments": given.get("arguments") or {}}
+        answer = ask(
+            {"tool": given.get("name") or "", "arguments": given.get("arguments") or {}}
         )
         return {
             "content": [{"type": "text", "text": answer.get("text") or ""}],
@@ -65,15 +77,9 @@ def main() -> None:
     for raw in reader:
         if not raw.strip():
             continue
-        message = json.loads(raw)
-        if "id" not in message or "method" not in message:
-            continue  # a notice, which wants no answer
-        answer = {"jsonrpc": "2.0", "id": message["id"]}
-        result = _result(ticket, message["method"], message.get("params") or {})
-        if result is None:
-            answer["error"] = {"code": -32601, "message": "Neo does not know this method."}
-        else:
-            answer["result"] = result
+        answer = reply(json.loads(raw), lambda what: _ask(ticket, what))
+        if answer is None:
+            continue
         writer.write(json.dumps(answer, ensure_ascii=False) + "\n")
         writer.flush()
 

@@ -73,7 +73,7 @@ _CONTINUE_IN_APPS = (
 )
 
 
-_ONLY_LOOKS = {"computer_look", "computer_scroll"}
+_ONLY_LOOKS = computer.LOOKS
 
 
 @dataclass(frozen=True)
@@ -165,6 +165,18 @@ def first(
         return NEO
     found = _fit(choices(mode=mode, current=last_used(chat_id)), mode, apps)
     return found[0].executor if found else NEO
+
+
+def apps_blocked(
+    executor: str, *, mode: str = "normal", chat_id: int | None = None, repo_id: str | None = None
+) -> str:
+    """Why whoever does such a task may not use the person's apps, or nothing."""
+
+    from app.services.computer import service as computer
+
+    if executor == "auto":
+        executor = first(mode=mode, chat_id=chat_id, repo_id=repo_id, apps=True)
+    return computer.blocked("" if executor == NEO else executor)
 
 
 def _fit(found: list[Choice], mode: str, apps: bool) -> list[Choice]:

@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app import __version__
 from app.api.routes.accounts import (
     CSRF_COOKIE,
     PERSISTENT_SESSION_MAX_AGE,
@@ -480,7 +481,7 @@ def create_app() -> FastAPI:
     # their scripts from a CDN and run inline ones, and the CSP below refuses both.
     app = FastAPI(
         title="Neo Memory",
-        version="0.1.0",
+        version=__version__,
         lifespan=_lifespan,
         docs_url=None,
         redoc_url=None,

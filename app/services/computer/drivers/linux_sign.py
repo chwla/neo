@@ -41,6 +41,9 @@ class Sign:
                 "it uses no app without that. Tell the user.", "failed",
             )
 
+    def mark(self, _frame, _note: str, _fresh: bool = False) -> None:
+        """Nothing is ringed here, and nobody can say whether the person pressed it."""
+
     def run(self) -> None:
         while True:
             if self._bus is not None:

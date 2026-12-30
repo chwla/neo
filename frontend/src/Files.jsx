@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { fileState } from "./documents.js";
 import ArtifactsPanel from "./ArtifactsPanel.jsx";
 import PatchApplications from "./PatchApplications.jsx";
 import { size } from "./fileSize.js";
@@ -64,6 +65,18 @@ export default function Files({ initialFileId = null }) {
     const data = await api.file(fileId);
     setSelected(data.file); setLinks(data.links || []); setError(""); setNotice("");
   }
+
+  // A document is read in the background after it is added.
+  const readingId = selected?.metadata?.reading === "waiting" ? selected.id : null;
+  useEffect(() => {
+    if (!readingId) return undefined;
+    const timer = setInterval(() => {
+      api.file(readingId).then(({ file, progress }) => {
+        setSelected((current) => (current?.id === readingId ? { ...file, progress } : current));
+      }).catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [readingId]);
 
   function openTrashed(item) {
     // A file in Trash is shown from its list row: it is no live file to fetch.
@@ -159,6 +172,8 @@ export default function Files({ initialFileId = null }) {
     ["links", "Links", links.length],
     ["patch", "Suggest a change", null],
   ];
+
+  const about = selected ? fileState(selected, "") : {};
 
   return (
     <div className={`ws${selected ? " is-open" : files.length || filtered ? "" : " is-bare"}`}>
@@ -318,7 +333,9 @@ export default function Files({ initialFileId = null }) {
                   <section className="ws-section">
                     {selected.extracted_text
                       ? <pre className="ws-pre">{selected.extracted_text}</pre>
-                      : <p className="ws-empty-line">Neo cannot show this kind of file here.{inTrash ? "" : " Download it to open it."}</p>}
+                      : <p className="ws-empty-line" role="status">{about.busy || selected.metadata?.problem
+                        ? about.text
+                        : `Neo cannot show this kind of file here.${inTrash ? "" : " Download it to open it."}`}</p>}
                   </section>
                 )}
 
@@ -340,7 +357,8 @@ export default function Files({ initialFileId = null }) {
                       ? <p className="ws-help">{selected.summary}</p>
                       : <p className="ws-empty-line">{selected.extracted_text
                         ? "No summary yet."
-                        : "Neo cannot read the text of this kind of file, so there is nothing to sum up."}</p>}
+                        : about.busy ? about.text
+                          : "Neo cannot read the text of this kind of file, so there is nothing to sum up."}</p>}
 
                     {selected.metadata?.source === "local_repo" && (
                       <>

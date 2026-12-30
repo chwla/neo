@@ -222,6 +222,7 @@ def _launch(
             on_line=on_line,
             is_cancelled=lambda: _is_cancelled(session_id),
             is_waiting=lambda: _is_waiting(session_id),
+            home=Path(thread_state) if thread_state else None,
         ) if own else isolation.run(
             argv,
             cwd=str(root),
@@ -844,7 +845,10 @@ def run_step(
             model=(
                 models.chosen(session.external_models, executor) or models.env_override(executor)
             ),
-            effort=models.chosen(session.external_efforts, executor),
+            effort=(
+                models.chosen(session.external_efforts, executor)
+                or (lend.effort(executor, project=bool(session.repo_id)) if lending else None)
+            ),
             unsafe=unsafe,
         )
     )
@@ -901,7 +905,7 @@ def run_step(
     ):
         raise ExternalAgentError("The private-context approval expired or was revoked.")
 
-    with lend.lent(session_id, executor, run_files) if lending else nullcontext():
+    with lend.lent(session_id, executor, run_files, thread_home) if lending else nullcontext():
         outcome = _launch(
             argv,
             root=root,

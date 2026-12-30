@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { playChime, soundWanted } from "./chime.js";
 import { showSystemNotification } from "./systemNotification.js";
 
 export const NOTIFY_STORAGE_KEY = "neo-notify-background-chats";
@@ -11,7 +12,22 @@ const OUTCOMES = {
   "run.interrupted": "Interrupted when Neo stopped",
   "workflow.waiting": "Waiting for your OK",
   "workflow.done": "Workflow finished",
+  "approval.required": "Needs your yes",
+  "research.done": "Research finished",
+  "research.failed": "Research stopped with an error",
 };
+
+//: What waits for an answer. It stays on the screen until it is opened or put away.
+const ASKS = new Set(["approval.required", "workflow.waiting"]);
+//: An approval that is only heard of now, because a page was opened again, is no news.
+const FRESH_MS = 30_000;
+
+export function isFresh(event, now = Date.now()) {
+  const at = Date.parse(event?.created_at || "");
+  return !Number.isFinite(at) || now - at < FRESH_MS;
+}
+
+const nameOf = (notice, chatTitles) => notice.title || chatTitles.get(notice.chatId) || "";
 
 /**
  * Whether a finished turn is worth interrupting someone about.
@@ -49,11 +65,14 @@ export default function BackgroundTurnToast({ notices, chatTitles, onOpen, onDis
   const announced = useRef(new Set());
 
   useEffect(() => {
-    if (!notices.length || !notificationsEnabled()) return;
-    for (const notice of notices) {
-      if (announced.current.has(notice.id)) continue;
-      announced.current.add(notice.id);
-      showSystemNotification(chatTitles.get(notice.chatId) || "Neo", {
+    const news = notices.filter((notice) => !announced.current.has(notice.id));
+    if (!news.length) return;
+    for (const notice of news) announced.current.add(notice.id);
+    const heard = news.filter((notice) => notice.outcome !== "run.cancelled");
+    if (heard.length && soundWanted()) playChime(heard.some((notice) => ASKS.has(notice.outcome)));
+    if (!notificationsEnabled()) return;
+    for (const notice of news) {
+      showSystemNotification(nameOf(notice, chatTitles) || "Neo", {
         body: OUTCOMES[notice.outcome] || "Finished",
         // Coalesced per chat, so a talkative conversation replaces its own
         // notification instead of stacking five of them.
@@ -72,7 +91,7 @@ export default function BackgroundTurnToast({ notices, chatTitles, onOpen, onDis
 
   useEffect(() => {
     if (!notices.length) return undefined;
-    const timers = notices.map((notice) =>
+    const timers = notices.filter((notice) => !ASKS.has(notice.outcome)).map((notice) =>
       window.setTimeout(() => onDismiss(notice.id), 8000),
     );
     return () => timers.forEach((timer) => window.clearTimeout(timer));
@@ -85,7 +104,7 @@ export default function BackgroundTurnToast({ notices, chatTitles, onOpen, onDis
       {notices.map((notice) => (
         <div
           key={notice.id}
-          className={`reminder-toast${notice.outcome === "run.failed" ? " is-failed" : ""}`}
+          className={`reminder-toast${/\.failed$/.test(notice.outcome) ? " is-failed" : ""}`}
         >
           <button
             className="reminder-toast-body reminder-toast-open"
@@ -95,7 +114,7 @@ export default function BackgroundTurnToast({ notices, chatTitles, onOpen, onDis
               onDismiss(notice.id);
             }}
           >
-            <strong>{chatTitles.get(notice.chatId) || "Chat"}</strong>
+            <strong>{nameOf(notice, chatTitles) || "Chat"}</strong>
             <span>{OUTCOMES[notice.outcome] || "Finished"}</span>
           </button>
           <button

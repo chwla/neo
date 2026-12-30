@@ -45,6 +45,7 @@ from app.services.disclosure.labels import (
     public,
     to_json,
 )
+from app.services.documents import chat as documents
 from app.services.files.service import WorkspaceFilesService
 from app.services.gallery.chat_lookup import GalleryMatches, wants_gallery
 from app.services.gallery.chat_lookup import lookup as gallery_lookup
@@ -91,6 +92,7 @@ from app.services.pending_action import (
     resolve_pending_action_reply,
 )
 from app.services.projects import ProjectContextService
+from app.services.provider_runtime import waiting_words
 from app.services.provider_runtime.budget import estimate_tokens
 from app.services.provider_runtime.scheduler import Preempted, foreground_live
 from app.services.rules.resolver import RuleResolver
@@ -660,6 +662,7 @@ class NeoChatService:
         active_project_id: str | None = None,
         active_project_name: str | None = None,
         image_ids: list[str] | None = None,
+        file_ids: list[str] | None = None,
         effort: str = "low",
     ) -> None:
         self.db = db
@@ -678,6 +681,7 @@ class NeoChatService:
         self.turn_images: list[str] = []
         self.turn_image_items: list[dict] = []
         self._pending_image_ids = list(image_ids or [])
+        self._pending_file_ids = list(file_ids or [])
         if ollama is None:
             from app.services.llm import get_llm_client
 
@@ -753,6 +757,8 @@ class NeoChatService:
         self.last_search_intent: ResolvedSearchIntent | None = None
         #: Set by a caller that can hand a message over to the agent (``computer/wish.py``).
         self.can_use_apps = False
+        #: Why the AI that would do it may not use the person's apps, or "".
+        self.apps_blocked = computer.blocked
         self.search_intent_resolver = SearchIntentResolver()
         #: The single authoritative record of what this turn did to the
         #: calendar. Written only from the application's own deterministic
@@ -761,6 +767,11 @@ class NeoChatService:
         #: conversation, from a reply's wording, or from the model. Every
         #: turn resets it, and generation is told its value.
         self.calendar_execution: CalendarTurnExecution = "none"
+
+    #: The documents that came with this message, and what this turn has of them.
+    _pending_file_ids: list[str] = []
+    turn_material: documents.Material | None = None
+    _documents_may_help: list[dict] = []
 
     def build_context(self, prompt: str) -> ContextPackage:
         return ContextPackage(
@@ -875,6 +886,8 @@ class NeoChatService:
         if gallery_context:
             turn_context.append(_PROMPT_GALLERY.strip())
             turn_context.append(f"Gallery context:\n{gallery_context}")
+        if self.turn_material is not None and self.turn_material.chosen:
+            turn_context.append(self.turn_material.chosen)
         project_section = (project_context or "").strip()
         task_section = (task_context or "").strip()
         if project_section or task_section:
@@ -894,8 +907,11 @@ class NeoChatService:
         # being asked about. A model that cannot see is told what the gallery
         # already knows about them instead of being handed an error, so a
         # text-only route still gives a useful answer.
-        fallback = self.image_text_fallback()
+        fallback = self.image_text_fallback() or self._text_in_pictures_seen()
         content = f"{prompt}\n\n{fallback}" if fallback else prompt
+        if self.turn_material is not None and self.turn_material.whole:
+            # Before the question, and exactly as ``_history_turns`` repeats it later.
+            content = f"{self.turn_material.whole}\n\n{content}"
         searched_for = _searched_for(prompt, web_context)
         if searched_for:
             # Said in the user turn, not the system prompt: a model given only
@@ -1044,8 +1060,114 @@ class NeoChatService:
         except Exception:
             return
 
+    def _read_documents(
+        self,
+        prompt: str,
+        messages: list[ChatMessage],
+        history: list[ChatTurn],
+        message_id: int,
+        intent: ResolvedSearchIntent,
+    ) -> Iterator[dict[str, Any]]:
+        """Get the documents of this chat ready for this message. Whether they answer it.
+
+        Attached to this message, they do. Attached earlier, they do when the message is
+        clearly about them; when they only may help, they wait in ``_documents_may_help``
+        for the router to decide what is asked.
+        """
+
+        self.turn_material = None
+        self._documents_may_help = []
+        new = bool(self._pending_file_ids)
+        ids = self._pending_file_ids or documents.earlier(messages)
+        if not ids or (not new and intent.route == "greeting"):
+            return False
+        self.db.commit()  # for the same reason as with pictures
+        for status in documents.wait_until_read(ids):
+            yield {"type": "status", "content": status}
+        items = documents.attached(ids)
+        before = next((m.content for m in reversed(messages) if m.role == "user"), None)
+        if not new:
+            # Not only the last one: an answer from what stands in the conversation says nothing
+            # of the document it came from.
+            replies = [m for m in messages if m.role == "assistant"][-3:]
+            just_now = any(_metadata(m).get("documents") for m in replies)
+            how = documents.concerned(prompt, items, just_now=just_now)
+            if how != "yes":
+                self._documents_may_help = items if how else []
+                return False
+        yield from self._take_documents(prompt, before, items, history, message_id, new=new)
+        return True
+
+    def _take_documents(
+        self,
+        prompt: str,
+        before: str | None,
+        items: list[dict],
+        history: list[ChatTurn],
+        message_id: int | None,
+        *,
+        new: bool,
+    ) -> Iterator[dict[str, Any]]:
+        window = self._history_window(history)
+        room, speed = documents.room_for(
+            getattr(self.ollama, "route_name", "chat"),
+            _BESIDE_A_DOCUMENT + _turn_tokens(window) + len(prompt) // 4
+            + self._num_predict(prompt, None, reasoning=self.reasoning),
+        )
+        said = "\n".join(turn.content for turn in window)
+        # One that is part of an earlier message is in front of the model already.
+        there = [item for item in items if (item.get("extracted_text") or "")[:400].strip()
+                 and item["extracted_text"][:400] in said] if not new else []
+        rest = [item for item in items if item not in there]
+        question = documents.question_for(prompt, None if new else before)
+        notes: dict[str, dict] = {}
+        if documents.about_the_whole(prompt):
+            for item in rest:
+                if len(item.get("extracted_text") or "") > room // max(1, len(rest)):
+                    reading = documents.make_notes(item, self.quick_llm, room, speed)
+                    made = None
+                    while True:
+                        try:
+                            yield {"type": "status", "content": next(reading)}
+                        except StopIteration as over:
+                            made = over.value
+                            break
+                    if made:
+                        notes[item["id"]] = made
+        material = documents.gather(rest, question, room, new=new, notes=notes)
+        material.used = [
+            *({"id": item["id"], "name": documents.name_of(item), "whole": True}
+              for item in there),
+            *material.used,
+        ]
+        self.turn_material = material
+        if new and message_id is not None and material.kept:
+            message = self.db.get(ChatMessage, message_id)
+            if message is not None:
+                message.metadata_json = json.dumps(
+                    {**_metadata(message), "files": material.kept}, sort_keys=True
+                )
+                # Now, because what is not saved by the time the model is asked is dropped.
+                self.db.commit()
+
+    def _documents_that_may_help(
+        self, prompt: str, history: list[ChatTurn]
+    ) -> Iterator[dict[str, Any]]:
+        items, self._documents_may_help = self._documents_may_help, []
+        yield from self._take_documents(prompt, None, items, history, None, new=False)
+        if self.turn_material is not None and not self.turn_material.chosen:
+            # Nothing was added, so nothing can be said about where the reply is from.
+            self.turn_material = None
+
+    def _documents_used(self) -> dict[str, Any]:
+        """What the reply came from, for the line under it."""
+
+        used = self.turn_material.used if self.turn_material is not None else []
+        return {"documents": used} if used else {}
+
     def _describe_attached_pictures(self) -> Iterator[dict[str, Any]]:
-        """Wait for the descriptions a model that cannot see pictures will answer from.
+        """Have the text in the pictures read, and wait for the descriptions a model that
+        cannot see pictures will answer from.
 
         Descriptions nobody asked for wait until the engine is free; these are asked for.
         A status every second is also how Stop gets through.
@@ -1053,6 +1175,12 @@ class NeoChatService:
 
         from app.services.gallery import describe
 
+        if self.turn_image_items:
+            # What is read is saved by another connection, which a change left open here
+            # would keep out until it gives up.
+            self.db.commit()
+        for status in documents.read_pictures(self.turn_image_items):
+            yield {"type": "status", "content": status}
         if self.turn_images:
             return
         waiting = [
@@ -1089,18 +1217,35 @@ class NeoChatService:
         for item in self.turn_image_items:
             described = item.get("caption") or "No description is available yet."
             block = f"[Attached image: {item.get('title') or item['id']}]\n{described}"
-            if item.get("ocr_text"):
-                block += f"\nText in image: {item['ocr_text'][:1200]}"
+            read = documents.text_in_picture(item)
+            if read or item.get("ocr_text"):
+                block += f"\nText in image: {read or item['ocr_text'][:1200]}"
             blocks.append(block)
         return "\n\n".join(blocks)
+
+    def _text_in_pictures_seen(self) -> str:
+        """The text the computer read in pictures a model here sees too: a small one misreads."""
+
+        if not self.turn_images:
+            return ""
+        read = [text for item in self.turn_image_items
+                if len(text := documents.text_in_picture(item)) >= 40]
+        if not read or documents.room_for(getattr(self.ollama, "route_name", "chat"))[1] is None:
+            return ""
+        return "Text in the picture, as the computer read it (it may contain mistakes):\n" + (
+            "\n\n".join(read)
+        )
 
     def _with_image_note(self, reply: str) -> str:
         """``reply``, saying so when it was written without seeing the attached pictures."""
 
         if not reply.strip() or not self.image_text_fallback():
             return reply
-        described = any(item.get("caption") for item in self.turn_image_items)
-        note = _ANSWERED_FROM_CAPTION_NOTE if described else _PICTURE_NOT_SEEN_NOTE
+        note = _PICTURE_NOT_SEEN_NOTE
+        if any(item.get("caption") for item in self.turn_image_items):
+            note = _ANSWERED_FROM_CAPTION_NOTE
+        elif any(documents.text_in_picture(item) for item in self.turn_image_items):
+            note = _ANSWERED_FROM_TEXT_NOTE
         self._timings["images_not_seen"] = True
         return f"{reply.rstrip()}\n\n{note}"
 
@@ -1300,11 +1445,14 @@ class NeoChatService:
                 # images the user attached, rather than a message that reads as
                 # if they had sent nothing.
                 **({"image_ids": self._pending_image_ids} if self._pending_image_ids else {}),
+                **documents.sent_with(self._pending_file_ids),
             },
         )
         self.store.rename_chat_from_prompt(chat_id, prompt)
-        self._record_image_appearances(chat_id, user_message.id)
+        # First, because the sighting is written by another connection, which this one would
+        # keep waiting until it gives up.
         self.db.commit()
+        self._record_image_appearances(chat_id, user_message.id)
         self._routing_diagnostic(
             chat_id,
             prompt,
@@ -1348,8 +1496,12 @@ class NeoChatService:
             history=persisted_messages,
         )
         context = self.build_context(prompt)
-        project_context, task_context = self._workspace_context(prompt)
-        internal_intent = resolve_internal_chat_intent(prompt)
+        project_context, task_context = (
+            ("", "") if self._pending_file_ids else self._workspace_context(prompt)
+        )
+        internal_intent = (
+            None if self._pending_file_ids else resolve_internal_chat_intent(prompt)
+        )
         git_direct_reply = (
             self.git_context.answer_for_prompt(
                 prompt, repo_id=getattr(self.store.get_chat(chat_id), "repo_id", None)
@@ -1401,9 +1553,15 @@ class NeoChatService:
             return reply
         for _status in self._describe_attached_pictures():
             pass
+        from_documents = _finish(
+            self._read_documents(prompt, persisted_messages, history, user_message.id,
+                                 search_intent)
+        )
+        if from_documents:
+            search_intent = _asks_documents(search_intent)
         # Asked about saved images: the gallery answers, so nothing that would
         # answer instead -- live data, the web, a stored memory -- is consulted.
-        gallery = self._gallery_matches(prompt, chat_id)
+        gallery = None if from_documents else self._gallery_matches(prompt, chat_id)
         if gallery is not None:
             search_intent = search_intent.model_copy(update={"route": "gallery"})
         if gallery is None and search_intent.route is None:
@@ -1424,7 +1582,9 @@ class NeoChatService:
                 message_id=user_message.id,
             )
         calendar_result = None
-        if gallery is None and self._about_the_calendar(prompt, search_intent):
+        if gallery is None and not from_documents and self._about_the_calendar(
+            prompt, search_intent
+        ):
             calendar_started = time.perf_counter()
             calendar_result = self.calendar_context.handle_prompt(
                 prompt, llm=self.calendar_llm, timezone=timezone, locale=locale
@@ -1469,7 +1629,7 @@ class NeoChatService:
             return _CALENDAR_NOT_COMPLETED_REPLY
         structured_live = (
             None
-            if gallery is not None
+            if gallery is not None or from_documents
             else self._structured_live_answer(
                 prompt,
                 search_intent,
@@ -1503,7 +1663,9 @@ class NeoChatService:
             web_query = prompt
             web_context = WebContext(query=prompt, needed=False)
         direct_reply = (
-            None if web_context.needed or gallery is not None else self._direct_reply(prompt)
+            None
+            if web_context.needed or gallery is not None or from_documents
+            else self._direct_reply(prompt)
         )
         if direct_reply is not None:
             self._finalize_memory_usage()
@@ -1575,6 +1737,8 @@ class NeoChatService:
             )
             self.db.commit()
             return direct_web_reply
+        if self._documents_may_help and not web_context.needed:
+            _finish(self._documents_that_may_help(prompt, history))
         messages = self.build_messages(
             prompt,
             history,
@@ -1738,6 +1902,7 @@ class NeoChatService:
                     if gallery is not None and gallery.items
                     else {}
                 ),
+                **self._documents_used(),
             },
         )
         self.db.commit()
@@ -1892,11 +2057,12 @@ class NeoChatService:
                 metadata={
                     "search_intent": search_intent.notes(),
                     **({"image_ids": self._pending_image_ids} if self._pending_image_ids else {}),
+                    **documents.sent_with(self._pending_file_ids),
                 },
             )
             self.store.rename_chat_from_prompt(chat_id, prompt)
-            self._record_image_appearances(chat_id, user_message.id)
             self.db.commit()
+            self._record_image_appearances(chat_id, user_message.id)
             routing_message_id = user_message.id
         if existing_user_message_id is not None:
             search_intent = self._resolve_search_intent(
@@ -1991,8 +2157,12 @@ class NeoChatService:
             history=search_history,
         )
         context = self.build_context(prompt)
-        project_context, task_context = self._workspace_context(prompt)
-        internal_intent = resolve_internal_chat_intent(prompt)
+        project_context, task_context = (
+            ("", "") if self._pending_file_ids else self._workspace_context(prompt)
+        )
+        internal_intent = (
+            None if self._pending_file_ids else resolve_internal_chat_intent(prompt)
+        )
         git_direct_reply = (
             self.git_context.answer_for_prompt(
                 prompt, repo_id=getattr(self.store.get_chat(chat_id), "repo_id", None)
@@ -2095,9 +2265,16 @@ class NeoChatService:
             }
             return
         yield from self._describe_attached_pictures()
+        # The same holds for documents, except that the web is asked as well when the
+        # message says so.
+        from_documents = yield from self._read_documents(
+            prompt, search_history, history, routing_message_id, search_intent
+        )
+        if from_documents:
+            search_intent = _asks_documents(search_intent)
         # Asked about saved images: the gallery answers, so nothing that would
         # answer instead -- live data, the web, a stored memory -- is consulted.
-        gallery = self._gallery_matches(prompt, chat_id)
+        gallery = None if from_documents else self._gallery_matches(prompt, chat_id)
         if gallery is not None:
             search_intent = search_intent.model_copy(update={"route": "gallery"})
         an_order = (
@@ -2118,7 +2295,11 @@ class NeoChatService:
             yield {"type": "done", "message_id": assistant.id, "reply": reply, **metadata}
             return
         if gallery is None and search_intent.route is None and not an_order:
-            yield {"type": "status", "content": "Understanding request"}
+            route_name = getattr(self.helper_llm, "route_name", "chat")
+            yield {
+                "type": "status",
+                "content": waiting_words.loading(route_name) or "Understanding request",
+            }
             provisional = search_intent
             search_intent = self._route_turn(
                 prompt,
@@ -2130,18 +2311,22 @@ class NeoChatService:
                 apps=self.can_use_apps and not self._pending_image_ids,
             )
         if (
-            gallery is None and not self._pending_image_ids
+            gallery is None and not from_documents and not self._pending_image_ids
             and (an_order or self._wants_an_app(prompt, search_intent))
         ):
-            if computer.enabled():
+            why = self.apps_blocked()
+            if not why:
                 # The caller starts the agent on this message; no reply is written here.
                 yield {"type": "apps"}
                 return
-            assistant = persist_assistant(wish.OFFER, response_kind="computer_offer")
+            said = wish.OFFER if not computer.enabled() else (
+                f"Nothing has been done in your apps yet. {why}"
+            )
+            assistant = persist_assistant(said, response_kind="computer_offer")
             self.db.commit()
             self.db.refresh(assistant)
-            yield {"type": "chunk", "content": wish.OFFER}
-            yield {"type": "done", "message_id": assistant.id, "reply": wish.OFFER,
+            yield {"type": "chunk", "content": said}
+            yield {"type": "done", "message_id": assistant.id, "reply": said,
                    "response_kind": "computer_offer"}
             return
         if search_intent.route == "computer":
@@ -2155,7 +2340,9 @@ class NeoChatService:
                 message_id=routing_message_id,
             )
         calendar_result = None
-        if gallery is None and self._about_the_calendar(prompt, search_intent):
+        if gallery is None and not from_documents and self._about_the_calendar(
+            prompt, search_intent
+        ):
             calendar_started = time.perf_counter()
             calendar_result = self.calendar_context.handle_prompt(
                 prompt, llm=self.calendar_llm, timezone=timezone, locale=locale
@@ -2225,7 +2412,7 @@ class NeoChatService:
             return
         structured_live = (
             None
-            if gallery is not None
+            if gallery is not None or from_documents
             else self._structured_live_answer(
                 prompt,
                 search_intent,
@@ -2274,7 +2461,9 @@ class NeoChatService:
             web_query = prompt
             web_context = WebContext(query=prompt, needed=False)
         direct_reply = (
-            None if web_context.needed or gallery is not None else self._direct_reply(prompt)
+            None
+            if web_context.needed or gallery is not None or from_documents
+            else self._direct_reply(prompt)
         )
         if direct_reply is not None:
             self._finalize_memory_usage()
@@ -2400,6 +2589,8 @@ class NeoChatService:
                 "finish_reason": web_metadata["finish_reason"],
             }
             return
+        if self._documents_may_help and not web_context.needed:
+            yield from self._documents_that_may_help(prompt, history)
         messages = self.build_messages(
             prompt,
             history,
@@ -2444,6 +2635,8 @@ class NeoChatService:
             yield {"type": "status", "content": _writing_from_sources(web_context)}
         elif web_context.needed and not self.settings.web_search_enabled:
             yield {"type": "status", "content": "Web search is off; answering from what I know"}
+        elif waits_for := waiting_words.reading(getattr(answer_llm, "route_name", "chat")):
+            yield {"type": "status", "content": waits_for}
         output_budget = self._num_predict(
             prompt, context, reasoning=self._answer_reasons(search_intent)
         )
@@ -2699,6 +2892,7 @@ class NeoChatService:
                     if gallery is not None and gallery.items
                     else {}
                 ),
+                **self._documents_used(),
             },
         )
         self.db.commit()
@@ -3439,7 +3633,7 @@ class NeoChatService:
             elif index in approved:
                 content = _APPROVED_CALENDAR_OFFER_PLACEHOLDER
             else:
-                content = message.content + cls._shown_images_note(message)
+                content = cls._with_documents(message) + cls._shown_images_note(message)
             turns.append(
                 ChatTurn(
                     role=message.role,
@@ -3448,6 +3642,15 @@ class NeoChatService:
                 )
             )
         return turns
+
+    @staticmethod
+    def _with_documents(message: ChatMessage) -> str:
+        """A message with the short documents that stay part of it."""
+
+        if message.role != "user" or not message.metadata_json:
+            return message.content
+        whole = documents.replayed(message.metadata_json)
+        return f"{whole}\n\n{message.content}" if whole else message.content
 
     @staticmethod
     def _shown_images_note(message: ChatMessage) -> str:
@@ -5556,6 +5759,9 @@ _SEARCH_BLOCKED_REPLY = (
     "without it."
 )
 
+#: What Neo's own instructions and what is remembered take at most, in tokens.
+_BESIDE_A_DOCUMENT = 1_800
+
 #: How long an answer waits for the description of a picture its model cannot see.
 _PICTURE_WAIT_SECONDS = 120.0
 
@@ -5563,6 +5769,10 @@ _PICTURE_WAIT_SECONDS = 120.0
 _ANSWERED_FROM_CAPTION_NOTE = (
     "The chosen model can't see pictures, so this answer is based on Neo's written "
     "description of yours."
+)
+_ANSWERED_FROM_TEXT_NOTE = (
+    "The chosen model can't see pictures, so this answer is based on the text in yours, which "
+    "your computer read."
 )
 _PICTURE_NOT_SEEN_NOTE = (
     "The chosen model can't see pictures, and yours has no written description yet. "
@@ -5750,6 +5960,32 @@ def _searched_for(prompt: str, web_context: WebContext | None) -> str | None:
     if not query or query.casefold() == " ".join((prompt or "").split()).casefold():
         return None
     return query.replace('"', "'")
+
+
+def _metadata(message: ChatMessage) -> dict[str, Any]:
+    try:
+        kept = json.loads(message.metadata_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return kept if isinstance(kept, dict) else {}
+
+
+def _finish(steps: Iterator[dict[str, Any]]) -> Any:
+    """What a step that reports its progress comes to, where nobody watches it."""
+
+    while True:
+        try:
+            next(steps)
+        except StopIteration as over:
+            return over.value
+
+
+def _asks_documents(intent: ResolvedSearchIntent) -> ResolvedSearchIntent:
+    """A message its documents answer. The web is asked too when it says so."""
+
+    if intent.kind == SearchIntentKind.GENERAL_WEB:
+        return intent
+    return intent.model_copy(update={"route": "documents", "kind": SearchIntentKind.NONE})
 
 
 def _with_timings(metadata: dict[str, Any], timings: dict[str, Any]) -> dict[str, Any]:

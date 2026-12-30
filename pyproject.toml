@@ -60,6 +60,7 @@ include = ["app*"]
 # regular (non-editable) install leaves them out and the local-model catalogue
 # has nothing to recommend from.
 [tool.setuptools.package-data]
+"app.services.documents" = ["data/*"]
 "app.services.local_models" = ["data/*.json"]
 "app.services.native_runtime" = ["data/*.json"]
 

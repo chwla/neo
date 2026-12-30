@@ -18,6 +18,7 @@ import threading
 
 from app.services.calendar.service import CalendarService
 from app.services.calendar.store import initialize_calendar_tables
+from app.services.computer import activity
 from app.services.profile_accounts import list_profiles, profile_database
 
 _LOG = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ def _sweep_once() -> None:
                 # a cheap no-op once the profile has logged in since.
                 initialize_calendar_tables()
                 CalendarService().due_reminders()
+                activity.tidy()
         except Exception:
             _LOG.warning("calendar_reminder_sweep_failed profile=%s", profile["id"], exc_info=True)
 

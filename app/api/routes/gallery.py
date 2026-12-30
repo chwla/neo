@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.core.config import get_settings
+from app.services.documents import chat as documents
 from app.services.gallery import describe, store
 from app.services.gallery.images import ImageError
 from app.services.gallery.search import GallerySearch
@@ -104,6 +105,9 @@ async def enrol_image(
             raise GalleryError("Provide either a file to upload or a file_id to enrol.")
     except (GalleryError, ImageError, ValueError, LookupError) as exc:
         _raise(exc)
+    if origin == "paste":
+        # Added to a message, which will want the text in it in a moment.
+        documents.begin_with_picture(item)
     return {"item": GalleryItem.model_validate(item)}
 
 

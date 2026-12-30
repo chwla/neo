@@ -138,6 +138,14 @@ The core screen, mostly in `App.jsx` (`ChatMessage`, composer) with logic split 
 | `AgentTurn.jsx` | Renders an agent run inside the thread: steps, tool calls, approvals, todo, executor labels. |
 | `MessageActionsMenu.jsx`, `ContextWindowIndicator.jsx`, `BackgroundTurnToast.jsx` | Per-message actions, context-usage ring, notification when a background turn finishes. |
 
+Files for a chat arrive by the button, by paste or dropped anywhere on the page (`useFileDrop.js`). Each
+has a chip that says how far its reading is, or what is wrong with it, before anything is sent
+(`documents.js`, which also words the line under an answer that says which pages it came from).
+
+`TellMeWhenDone.jsx` offers a system notice once an answer takes long; `chime.js` plays its sound.
+`codeCopy.js` serves every Copy button on code with one listener. `NewVersion.jsx` asks whether Neo may
+look for new versions, and shows how to get one.
+
 While a chat is busy the composer keeps working: what is sent then is written ahead
 (`WaitingMessages.jsx`, `/chats/{id}/waiting`). The list belongs to the server and answers every
 change with all of it. `chatStream.js` holds back the events of the turn that follows until the
@@ -301,7 +309,7 @@ These recur across the codebase; follow them in new code.
 | Connected accounts | `Integrations.jsx` | `/integrations` |
 | Models | `LocalModels.jsx`, `CompareModels.jsx`, `ProviderRuntime.jsx`, `UsagePanel.jsx`, `EvaluationHarness.jsx` | `/local-models`, `/model-compare`, `/provider-runtime`, `/evaluation` |
 | Memory health / retrieval / context | `MemoryRetrieval.jsx`, `ContextMemory.jsx`, `WorkspaceOrchestration.jsx`, `Continuity.jsx`, `Bundles.jsx` | matching routes |
-| Preferences | `AppearanceSettings`, `BackgroundSettings`, `KeyboardSettings`, `VoiceSettings`, `SidebarItemsSettings`, `AccountSettings` | `/appearance`, `/keybindings`, `/voice`, `/sidebar-nav` |
+| Preferences | `AppearanceSettings`, `BackgroundSettings`, `ComputerSettings` (with `ComputerControl`), `KeyboardSettings`, `VoiceSettings`, `SidebarItemsSettings`, `AccountSettings` | `/appearance`, `/computer`, `/keybindings`, `/voice`, `/sidebar-nav` |
 | Web search | `WebSearch.jsx` | `/web-search` |
 | Built-in engine: setup, settings, protection, licences | `LocalSetup.jsx`, `LocalAiCard.jsx`, `EngineSettings.jsx`, `localAi.js` + `useLocalAi.js` (store), `localAiParts.jsx`, `localAi.css` | `/native-runtime` |
 

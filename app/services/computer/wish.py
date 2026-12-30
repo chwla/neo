@@ -28,11 +28,14 @@ OFFER = (
 _ORDER = """You sort messages sent to an assistant that can use the apps on the user's computer.
 Return exactly one JSON object and nothing else: {"kind": "order"} or {"kind": "question"} or \
 {"kind": "text"}
-order: the user tells the assistant to do something in an app or with a file on the computer now.
+order: the user tells the assistant to do something in an app or with a file on the computer now, \
+or to show them there where to click.
 question: the user asks how something is done, what something is, or why.
 text: the user wants something written, translated, coded, explained or planned as an answer.
 Examples:
 USER: <do this in that app>
+JSON: {"kind": "order"}
+USER: <show me how to do this in that app>
 JSON: {"kind": "order"}
 USER: <how do I do this in that app?>
 JSON: {"kind": "question"}

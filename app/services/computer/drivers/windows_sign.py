@@ -16,7 +16,7 @@ import windows_com
 import windows_screen
 
 _WIDTH, _HEIGHT, _STOP = 360, 46, 1
-_BACK, _WORDS = 0x2A2320, 0xF4F1EE
+_BACK, _WORDS, _RING = 0x2A2320, 0xF4F1EE, 0x6945ED
 _ESCAPE = 0x1B
 _PROCEDURE = windows_com.FUNCTION(c_ssize_t, c_void_p, c_uint, c_size_t, c_ssize_t)
 
@@ -46,10 +46,15 @@ class Sign:
         self._up: str | None = None
         self._seen, self._wake = threading.Event(), threading.Event()
         self._escape_at, self._escape_was = 0.0, False
+        #: The place that is ringed for the person, and what stands beside it.
+        self._ring: tuple[list[float], str] | None = None
+        self._ring_shown: tuple[list[float], str] | None = None
+        self._pressed, self._held, self._was_down = False, False, True
         self._user = windows_screen.user()
         self._paint = ctypes.WinDLL("gdi32")
         self._shape()
         self._build()
+        self._build_ring()
 
     def _shape(self) -> None:
         user, paint = self._user, self._paint
@@ -69,8 +74,16 @@ class Sign:
         user.LoadCursorW.restype = c_void_p
         user.LoadCursorW.argtypes = [c_void_p, c_void_p]
         user.SetWindowRgn.argtypes = [c_void_p, c_void_p, c_int]
-        for name in ("CreateSolidBrush", "CreateFontW", "CreateRoundRectRgn"):
+        user.SetLayeredWindowAttributes.argtypes = [c_void_p, c_uint, ctypes.c_ubyte, c_uint]
+        user.GetDC.restype = c_void_p
+        user.GetDC.argtypes = [c_void_p]
+        user.ReleaseDC.argtypes = [c_void_p, c_void_p]
+        user.DrawTextW.argtypes = [c_void_p, c_wchar_p, c_int, c_void_p, c_uint]
+        for name in ("CreateSolidBrush", "CreateFontW", "CreateRoundRectRgn", "SelectObject"):
             getattr(paint, name).restype = c_void_p
+        paint.SelectObject.argtypes = [c_void_p, c_void_p]
+        paint.CombineRgn.argtypes = [c_void_p, c_void_p, c_void_p, c_int]
+        paint.DeleteObject.argtypes = [c_void_p]
         paint.SetTextColor.argtypes = paint.SetBkColor.argtypes = [c_void_p, c_uint]
 
     def _build(self) -> None:
@@ -117,6 +130,91 @@ class Sign:
             self._stop()
             return 0
         return self._user.DefWindowProcW(window, what, first, second)
+
+    def _build_ring(self) -> None:
+        """Two windows that clicks go through: a ring, and a note beside it."""
+
+        kind = _Kind(procedure=self._keep, back=self._paint.CreateSolidBrush(_RING),
+                     name="NeoRing", cursor=self._user.LoadCursorW(None, 32512))
+        self._user.RegisterClassW(byref(kind))
+        through = 0x08000000 | 0x8 | 0x80 | 0x80000 | 0x20
+        self._round, self._beside = (
+            self._user.CreateWindowExW(through, name, "", 0x80000000, 0, 0, 10, 10,
+                                       None, None, None, None)
+            for name in ("NeoRing", "NeoSign")
+        )
+        for window in (self._round, self._beside):
+            self._user.SetLayeredWindowAttributes(window, 0, 255, 2)
+        self._note = self._user.CreateWindowExW(
+            0, "STATIC", "", 0x50000000 | 0x80, 0, 0, 10, 10, self._beside, None, None, None)
+        self._user.SendMessageW(self._note, 0x30, self._font, 1)
+
+    def mark(self, frame: list[float] | None, note: str, fresh: bool = False) -> bool:
+        """From another thread: ring a place, or nothing (see ``mac_sign.py``)."""
+
+        pressed = self._pressed
+        if fresh:
+            self._pressed, self._held, self._was_down = False, False, True
+            pressed = False
+        self._ring = (frame, note) if frame else None
+        self._wake.set()
+        return pressed
+
+    def _draw_ring(self) -> None:
+        wanted = self._ring if self._shown else None
+        if wanted == self._ring_shown:
+            return
+        self._ring_shown = wanted
+        if wanted is None:
+            for window in (self._round, self._beside):
+                self._user.ShowWindow(window, 0)
+            return
+        frame, note = wanted
+        x, y, wide, high = (round(one) for one in frame)
+        gap, thick, bend = (round(one * self._size) for one in (5, 3, 16))
+        wide, high = wide + 2 * gap, high + 2 * gap
+        shape = self._paint.CreateRoundRectRgn(0, 0, wide + 1, high + 1, bend, bend)
+        inside = self._paint.CreateRoundRectRgn(
+            thick, thick, wide - thick + 1, high - thick + 1, bend - thick, bend - thick)
+        self._paint.CombineRgn(shape, shape, inside, 4)  # the outer without the inner
+        self._paint.DeleteObject(inside)
+        self._user.SetWindowRgn(self._round, shape, 1)
+        self._user.SetWindowPos(self._round, -1, x - gap, y - gap, wide, high, 0x10 | 0x40)
+        if not note:
+            self._user.ShowWindow(self._beside, 0)
+            return
+        room = (c_long * 4)(0, 0, round(260 * self._size), 0)
+        canvas = self._user.GetDC(self._note)
+        before = self._paint.SelectObject(canvas, self._font)
+        self._user.DrawTextW(canvas, note, -1, room, 0x400 | 0x10 | 0x800)  # only measured
+        self._paint.SelectObject(canvas, before)
+        self._user.ReleaseDC(self._note, canvas)
+        edge = round(12 * self._size)
+        width, height = room[2] + 2 * edge, room[3] + 2 * edge
+        across, down = self._user.GetSystemMetrics(0), self._user.GetSystemMetrics(1)
+        below = y + high + gap
+        top = below if below + height < down - edge else max(edge, y - 2 * gap - height)
+        left = x + (wide - width) // 2
+        if 0 <= x < across:
+            left = min(max(edge, left), across - width - edge)
+        self._user.SetWindowTextW(self._note, note)
+        self._user.SetWindowPos(self._note, None, edge, edge, room[2], room[3], 0x4 | 0x10)
+        self._user.SetWindowRgn(self._beside, self._paint.CreateRoundRectRgn(
+            0, 0, width + 1, height + 1, edge, edge), 1)
+        self._user.SetWindowPos(self._beside, -1, left, top, width, height, 0x10 | 0x40)
+
+    def _watch_press(self) -> None:
+        """Whether the person presses what is ringed. Counted once they let go."""
+
+        down = bool(self._user.GetAsyncKeyState(1) & 0x8000)
+        if down and not self._was_down:
+            at = (c_long * 2)()
+            self._user.GetCursorPos(at)
+            x, y, wide, high = self._ring_shown[0]
+            self._held = x - 5 <= at[0] <= x + wide + 5 and y - 5 <= at[1] <= y + high + 5
+        elif self._was_down and not down and self._held:
+            self._held, self._pressed = False, True
+        self._was_down = down
 
     def _stop(self) -> None:
         self._text = ""  # not ``say``, which waits for this very thread
@@ -181,7 +279,10 @@ class Sign:
                 self._user.TranslateMessage(byref(message))
                 self._user.DispatchMessageW(byref(message))
             self._refresh()
+            self._draw_ring()
             if self._shown:
                 self._watch_escape()
+            if self._ring_shown:
+                self._watch_press()
             self._wake.wait(0.03 if self._shown else 0.1)
             self._wake.clear()

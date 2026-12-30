@@ -86,7 +86,7 @@ class SessionCreate(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
-    decision: str = Field(pattern="^(allow_once|allow_always|reject)$")
+    decision: str = Field(pattern="^(allow_once|allow_always|allow_place|reject)$")
     #: Only meaningful with allow_always: the constraint the user is agreeing to.
     predicate: dict[str, Any] | None = None
 
@@ -517,7 +517,9 @@ class AgentCoreService:
         if approval["status"] != "pending":
             raise AgentCoreValidationError("That approval has already been decided.")
 
-        if payload.decision == "allow_always":
+        if payload.decision == "allow_place":
+            self._always_there(approval)
+        if payload.decision in {"allow_always", "allow_place"}:
             if not approval["grantable"]:
                 raise AgentCoreValidationError(
                     "This action cannot be granted for the session; approve it individually."
@@ -536,6 +538,23 @@ class AgentCoreService:
         else:
             worker.start(session_id, approval_id=approval_id)
         return self.get(session_id)
+
+    @staticmethod
+    def _always_there(approval: dict) -> None:
+        """Never ask again before ordinary steps in this app or on this website."""
+
+        from app.services.agent_core.tools.registry import ToolRegistry
+        from app.services.computer import choices
+
+        tool = ToolRegistry().get(approval["tool_name"])
+        place = tool.place(approval["arguments"]) if tool is not None and tool.place else ""
+        if not place or not approval["grantable"]:
+            raise AgentCoreValidationError("This can only be allowed for one of your apps.")
+        host, _, app = place.rpartition(" in ")
+        if site := choices.site(host):
+            choices.keep_rule(site, "always", kind="site")
+        else:
+            choices.keep_rule(app or place, "always")
 
     @staticmethod
     def _create_grant(session_id: str, approval: dict, predicate: dict | None) -> None:

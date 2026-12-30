@@ -8,7 +8,8 @@
  * possible here, and the in-app toast, which every caller shows anyway, is the reminder.
  *
  * Permission is never requested here. Browsers honour a request only when it follows a
- * click, and a refusal cannot be asked again, so it is asked for in Settings alone.
+ * click, and a refusal cannot be asked again, so it is asked for only where a click says yes:
+ * the switch in Settings, and the offer under a reply that takes long.
  */
 
 export const NOTIFICATIONS_WORKER = "/neo-notifications-sw.js";

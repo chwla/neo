@@ -16,6 +16,7 @@ import threading
 import uuid
 from collections.abc import Callable
 
+from app.services import stay_awake
 from app.services.agent_core import events, store
 from app.services.agent_core.completion import CompletionAdjudicator
 from app.services.agent_core.loop import AgentLoop, resume_after_approval
@@ -92,6 +93,7 @@ def _let_go(session_id: str) -> None:
         go_on()
 
 
+@stay_awake.working()
 def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None:
     lease_token = str(uuid.uuid4())
     claimed = None

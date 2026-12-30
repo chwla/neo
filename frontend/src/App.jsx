@@ -6,6 +6,7 @@ import { COPY_FAILED_MESSAGE, copyText as copyToClipboard } from "./clipboard.js
 import { useStableActions } from "./useStableActions.js";
 import { createRequestId, createSendGuard } from "./sendGuard.js";
 import { MemoryAsk } from "./MemoryAsk.jsx";
+import { documentsLine, fileState, sentFiles } from "./documents.js";
 import { MemoryNote } from "./MemoryNote.jsx";
 import ChatLines from "./ChatLines.jsx";
 import { MemoryQuestion, MemoryUsed } from "./MemoryUse.jsx";
@@ -15,7 +16,10 @@ import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
 import { IDLE, isTurn, useChatStreams } from "./chatStream.js";
 import { setGenerating, setPerformanceMode } from "./performance.js";
-import BackgroundTurnToast, { shouldNotify } from "./BackgroundTurnToast.jsx";
+import BackgroundTurnToast, { isFresh, shouldNotify } from "./BackgroundTurnToast.jsx";
+import NewVersion from "./NewVersion.jsx";
+import TellMeWhenDone from "./TellMeWhenDone.jsx";
+import { useFileDrop } from "./useFileDrop.js";
 import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer } from "./MobileShell.jsx";
 import { registerModal } from "./modalStack.js";
 import { useDialogFocus } from "./dialogFocus.js";
@@ -1140,6 +1144,8 @@ export const Sidebar = memo(function Sidebar({
             ))}
           </nav>
       ) : null}
+      <div className="sidebar-end">
+      <NewVersion ready={sidebar.chats.length >= 5} />
       <div className="sidebar-footer">
         <button className={activeView === "settings" ? "sidebar-settings active" : "sidebar-settings"} type="button" onClick={onOpenSettings} data-preload="settings">
           <NavIcon name="settings" />
@@ -1148,6 +1154,7 @@ export const Sidebar = memo(function Sidebar({
         <button className="sidebar-profile" type="button" onClick={onSwitchProfile} title="Log out and choose another profile" aria-label="Log out and choose another profile">
           {profile.avatar_data ? <img src={profile.avatar_data} alt="" /> : profile.username.slice(0, 1).toUpperCase()}
         </button>
+      </div>
       </div>
     </aside>
   );
@@ -1426,6 +1433,16 @@ export function ChatMessage({
             {messageImageIds.length ? (
               <GalleryImages items={messageImageIds} onOpenGallery={onOpenGalleryItem} />
             ) : null}
+            {isUser && message.metadata?.files?.length ? (
+              <div className="message-files">
+                {message.metadata.files.map((file) => (
+                  <a key={file.id} href={api.fileDownloadUrl(file.id)} title={`Open ${file.name}`}>
+                    <NavIcon name="files" />
+                    <span>{file.name}</span>
+                  </a>
+                ))}
+              </div>
+            ) : null}
             {galleryResults.length ? (
               <GalleryImages items={galleryResults} onOpenGallery={onOpenGalleryItem} />
             ) : null}
@@ -1444,6 +1461,9 @@ export function ChatMessage({
               <button type="button" className="neo-button primary message-offer" onClick={() => onOpenSettings("computer")}>
                 Open Settings
               </button>
+            ) : null}
+            {!isUser && message.metadata?.documents?.length ? (
+              <div className="message-documents">{documentsLine(message.metadata.documents)}</div>
             ) : null}
             {message.metadata?.timings?.cloud ? (
               <div className="message-cloud">Answered online by {message.metadata.timings.cloud}</div>
@@ -1595,14 +1615,16 @@ export const PendingAssistantMessage = memo(function PendingAssistantMessage({ g
         <span className="sr-only">Neo</span>
         <div className="message-bubble pending-message-bubble">
         <div className="pending-message-header">
-          <span>{hasContent ? "Writing" : "Thinking"}</span>
+          <span>{hasContent ? "Writing" : hasThinking ? "Thinking" : "Working"}</span>
           <GenerationTimer startedAt={startedAt} />
         </div>
-        <div className="thinking-panel live-thinking-panel">
-          {hasThinking
-            ? <ThinkingBody text={generation.thinking} />
-            : (generation?.statusDetail || "Reading your message")}
-        </div>
+        {hasThinking || !hasContent || generation.statusDetail ? (
+          <div className="thinking-panel live-thinking-panel">
+            {hasThinking
+              ? <ThinkingBody text={generation.thinking} />
+              : (generation?.statusDetail || "Reading your message")}
+          </div>
+        ) : null}
         {hasContent && (
           // Rendered while streaming too, so a code block does not appear only once the
           // closing fence arrives. Escaped by renderMessageHtml.
@@ -1974,6 +1996,7 @@ export const ChatComposer = memo(function ChatComposer({
   onAttachFiles,
   onRemoveAttachment,
   attaching = false,
+  dropping = false,
   attachError = "",
   generating = false,
   onStop,
@@ -2202,7 +2225,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   return (
     <div className={`chat-input-wrap ${mode === "agent" ? "agent-mode" : "chatbot-mode"}${home ? " is-home" : ""}`}>
-      <div className="chat-input-shell">
+      <div className={`chat-input-shell${dropping ? " is-dropping" : ""}`}>
+        {dropping ? <p className="composer-drop" role="status">Let go to add it to your message</p> : null}
         {images.length > 0 ? (
           <div className="chat-attachments chat-attachment-images">
             {images.map((item, position) => (
@@ -2245,21 +2269,24 @@ export const ChatComposer = memo(function ChatComposer({
         ) : null}
         {attachments.length > 0 ? (
           <div className="chat-attachments">
-            {attachments.map((file) => (
-              <span className="chat-attachment" key={file.id}>
-                <span className="chat-attachment-name">
-                  {file.metadata?.relative_path || file.display_name}
+            {attachments.map((file) => {
+              const state = fileState(file, formatFileSize(file.size_bytes));
+              return (
+                <span className={`chat-attachment${state.problem ? " has-problem" : ""}`} key={file.id}>
+                  <span className="chat-attachment-name">
+                    {file.metadata?.relative_path || file.display_name}
+                  </span>
+                  <small role={state.busy || state.problem ? "status" : undefined}>{state.text}</small>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment?.(file.id)}
+                    aria-label={`Remove ${file.display_name}`}
+                  >
+                    ×
+                  </button>
                 </span>
-                <small>{formatFileSize(file.size_bytes)}</small>
-                <button
-                  type="button"
-                  onClick={() => onRemoveAttachment?.(file.id)}
-                  aria-label={`Remove ${file.display_name}`}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
+              );
+            })}
           </div>
         ) : null}
         {attachError ? (
@@ -4196,6 +4223,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       ];
     });
   }, []);
+  const pushNews = useCallback((event) => {
+    setTurnNotices((current) => (current.some((notice) => notice.id === event.id) ? current : [
+      ...current,
+      { id: event.id, chatId: null, outcome: event.type, title: event.title },
+    ]));
+  }, []);
   const dismissTurnNotice = useCallback(
     (id) => setTurnNotices((current) => current.filter((notice) => notice.id !== id)),
     [],
@@ -4226,7 +4259,22 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       pushTurnNotice(chatId, event);
       refreshSidebar().catch(() => {});
     },
+    onAsk: (chatId, event) => {
+      if (isFresh(event) && shouldNotify({
+        chatId, visibleChatId: visibleChatIdRef.current, hidden: document.hidden,
+      })) pushTurnNotice(chatId, event);
+    },
+    // The research page shows this itself.
+    onNews: (event) => { if (activeView !== "research" || document.hidden) pushNews(event); },
   });
+  // A question that was answered, or is being looked at, needs no notice any more.
+  useEffect(() => {
+    setTurnNotices((current) => {
+      const kept = current.filter((notice) => notice.outcome !== "approval.required"
+        || (streams.get(notice.chatId)?.approval && notice.chatId !== activeChatId));
+      return kept.length === current.length ? current : kept;
+    });
+  }, [streams, activeChatId]);
   const live = (activeChatId && streams.get(activeChatId)) || IDLE;
   // Optional downloads (panel code) wait while any reply is being written, so a
   // model running on this machine is not competing with them (performance.js).
@@ -4347,7 +4395,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setFinishedChatIds((current) => {
       const next = new Set(current);
       for (const notice of turnNotices) {
-        if (notice.outcome !== "run.cancelled") next.add(notice.chatId);
+        if (notice.chatId && !["run.cancelled", "approval.required"].includes(notice.outcome)) next.add(notice.chatId);
       }
       return next;
     });
@@ -4813,7 +4861,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   }
 
   /** What goes with a message besides its words, as the chat is set right now. */
-  function sendContext(chat, mode, imageIds) {
+  function sendContext(chat, mode, imageIds, files = []) {
     return {
       ...browserChatContext(),
       memoryEnabled,
@@ -4825,10 +4873,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       executor: chat.executor ?? null,
       effort: chat.effort ?? null,
       imageIds,
+      fileIds: files.map((file) => file.id),
     };
   }
 
-  async function sendPrompt(prompt, turnMode = "chat", imageIds = [], onUnsent = null) {
+  async function sendPrompt(prompt, turnMode = "chat", imageIds = [], onUnsent = null, files = []) {
     // `sending` catches a send started by another flow (a rerun, or a generation resumed
     // after reload). It cannot catch a second click in the same tick, because it only
     // becomes true on the next render -- that window is what the guard closes.
@@ -4886,7 +4935,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       role: "user",
       content: prompt,
       created_at: new Date().toISOString(),
-      metadata: imageIds.length ? { image_ids: imageIds } : undefined,
+      metadata: imageIds.length || files.length ? { image_ids: imageIds, files: sentFiles(files) } : undefined,
     };
     // The one place a sent bubble is created, so the one place it is news.
     arrivalsRef.current.mark(arrivalKeyFor(optimisticMessage));
@@ -4912,7 +4961,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         prompt,
         selectedLlmId || null,
         requestId,
-        sendContext(chat, turnMode, imageIds),
+        sendContext(chat, turnMode, imageIds, files),
       );
       if (result.agent_session_id) {
         if (selectedSource) setSharedChatMessage(null);
@@ -4991,28 +5040,30 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
   }
 
+  const dropping = useFileDrop(activeView === "chat" && !attachingFiles ? ({ files, folder }) => {
+    if (files.length) handleAttachFiles(files);
+    if (folder) setAttachError("A folder cannot be attached. Open it with the + button to work in it.");
+    composerRef.current?.focus();
+  } : null);
+
   function handleRemoveAttachment(fileId) {
     setChatAttachments((current) => current.filter((file) => file.id !== fileId));
     setChatImages((current) => current.filter((item) => item.id !== fileId));
   }
 
-  /**
-   * The chat API takes a single prompt string, so attached files travel as a bounded
-   * context block appended to the message. The upload itself is a real workspace file,
-   * so it stays available on the Files page afterwards.
-   */
-  function promptWithAttachments(prompt) {
-    if (!chatAttachments.length) return prompt;
-    const LIMIT = 4000;
-    const blocks = chatAttachments.map((file) => {
-      const name = file.metadata?.relative_path || file.display_name;
-      const text = file.extracted_text || "";
-      if (!text) return `--- Attached file: ${name} (no extractable text) ---`;
-      const clipped = text.slice(0, LIMIT);
-      return `--- Attached file: ${name} ---\n${clipped}${text.length > LIMIT ? "\n…(truncated)" : ""}`;
-    });
-    return `${prompt}\n\n${blocks.join("\n\n")}`;
-  }
+  // A document is read in the background after it is attached, and its chip says how far.
+  const readingNow = chatAttachments.filter((file) => file.metadata?.reading === "waiting").map((file) => file.id).join(" ");
+  useEffect(() => {
+    if (!readingNow) return undefined;
+    let over = false;
+    const timer = setInterval(async () => {
+      const found = await Promise.all(readingNow.split(" ").map((id) => api.file(id).catch(() => null)));
+      if (over) return;
+      const changed = new Map(found.filter(Boolean).map(({ file, progress }) => [file.id, { ...file, progress }]));
+      setChatAttachments((current) => current.map((file) => changed.get(file.id) ?? file));
+    }, 1000);
+    return () => { over = true; clearInterval(timer); };
+  }, [readingNow]);
 
   /** Stop whatever is running, whichever kind it is. */
   async function handleStopGeneration() {
@@ -5029,7 +5080,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   }
 
   /** Keep a message for after what is running, or with ``now`` bring it into that. */
-  async function writeAhead(prompt, imageIds, now, onUnsent) {
+  async function writeAhead(prompt, imageIds, now, onUnsent, files = []) {
     const chat = activeChat;
     if (sharedChatMessage?.chatId === chat.id) {
       onUnsent();
@@ -5043,7 +5094,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setAhead((current) => ({
       chatId: chat.id,
       held: current.chatId === chat.id ? current.held : null,
-      messages: [...(current.chatId === chat.id ? current.messages : []), { id: key, prompt, mode, image_ids: imageIds, sending: true }],
+      messages: [...(current.chatId === chat.id ? current.messages : []), { id: key, prompt, mode, image_ids: imageIds, file_ids: files.map((file) => file.id), sending: true }],
     }));
     const show = (list) => {
       if (streamChatIdRef.current === chat.id) showAhead(chat.id, list, asked);
@@ -5052,7 +5103,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     try {
       // Behind the one before it, also when that is still on its way to Neo.
       await startingRef.current;
-      const list = show(await api.addWaiting(chat.id, prompt, selectedLlmId || null, key, sendContext(chat, mode, imageIds)));
+      const list = show(await api.addWaiting(chat.id, prompt, selectedLlmId || null, key, sendContext(chat, mode, imageIds, files)));
       if (now && list.messages.some((message) => message.id === key)) await changeAhead((id) => api.waitingNow(id, key));
     } catch (error) {
       setAhead((current) => ({ ...current, messages: current.messages.filter((message) => message.id !== key) }));
@@ -5095,7 +5146,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     if (!prompt) {
       return;
     }
-    const outgoing = promptWithAttachments(prompt);
     if (sending && !activeChat?.id) {
       return;
     }
@@ -5112,8 +5162,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       setChatImages(imagesBeforeSend);
     };
     // Something is running here: this one waits for it, or steers it.
-    if (sending) await writeAhead(outgoing, imageIds, now, putBack);
-    else await sendPrompt(outgoing, chatMode === "agent" ? "agent" : "chat", imageIds, putBack);
+    if (sending) await writeAhead(prompt, imageIds, now, putBack, attachmentsBeforeSend);
+    else await sendPrompt(prompt, chatMode === "agent" ? "agent" : "chat", imageIds, putBack, attachmentsBeforeSend);
   }
 
   /** Persist a composer chip onto the chat it belongs to. */
@@ -5838,6 +5888,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
               />
             )}
 
+            {sending && activeTurn ? <TellMeWhenDone key={`${activeChatId}`} since={generationStartedAt} /> : null}
             {statusError && <div className="neo-error">{statusError}</div>}
           </ChatLines>
         </section>
@@ -5857,6 +5908,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           attachments={chatAttachments}
           images={chatImages}
           attaching={attachingFiles}
+          dropping={dropping}
           attachError={attachError}
           value={composerValue}
           onChange={setComposerValue}
@@ -6086,7 +6138,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       <BackgroundTurnToast
         notices={turnNotices}
         chatTitles={chatTitlesById}
-        onOpen={(chatId, outcome) => (outcome === "workflow.waiting" ? openWorkflows() : handleOpenChat(chatId))}
+        onOpen={(chatId, outcome) => {
+          if (outcome === "workflow.waiting") openWorkflows();
+          else if (outcome.startsWith("research.")) openResearch();
+          else handleOpenChat(chatId);
+        }}
         onDismiss={dismissTurnNotice}
       />
       <ReminderToast />

@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import plistlib
+import re
 import signal
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from pathlib import Path
 
 from app.core.config import get_settings
 from app.services import isolation
+from app.services.computer import bridge
 from app.services.external_agents import detect
 from app.services.isolation.policy import RunPolicy, build_profile
 from app.services.isolation.roots import overlaps_protected, roots
@@ -187,8 +189,12 @@ def antigravity_rules(home: Path, *, read_only: bool) -> dict:
     barrier's refusal is an error the model can go on from.
     """
 
-    refused = ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", f"read_file({home})",
-               f"write_file({home})"]
+    own = home / ".gemini"
+    private = [home / "Library", home / "rules.json", home / "barrier.sb", own / "config"]
+    # Not the whole home: what its tools want to be told lies in a folder there, which it reads.
+    private += [own / "antigravity-cli" / name for name in ("cache", "conversations", "log")]
+    refused = ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", f"write_file({home})"]
+    refused += [f"read_file({one})" for one in private]
     if read_only:
         refused.append("write_file(*)")
     return {
@@ -219,6 +225,20 @@ def antigravity_arguments(home: Path, *, read_only: bool) -> list[str]:
     rules.write_text(json.dumps(antigravity_rules(home, read_only=read_only)), "utf-8")
     return ["--no-server", "--settings", str(rules), "--mode",
             "plan" if read_only else "accept-edits"]
+
+
+#: What Antigravity calls a file with a sign-in in it.
+_SIGN_IN_FILE = "[Oo][Aa][Uu][Tt][Hh][^/]*$"
+
+
+def forget_sign_in(home: Path) -> None:
+    """Whatever a run may have left of a sign-in, in spite of the barrier. By its name: Neo
+    does not look into such a file."""
+
+    for path in home.glob(".gemini/**/*"):
+        if re.search(_SIGN_IN_FILE, path.name) and (path.is_file() or path.is_symlink()):
+            _LOG.warning("antigravity_left_a_sign_in_file: removed")
+            path.unlink(missing_ok=True)
 
 
 def _quoted(path: Path | str) -> str:
@@ -253,7 +273,40 @@ def antigravity_barrier(
         f"(process-path {_quoted(_KEYCHAIN_TOOL)})))",
         ";; Neo, a local model, a browser's back door: nothing on this computer answers.",
         '(deny network-outbound (remote ip "localhost:*"))',
+        ";; It renews its sign-in and may not change the keychain. It would then leave the new",
+        ";; one in a file here. Neo keeps nobody's sign-in, so there is no such file.",
+        f'(deny file-write* (require-all (subpath {_quoted(home)}) (regex #"{_SIGN_IN_FILE}")))',
     ]) + "\n"
+
+
+def antigravity_door(home: Path, port: int, secret: str, tools: tuple[str, ...]) -> Path:
+    """For one run: Antigravity may use these tools of Neo's, which listen on this port. The
+    barrier and the rules are written anew, and closed, before the next run. Gives the file
+    that holds the secret."""
+
+    with (home / "barrier.sb").open("a", encoding="utf-8") as barrier:
+        barrier.write(
+            ";; One door, for this run: the tools of Neo that use the person's apps.\n"
+            f'(allow network-outbound (remote ip "localhost:{int(port)}"))\n'
+        )
+    rules = json.loads((home / "rules.json").read_text("utf-8"))
+    allowed = rules["permissions"]
+    allowed["deny"].remove("mcp(*)")
+    allowed["allow"] += [f"mcp(neo/{name})" for name in tools]
+    (home / "rules.json").write_text(json.dumps(rules), "utf-8")
+    servers = home / ".gemini" / "config" / "mcp_config.json"
+    servers.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    servers.unlink(missing_ok=True)
+    servers.touch(mode=0o600)
+    servers.write_text(json.dumps({"mcpServers": {"neo": {
+        "url": f"http://127.0.0.1:{int(port)}/mcp",
+        "headers": {"Authorization": f"Bearer {secret}"},
+        # Known from the start. It would otherwise read about each one in a file first.
+        "tools": {name: {"eager": True} for name in tools},
+        # A step may wait for the person's yes. By itself it gives up after three minutes.
+        "timeoutSeconds": bridge.ANSWER_SECONDS,
+    }}}), "utf-8")
+    return servers
 
 
 def held(
@@ -348,8 +401,9 @@ def run(
     on_line,
     is_cancelled=None,
     is_waiting=None,
+    home: Path | None = None,
 ) -> isolation.RunResult:
-    """Start the program and follow it to the end."""
+    """Start the program and follow it to the end. ``home``: the one Neo gave it."""
 
     refusal = overlaps_protected(workspace, roots(), profile_id=profile_id)
     if refusal is not None:
@@ -373,18 +427,22 @@ def run(
     finally:
         for folder in new:
             _remove_if_empty(folder)
+        if home is not None:
+            forget_sign_in(home)
 
 
 __all__ = [
     "RULES_VERSION",
     "antigravity_arguments",
     "antigravity_barrier",
+    "antigravity_door",
     "antigravity_rules",
     "claude_arguments",
     "claude_blocked_tools",
     "claude_settings",
     "codex_arguments",
     "environment",
+    "forget_sign_in",
     "held",
     "run",
     "runs_commands",

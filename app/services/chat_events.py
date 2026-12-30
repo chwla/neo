@@ -18,14 +18,17 @@ free of a request-scoped session.
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
 import threading
+import time
+from collections import deque
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from app.core.config import get_settings
+from app.core.config import active_profile_storage_dir, get_settings
 from app.services.memory import copies
 
 
@@ -104,6 +107,39 @@ def _announce_event() -> None:
         _NEW_EVENTS.notify_all()
 
 
+#: What happened outside every chat, such as a research run that ended. It is only passed on to
+#: the pages that are open: what happened is kept where it belongs, not here.
+_NEWS: deque[tuple[int, float, str, dict]] = deque(maxlen=50)
+_NEWS_IDS = itertools.count(1)
+#: A page that is just reconnecting still hears what was said in between.
+_NEWS_SECONDS = 5.0
+
+
+def tell(event_type: str, payload: dict) -> None:
+    """Pass something on to the open pages of the profile this runs in."""
+
+    number = next(_NEWS_IDS)
+    event = {"type": event_type, "id": f"news-{number}", "created_at": _now_iso(), **payload}
+    with _NEW_EVENTS:
+        _NEWS.append((number, time.monotonic(), active_profile_storage_dir.get() or "", event))
+    _announce_event()
+
+
+def news_start() -> int:
+    """Where a new reader begins: after everything that is no news any more."""
+
+    now = time.monotonic()
+    with _NEW_EVENTS:
+        return max((number for number, at, _, _ in _NEWS if now - at > _NEWS_SECONDS), default=0)
+
+
+def news_after(number: int, storage: str | None) -> tuple[list[dict], int]:
+    with _NEW_EVENTS:
+        later = [item for item in _NEWS if item[0] > number]
+    mine = [event for _, _, whose, event in later if whose == (storage or "")]
+    return mine, later[-1][0] if later else number
+
+
 def append(
     chat_id: int,
     event_type: str,
@@ -163,6 +199,12 @@ def append(
         return 0
     finally:
         conn.close()
+
+
+def forget_original(seq: int, created_at: str) -> None:
+    """The stored event was emptied, so what it said before is not kept in memory either."""
+
+    _SAID.forget((seq, created_at))
 
 
 def _without_text(payload: dict) -> dict:

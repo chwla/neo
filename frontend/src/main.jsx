@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 
 import App from "./App.jsx";
+import { installCodeCopy } from "./codeCopy.js";
 import "./fonts/fonts.css";
 import "./index.css";
 import { NOTIFICATIONS_WORKER } from "./systemNotification.js";
@@ -22,6 +23,8 @@ if ("serviceWorker" in navigator) {
 if ("caches" in window) {
   caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key))));
 }
+
+installCodeCopy();
 
 ReactDOM.createRoot(document.getElementById("root")).render(
   <React.StrictMode>

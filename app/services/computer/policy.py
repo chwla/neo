@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from app.core.paths import path_key
+from app.services.computer import choices
 from app.services.computer.screen import Screen
 from app.services.rules.safety import HARD_FORBIDDEN
 
@@ -226,7 +227,7 @@ def closed_app(name: str, app_id: str = "") -> str:
         return f"Neo does not use {name}, because it can run anything typed into it."
     if _matches(app_id, _ASSISTANTS) or _ASSISTANT_NAMES.search(name.strip()):
         return f"Neo does not use {name}, so that it cannot answer questions meant for you."
-    return ""
+    return choices.closed(name=name, app_id=app_id)
 
 
 def _is_this_computer(host: str) -> bool:
@@ -253,7 +254,7 @@ def closed_page(address: str | None) -> str:
         return "Neo does not use pages of this computer or its network, its own included."
     if _MONEY_SITES.search(host):
         return f"Neo never uses pages for banking or payments, such as {host}."
-    return ""
+    return choices.closed(host=host)
 
 
 def closed(screen: Screen) -> str:
@@ -294,6 +295,10 @@ def press(screen: Screen, item: dict[str, Any]) -> Ruling:
         return PLAIN
     if screen.question and not _CANCEL.match(name):
         return Ruling("computer_careful", f"{screen.app} is asking a question only you can answer.")
+    if role == "words" and not _HARMLESS.match(name):
+        return Ruling("computer_careful", _unclear(name) or (
+            f"Neo read “{name}” in the window and cannot be sure what pressing it does."
+        ))
     if role in {"text field", "text area", "row", "cell", "tabs"}:
         return PLAIN  # the cursor goes there, or it is chosen
     if _signing_in(screen):

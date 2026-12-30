@@ -26,6 +26,7 @@ from app.services.agent_framework.permissions import (
     clamp_permissions,
 )
 from app.services.agent_framework.types import AgentPermissions
+from app.services.computer import choices
 from app.services.disclosure import Label
 from app.services.isolation.launch import UNSANDBOXED_EXPOSURE
 from app.services.rules.safety import HARD_FORBIDDEN
@@ -37,6 +38,8 @@ from app.services.tools.permissions import (
 )
 
 Outcome = Literal["allow", "ask", "deny", "propose"]
+
+_EACH_STEP = "You chose to be asked before each step."
 
 # The one genuinely new rule in this module. Read across: PLAN never mutates,
 # NORMAL asks before mutating, AUTO mutates inside the sandbox but still stops at
@@ -365,6 +368,13 @@ class PermissionResolver:
         # Auto uses an app unasked because nothing it shows leaves the computer.
         if risk == "computer" and viewer and outcome == "allow":
             outcome = "ask"
+        # The person may want to see each step first. Looking is none.
+        each = (
+            risk == "computer" and tool.name not in computer.LOOKS and outcome != "deny"
+            and outcome != "propose" and choices.each_step()
+        )
+        if each:
+            return PermissionDecision("ask", _EACH_STEP, grantable=False)
 
         # 7. Without a sandbox a command runs with the user's whole account, so no
         #    mode runs one unattended: AUTO asks like NORMAL, no grant covers it, and
@@ -392,6 +402,10 @@ class PermissionResolver:
                     return PermissionDecision(
                         "allow", f"Covered by a session grant for {tool.name}.", via_grant=True
                     )
+
+            # Never for a step that is more than ordinary: that has a risk of its own.
+            if risk == "computer" and grantable and choices.unasked(tool.place(arguments)):
+                return PermissionDecision("allow", "The person always allows this app.")
 
         reasons = {
             "allow": f"{risk} is permitted in {mode} mode.",

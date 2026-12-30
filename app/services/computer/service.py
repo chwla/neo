@@ -18,9 +18,9 @@ from typing import Any
 
 from app.core.paths import in_container
 from app.services import chat_prefs
-from app.services.computer import policy
+from app.services.computer import choices, policy
 from app.services.computer.client import STOPPED, ComputerError, Helper
-from app.services.computer.screen import Screen, answers, changes, told
+from app.services.computer.screen import Screen, answers, changes, only_the_cursor, told
 
 _LOG = logging.getLogger(__name__)
 ENABLED_KEY = "computer_control_enabled"
@@ -29,27 +29,36 @@ ENABLED_KEY = "computer_control_enabled"
 HANDS_ON_SECONDS = 1.5
 #: How long Neo waits for them to finish in the app it needs.
 PATIENCE_SECONDS = 120
+#: How long Neo points at something.
+SHOW_SECONDS = 120
 
 _HANDS_OFF: contextvars.ContextVar[bool] = contextvars.ContextVar("hands_off", default=False)
 _ASKING: contextvars.ContextVar[str] = contextvars.ContextVar("asking", default="")
+_ENGINE: contextvars.ContextVar[str] = contextvars.ContextVar("engine", default="")
 
 
 @contextmanager
-def asked_by(session_id: str) -> Iterator[None]:
+def asked_by(session_id: str, engine: str = "") -> Iterator[None]:
     """For which task a call is judged, described or carried out: what Neo saw for another one
-    is not there for it."""
+    is not there for it. ``engine``: the coding app that does it, if it is not Neo's own AI."""
 
-    before = _ASKING.set(session_id)
+    before, by = _ASKING.set(session_id), _ENGINE.set(engine)
     try:
         yield
     finally:
         _ASKING.reset(before)
+        _ENGINE.reset(by)
 
 
 CHANGED = "Nothing was done: this looks different now from a moment ago. Look again."
 NOT_ON = (
     "Using this computer is switched off. The person can switch it on in Settings, "
     "under Your computer."
+)
+
+_NOT_FOR = (
+    "{who} does this, so what your apps show would go to {maker}. You have not allowed that. You "
+    "can in Settings, under Your computer, or choose an AI that runs on this computer."
 )
 
 
@@ -73,11 +82,49 @@ def enabled() -> bool:
     return not unsupported() and chat_prefs.get_preference(ENABLED_KEY) == "1"
 
 
+def blocked(engine: str | None = None) -> str:
+    """Why this AI may do nothing in the person's apps now, or nothing.
+
+    ``engine``: a coding app, "" for Neo's own AI, None for whoever does the task at hand.
+    """
+
+    if why := unsupported():
+        return why
+    if not enabled():
+        return NOT_ON
+    if until := choices.paused_until():
+        return (
+            f"Using this computer is paused until {until.astimezone():%H:%M}. The person can end "
+            "the pause in Settings, under Your computer."
+        )
+    engine = _ENGINE.get() if engine is None else engine
+    if engine:
+        name, maker = choices.PLANS.get(engine, ("", ""))
+        if not name:
+            return "This coding app cannot use the apps on this computer. Neo's own AI can."
+        return "" if choices.with_plan(engine) else _NOT_FOR.format(who=name, maker=maker)
+    from app.services.llm_registry.privacy import model_elsewhere
+
+    maker = model_elsewhere("agent")
+    if not maker or choices.with_online_models():
+        return ""
+    return _NOT_FOR.format(who="An online AI", maker=maker)
+
+
 def set_enabled(value: bool) -> bool:
     chat_prefs.set_preference(ENABLED_KEY, "1" if value else "0")
     if not value:
         COMPUTER.stop()
     return enabled()
+
+
+def _to_be_shown(session_id: str) -> bool:
+    from app.services.agent_core import store
+    from app.services.computer import plain
+
+    said = [row["content"] for row in store.list_messages(session_id) if row["role"] == "user"]
+    row = store.get_session(session_id) or {}
+    return plain.to_be_shown(str((said or [row.get("objective")])[-1] or ""))
 
 
 #: Wayland lets no app bring another one forward.
@@ -107,6 +154,9 @@ class Computer:
         self.told_about_text = False
         #: Whether it was told that what it is about to send has no text.
         self.told_about_empty = False
+        #: Whether the person is to press for themselves, because they said so or because Neo
+        #: has pointed at something, and whether the task was told that the steps are theirs.
+        self.showing = self.told_about_showing = False
         #: What this task did, one line a step, as the results say it.
         self.did: list[str] = []
         #: What stands in the fields this task wrote in, by number.
@@ -163,7 +213,8 @@ class Computer:
                 self._owner, self._context = session_id, contextvars.copy_context()
                 self._blank()
                 self.told_about_return = self.told_about_text = False
-                self.told_about_empty = False
+                self.told_about_empty = self.told_about_showing = False
+                self.showing = _to_be_shown(session_id)
 
     def _forget(self, session_id: str) -> None:
         self._read.pop(session_id, None)
@@ -251,8 +302,8 @@ class Computer:
         one would do what was stopped.
         """
 
-        if not enabled():
-            raise ComputerError(NOT_ON, "off")
+        if why := blocked():
+            raise ComputerError(why, "off")
         self._hold(session_id)
         helper = self._running()
         _not_stopped(session_id)
@@ -286,7 +337,9 @@ class Computer:
     def _glance(self, app: str, helper: Helper) -> Screen:
         """What an app shows, before anybody is told."""
 
-        screen = Screen.read(helper.call("look", app=app))
+        # A browser says what its page shows and whose it is. A picture would not say whose.
+        words = choices.reads_words() and driver_name() == "mac" and not policy.is_browser(app)
+        screen = Screen.read(helper.call("look", app=app, **({"pictures": True} if words else {})))
         if why := policy.closed(screen):
             self.screen = None
             raise ComputerError(why, "refused")
@@ -312,8 +365,8 @@ class Computer:
         return changes(before, screen)
 
     def apps(self) -> str:
-        if not enabled():
-            raise ComputerError(NOT_ON, "off")
+        if why := blocked():
+            raise ComputerError(why, "off")
         names = [app["name"] for app in self._call("apps") if not policy.closed_app(
             app["name"], app["id"]
         )]
@@ -417,6 +470,53 @@ class Computer:
                 self.wrote[item["id"]] = item.get("value")  # else nothing of it arrived
         return said
 
+
+    def show(self, session_id: str, number: int, name: str, note: str) -> str:
+        """Point at a control and wait until the person has used it. Presses nothing."""
+
+        self.showing = True
+        app, before = self.screen.app, self.screen
+        field = self.item(number)["role"] in {"text field", "text area", "search field"}
+        helper = self._ready(session_id, app, comes_forward=True)
+        helper.call("open", kind="app", target=app, seconds=30)
+        do = "write into" if field else "press"
+        helper.call("sign", text=f"Your turn: {do} {name}")
+        until = time.monotonic() + SHOW_SECONDS
+        looked = time.monotonic()
+        try:
+            state = helper.call("mark", number=number, note=note, fresh=True)
+            stood = state.get("value")
+            while time.monotonic() < until:
+                time.sleep(0.25)
+                _not_stopped(session_id)
+                state = helper.call("mark", number=number, note=note)
+                if not state["there"]:
+                    break
+                if field:
+                    if state["value"] != stood and helper.call("idle")["seconds"] >= 1.5:
+                        break
+                elif state["pressed"]:
+                    break
+                elif state["pressed"] is None and time.monotonic() - looked > 1.5:
+                    looked = time.monotonic()  # nobody saw the press, so by what it changed
+                    if not only_the_cursor(before, self._glance(app, helper)):
+                        break
+            else:
+                return (
+                    f"You pointed at {name} in {app}. The person has not used it yet. Stop here "
+                    "and tell them in one sentence what to do, or point at it again to go on "
+                    "waiting."
+                )
+        finally:
+            if helper.alive:
+                helper.call("mark")
+        did = f"The person was shown {name} in {app}" + (
+            ", and it is no longer there." if not state["there"]
+            else " and wrote into it." if field
+            else " and pressed it." if state["pressed"] else ", and the window changed."
+        )
+        self.did.append(did)
+        return f"{did}\n{self._after(session_id, app, before, self._ready(session_id, app))}"
 
     def _check_place(self, app: str, keys: str | None, path: str | None, helper: Helper) -> None:
         """A key or a menu goes to whatever is in the app now, which may be a page that Neo does

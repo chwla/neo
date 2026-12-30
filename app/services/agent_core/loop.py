@@ -68,6 +68,7 @@ from app.services.computer.screen import NO_CHANGE
 from app.services.computer.service import BEHIND, asked_by
 from app.services.disclosure import Label, from_json, join, public, to_json
 from app.services.disclosure.gate import ApprovedCall
+from app.services.documents import chat as documents
 from app.services.isolation import launch
 from app.services.llm import LLMMessage
 from app.services.llm_registry.privacy import model_elsewhere
@@ -411,8 +412,11 @@ class AgentLoop:
         known = {row["id"] for row in store.list_messages(session.id)}
         for one in added:
             if one.id not in known:
+                words, _ = documents.for_a_task(
+                    one.prompt, one.message.get("file_ids") or [], 20_000
+                )
                 store.append_message(session.id, {
-                    "id": one.id, "role": "user", "content": one.prompt,
+                    "id": one.id, "role": "user", "content": words,
                     "source_label": public(f"user_input:{session.id}"),
                 })
                 self._emit(session.id, events.SAID, {"content": one.prompt})
@@ -1162,7 +1166,7 @@ def _only_in_the_field(session_id: str) -> str:
     for row in reversed(store.list_tool_calls(session_id)):
         if not row["tool_name"].startswith("computer_") or row["status"] != "ok":
             continue
-        if row["tool_name"] in {"computer_look", "computer_scroll"}:
+        if row["tool_name"] in {"computer_look", "computer_scroll", "computer_show"}:
             continue
         found = _WROTE.match(row["content"] or "")
         if row["tool_name"] != "computer_type" or found is None or row["arguments"].get("enter"):

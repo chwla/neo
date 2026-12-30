@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import base64
 import io
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -64,6 +68,33 @@ def _open(content: bytes) -> Image.Image:
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ImageError("That file is not a readable image.") from exc
     return image
+
+
+def is_heic(content: bytes) -> bool:
+    return content[4:8] == b"ftyp" and content[8:12] in {
+        b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1",
+    }
+
+
+def heic_as_jpeg(content: bytes) -> bytes:
+    """An iPhone's picture as one everything can open. macOS does it; nothing else here can."""
+
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory(prefix="neo-heic-") as folder:
+            before, after = Path(folder) / "picture.heic", Path(folder) / "picture.jpg"
+            before.write_bytes(content)
+            try:
+                subprocess.run(
+                    ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "90",
+                     str(before), "--out", str(after)],
+                    check=True, capture_output=True, timeout=60,
+                )
+                return after.read_bytes()
+            except (OSError, subprocess.SubprocessError):
+                raise ImageError("That file is not a readable image.") from None
+    raise ImageError(
+        "This is a picture in the iPhone's own format (HEIC). Save it as JPEG and add that."
+    )
 
 
 def probe(content: bytes) -> ImageProbe:

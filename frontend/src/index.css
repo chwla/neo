@@ -541,15 +541,15 @@ html { --neo-press: opacity(.75); }
   .agent-definition-list > button, .agent-diff-head button, .agent-tool-head, .bg-intensity-option, .ca-link, .cal-add, .cal-cell, .cal-days button, .cal-event,
   .cal-step, .chat-attachment button, .chat-attachment-open, .chat-attachment-remove, .chat-content a,
   .chat-input-form .send-button, .chat-input-form .stop-button, .chat-item-title, .chat-mode-switch button, .cmdk-row,
-  .cmp-add, .cmp-cell-button, .cmp-icon, .cmp-stepper button,
-  .coding-agent-buttons button, .composer-dictation-cancel, .composer-dictation-stop, .composer-menu-action,
+  .cmp-add, .cmp-cell-button, .cmp-icon, .cmp-stepper button, .code-copy,
+  .coding-agent-buttons button, .computer-done summary, .composer-dictation-cancel, .composer-dictation-stop, .composer-menu-action,
   .composer-notice-action, .composer-openings button, .composer-tool, .composer-usage-dismiss,
   .context-window-trigger, .dialog-actions button, .dialog-back, .dialog-close, .gal-card-pin, .gal-card-shot,
   .gal-icon, .gal-link, .gal-preview, .gal-size button, .gal-tag, .gal-tags button, .gallery-strip-button,
   .kb-conflict-choices button, .kb-record, .kb-reset, .kb-resolve, .la-card, .la-chip, .la-choice, .la-goal, .la-link,
   .la-more, .la-other button, .lbx-action, .lbx-close, .lbx-step, .llm-card-actions button, .llm-config-form > button,
   .llm-config-list > button, .llm-model-row,
-  .message-actions button, .message-actions-menu button, .message-actions-trigger, .message-copy,
+  .message-actions button, .message-actions-menu button, .message-actions-trigger, .message-copy, .message-files a,
   .modal-header > button, .neo-button, .neo-dialog :not(.dialog-title-row):not(.modal-header) > button,
   .neo-mobile-menu, .nw-banner button, .nw-blank-new, .nw-fold, .nw-format-row button, .nw-link-editor button,
   .nw-menu button, .nw-note-link, .nw-original header button, .nw-row, .nw-side-item, .nw-side-new, .nw-sketch,
@@ -871,7 +871,20 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 .system-nav { display: grid; }
 .system-nav .system-nav-icon, .sidebar-settings .system-nav-icon { color: var(--neo-fg-11); }
 :is(.system-nav button, .sidebar-settings):is(:hover, .active) .system-nav-icon { color: inherit; }
-.sidebar-footer { position: sticky; bottom: 0; z-index: 1; flex: none; background: var(--neo-sidebar); display: flex; align-items: center; justify-content: space-between; margin-top: 8px; border-top: 1px solid var(--neo-line); padding: 8px 12px 12px 0; }
+.new-version { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; border-top: 1px solid var(--neo-line); padding: 10px 12px 6px 18px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.45; }
+.new-version p { flex: 1 0 100%; margin: 0; }
+.new-version .ahead-word { margin-left: -10px; }
+.new-version .ahead-word + .ahead-word { margin-left: 0; }
+.new-version-steps { margin: 16px 0; padding-left: 20px; list-style: decimal; }
+.new-version-steps li { margin-bottom: 8px; }
+.new-version-steps .code-block { margin: 8px 0; }
+.new-version-steps .code-block > pre { font-size: 12px; overflow-wrap: anywhere; }
+.new-version-notes .chat-content { padding-top: 8px; font-size: 14px; }
+.new-version-steps ~ p a { color: var(--neo-fg-1); text-decoration: underline; text-underline-offset: 3px; }
+.new-version-notes { margin-bottom: 16px; }
+.new-version-notes summary { cursor: pointer; }
+.sidebar-end { position: sticky; bottom: 0; z-index: 1; flex: none; margin-top: 8px; background: var(--neo-sidebar); }
+.sidebar-footer { display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--neo-line); padding: 8px 12px 12px 0; }
 .sidebar-settings { flex: 1; }
 /* A short window: the places sit closer together, so all of them still show. */
 @media (max-height: 800px) and (hover: hover) {
@@ -993,9 +1006,14 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 .chat-content a { color: var(--neo-fg-1); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
 .chat-content a:hover { text-decoration-color: currentColor; }
 .chat-content pre { margin: 0 0 18px; }
+/* A fenced block carries its own Copy, beside the code and never over it. */
+.code-block { position: relative; margin: 0 0 18px; }
+.code-block > pre { min-height: 44px; margin: 0; padding: 11px 76px 11px 16px; }
+.code-copy { position: absolute; top: 6px; right: 6px; min-height: 32px; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-9); font: 13px var(--neo-font-text); user-select: none; -webkit-user-select: none; }
+.code-copy:hover { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
 /* A fenced block is already styled by its <pre>; the inline-code chrome would other-
    wise tint and pad the whole block. */
-.chat-content pre code { border-radius: 0; background: none; padding: 0; color: inherit; font: inherit; }
+.code-block pre code, .chat-content pre code { border-radius: 0; background: none; padding: 0; color: inherit; font: inherit; }
 /* A wide table scrolls inside its own wrapper rather than stretching the message.
    Ruled between rows, with no boxes: the columns line themselves up. */
 .chat-content table { display: block; overflow-x: auto; width: max-content; max-width: 100%; margin: 0 0 18px; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; line-height: 1.5; }
@@ -1124,6 +1142,14 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .ahead-word:hover:not(:disabled) { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
 .ahead-editing { display: flex; flex: 1; min-width: 0; align-items: flex-end; gap: 4px; padding: 6px 0; }
 .ahead-editing textarea { flex: 1; min-width: 0; resize: none; border: 0; border-radius: 6px; background: var(--neo-well); padding: 6px 10px; color: var(--neo-fg-1); font: 15px/1.5 var(--neo-font-text); }
+
+/* Files held over the page: the box they would land in says so. */
+.chat-input-shell.is-dropping { border-color: var(--neo-accent-bright); }
+.composer-drop { margin: -4px 0 12px; color: var(--neo-accent-bright); font-size: 13px; }
+
+/* Asked once, under the reply that takes long. */
+.tell-me { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 8px; margin-bottom: 16px; color: var(--neo-fg-6); font-size: 13px; }
+.tell-me > span { margin-right: 8px; }
 
 /* What the next turn will be on the left, who answers and send on the right. */
 .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-left: -8px; }
@@ -1332,7 +1358,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 @media (pointer: coarse) {
   .sidebar-scroll-list { --neo-chat-row: 46px; }
   :is(.project-folder summary, .project-chat-item, .chat-item, .system-nav button, .sidebar-settings, .project-folder-new-chat, .sidebar-section-collapse,
-    .neo-button, .row-actions-menu button, .message-actions-menu button, .composer-menu-action, .agent-chip, .composer-openings button, .set-nav-item, .ahead-word) { min-height: 44px; }
+    .neo-button, .row-actions-menu button, .message-actions-menu button, .composer-menu-action, .agent-chip, .composer-openings button, .set-nav-item, .ahead-word, .message-files a) { min-height: 44px; }
   :is(.sidebar-collapse-button, .sidebar-rail-button, .sidebar-section-toggle, .sidebar-palette-button, .project-folder-delete, .row-actions-trigger, .message-actions-trigger, .message-copy, .composer-tool, .dialog-close, .sidebar-profile, .scene-switch button, .ahead-act) { width: 44px; height: 44px; }
   .chat-input-form .send-button { width: 44px; height: 44px; }
   .ahead-act.is-first { display: none; }
@@ -1564,6 +1590,22 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 }
 .stg-inline-form > input { flex: 1 1 220px; min-width: 0; min-height: 34px; padding: 6px 10px; font-size: 13px; }
 .settings-dialog .computer-safe { display: grid; gap: 6px; margin: 0; padding-left: 18px; list-style: disc; color: var(--neo-fg-6); font-size: 14px; line-height: 1.5; }
+.computer-fixed { flex: 0 0 auto; color: var(--neo-fg-6); font-size: 13px; }
+.settings-dialog :is(.computer-places, .computer-done, .computer-done ol) { margin: 0; padding: 0; list-style: none; }
+.computer-places > li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--neo-line-bright); color: var(--neo-fg-2); font-size: 14px; }
+.computer-places > li > span { min-width: 0; overflow-wrap: anywhere; }
+.computer-done > li { border-bottom: 1px solid var(--neo-line-bright); }
+.computer-done summary { display: grid; gap: 2px; padding: 10px 0; cursor: pointer; list-style: none; }
+.computer-done summary::-webkit-details-marker { display: none; }
+.computer-done summary:hover .computer-asked { color: var(--neo-fg-1); }
+.computer-asked { overflow: hidden; color: var(--neo-fg-3); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.computer-done small { color: var(--neo-fg-9); font-size: 13px; font-variant-numeric: tabular-nums; }
+.settings-dialog .computer-done ol { display: grid; gap: 6px; margin: 2px 0 12px; border-left: 1px solid var(--neo-line-bright); padding-left: 14px; }
+.settings-dialog .computer-done ol li { color: var(--neo-fg-5); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.settings-dialog .computer-done ol li.is-not-done { color: var(--neo-fg-9); }
+.computer-done details > :is(.neo-button, .stg-note) { margin-bottom: 14px; }
+.computer-done + .stg-actions { margin-top: 12px; }
+.agent-approval-always { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; color: var(--neo-fg-4); font-size: 14px; }
 .stg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .stg-saving { color: var(--neo-muted); font-size: 13px; }
 .stg-block > .stg-group { margin-top: 24px; }
@@ -1607,7 +1649,8 @@ input[type="checkbox"].stg-switch:disabled { cursor: default; opacity: .45; }
 
 @media (max-width: 640px) {
   .set-nav-item.is-advanced { margin-top: 0; }
-  .stg-row:not(:has(.stg-switch)) { flex-direction: column; align-items: stretch; gap: 10px; }
+  .computer-places > li { flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 0; }
+  .stg-row:not(:has(.stg-switch, .computer-fixed)) { flex-direction: column; align-items: stretch; gap: 10px; }
   .stg-row-control:not(:has(.stg-switch)) { width: 100%; }
   .stg-select, .stg-select-narrow { width: 100%; }
 }
@@ -1867,7 +1910,29 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
   min-height: 32px;
 }
 .chat-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-attachment small { flex: 0 0 auto; color: var(--neo-faint); font: 12px var(--neo-font-text); }
+.chat-attachment small { flex: 0 0 auto; color: var(--neo-faint); font: 12px var(--neo-font-text); font-variant-numeric: tabular-nums; }
+.chat-attachment.has-problem { max-width: 100%; }
+.chat-attachment.has-problem small { flex: 0 1 auto; color: var(--neo-fg-3); }
+/* The files a sent message carries, and what an answer was read from. */
+.message-files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.message-files a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-height: 32px;
+  border: 1px solid var(--neo-line-bright);
+  border-radius: 6px;
+  background: var(--neo-well);
+  padding: 5px 10px;
+  color: var(--neo-fg-4);
+  font-size: 13px;
+  text-decoration: none;
+}
+.message-files a:hover { border-color: var(--neo-fg-12); color: var(--neo-fg-1); }
+.message-files a span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message-files svg { flex: 0 0 auto; width: 15px; height: 15px; }
+.message-documents { margin-top: 10px; color: var(--neo-fg-8); font-size: 13px; }
 .chat-attachment button { border: 0; background: transparent; padding: 0 2px; color: var(--neo-fg-12); font-size: 13px; line-height: 1; }
 .chat-attachment button:hover { color: var(--neo-danger); }
 .chat-attach-error { margin-bottom: 12px; color: var(--neo-danger-text); font-size: 13px; }
@@ -2177,7 +2242,8 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
 
 .live-thinking-panel { margin: 10px 0 0; padding: 4px 0 4px 12px; color: var(--neo-fg-11); font-size: 13px; line-height: 1.6; }
 .neo-chat-message .pending-message-bubble .live-thinking-panel { border-left: 0; padding: 0; color: var(--neo-fg-1); }
-.live-answer { color: var(--neo-fg-3); font-size: 14px; line-height: 1.7; white-space: pre-wrap; }
+/* Written in the letters it is read in: nothing jumps when the answer is finished. */
+.live-answer { margin-top: 14px; }
 .memory-ask { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--neo-line-bright); max-width: 62ch; color: var(--neo-fg-2); font-size: 14px; line-height: 1.5; }
 .memory-ask p { margin: 0; }
 .memory-ask-answers { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

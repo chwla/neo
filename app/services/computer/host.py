@@ -59,7 +59,24 @@ class Line:
             self._writer.flush()
 
 
-def _serve(line: Line, driver, say, busy: dict) -> None:
+def _mark(driver, sign, number: int = 0, note: str = "", fresh: bool = False) -> dict:
+    """Ring a control, and tell what became of it. Without a number the ring goes."""
+
+    if not number:
+        if sign is not None:
+            sign.mark(None, "")
+        return {}
+    try:
+        found = driver.frame(number)
+    except driver.Failed as exc:
+        if fresh:
+            raise
+        return {"there": False, "pressed": sign.mark(None, "") if sign else None, "why": str(exc)}
+    pressed = sign.mark(found["frame"], note, fresh) if sign is not None else None
+    return {"there": True, "pressed": pressed, "value": found["value"]}
+
+
+def _serve(line: Line, driver, sign, busy: dict) -> None:
     try:
         for raw in line.reader:
             request = json.loads(raw)
@@ -68,11 +85,14 @@ def _serve(line: Line, driver, say, busy: dict) -> None:
             try:
                 busy["turn"].acquire()
                 if request["do"] == "sign":
-                    say(request["with"].get("text", ""))
+                    if sign is not None:
+                        sign.say(request["with"].get("text", ""))
                     busy["sign"] = request["with"].get("text", "")
                     answer["ok"] = True
                 elif request["do"] not in WITHOUT_SCREEN and driver.locked():
                     answer |= {"error": LOCKED, "kind": "locked"}
+                elif request["do"] == "mark":
+                    answer["ok"] = _mark(driver, sign, **request["with"])
                 else:
                     answer["ok"] = driver.OPERATIONS[request["do"]](**request["with"])
             except driver.Failed as exc:
@@ -125,9 +145,9 @@ def main() -> None:
     threading.Thread(target=_rest, args=(busy,), daemon=True).start()
     threading.Thread(target=_watch_lock, args=(line, driver, busy), daemon=True).start()
     if sign is None:
-        _serve(line, driver, lambda text: None, busy)
+        _serve(line, driver, None, busy)
         return
-    threading.Thread(target=_serve, args=(line, driver, sign.say, busy), daemon=True).start()
+    threading.Thread(target=_serve, args=(line, driver, sign, busy), daemon=True).start()
     sign.run()
 
 

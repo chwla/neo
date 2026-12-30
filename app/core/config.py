@@ -201,6 +201,8 @@ class Settings(BaseSettings):
     workspace_repo_max_total_bytes: int = Field(default=25 * 1024 * 1024, ge=1)
     workspace_repo_max_file_bytes: int = Field(default=1024 * 1024, ge=1)
     workspace_file_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
+    #: A PDF or a presentation is mostly pictures and fonts, so it may be larger.
+    document_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1)
     workspace_extracted_text_max_chars: int = Field(default=500_000, ge=1)
     gallery_thumbnails_dir: str = Field(default="data/gallery_thumbnails")
     #: Images get their own ceiling: a retina screenshot routinely clears the

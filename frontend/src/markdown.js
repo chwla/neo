@@ -235,7 +235,9 @@ export function renderMarkdown(source) {
       }
       index += 1;
       const code = escapeHtml(buffer.join("\n"));
-      html.push(`<pre><code${languageClass(opening.info)}>${code}</code></pre>`);
+      // The button works through `codeCopy.js`: this is HTML, not a component.
+      html.push(`<div class="code-block"><pre><code${languageClass(opening.info)}>${code}</code></pre>`
+        + '<button type="button" class="code-copy">Copy</button></div>');
       continue;
     }
 

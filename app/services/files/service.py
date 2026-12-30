@@ -6,6 +6,8 @@ import uuid
 from pathlib import Path
 
 from app.core.config import get_settings
+from app.services.documents import reading
+from app.services.documents.formats import INSTEAD, KINDS
 from app.services.files import store
 from app.services.files.extractors import extract_text
 from app.services.files.safety import (
@@ -20,6 +22,10 @@ from app.services.projects.store import get_project
 from app.services.tasks.store import get_task
 
 
+def _megabytes(size: int) -> str:
+    return f"{size / 1024 / 1024:.0f} MB" if size >= 1024 * 1024 else f"{size:,} bytes"
+
+
 class WorkspaceFilesService:
     def __init__(self, storage_root: Path | None = None) -> None:
         settings = get_settings()
@@ -27,6 +33,7 @@ class WorkspaceFilesService:
         self.storage_root = Path(storage_root or settings.workspace_files_dir)
         self.thumbnails_root = Path(settings.gallery_thumbnails_dir)
         self.max_bytes = settings.workspace_file_max_bytes
+        self.document_max_bytes = settings.document_max_bytes
         self.max_chars = settings.workspace_extracted_text_max_chars
         # A collection a crash or a held-open file interrupted is finished here, by
         # whichever request next touches files.
@@ -57,9 +64,14 @@ class WorkspaceFilesService:
 
         if not content:
             raise ValueError("Empty files cannot be uploaded.")
-        if len(content) > self.max_bytes:
-            raise ValueError(f"File exceeds the {self.max_bytes}-byte upload limit.")
         safe_name = sanitize_filename(original_filename)
+        limit = self.max_bytes
+        if extension_for(safe_name) in KINDS:
+            limit = max(limit, self.document_max_bytes)
+        if len(content) > limit:
+            raise ValueError(
+                f"This file is too large. This kind can have at most {_megabytes(limit)}."
+            )
         digest = hashlib.sha256(content).hexdigest()
         if source_type == "note_encrypted":
             deduplicate = False
@@ -71,6 +83,7 @@ class WorkspaceFilesService:
                 self.attach(
                     existing["id"], FileLinkCreate(link_type=link_type, target_id=target_id)
                 )
+            self._have_read(existing)
             return existing
 
         file_id = str(uuid.uuid4())
@@ -81,6 +94,10 @@ class WorkspaceFilesService:
             extracted, metadata = None, {}
         else:
             extracted, metadata = extract_text(safe_name, content, self.max_chars)
+            if (kind := extension_for(safe_name)) in KINDS:
+                metadata = {"reading": reading.WAITING, "truncated": False}
+            elif kind in INSTEAD:
+                metadata = {**metadata, "problem": INSTEAD[kind]}
         # This is the only disk write path: a generated name inside the configured workspace.
         path.write_bytes(content)
         now = store.now_iso()
@@ -107,7 +124,15 @@ class WorkspaceFilesService:
         )
         for link_type, target_id in links or []:
             self.attach(file_id, FileLinkCreate(link_type=link_type, target_id=target_id))
+        self._have_read(item)
         return item
+
+    @staticmethod
+    def _have_read(item: dict) -> None:
+        """Have the text of a document read in the background, so it is there when asked for."""
+
+        if item.get("source_type") == "upload" and reading.kind_of(item) in KINDS:
+            reading.start(item)
 
     def get(self, file_id: str, *, include_trashed: bool = False) -> dict:
         """A file row. Only a live Files item unless ``include_trashed``.
@@ -142,6 +167,8 @@ class WorkspaceFilesService:
         """
 
         purged = store.purge_files(file_ids)
+        for file_id in purged:
+            reading.stop(file_id)
         self.collect()
         return purged
 

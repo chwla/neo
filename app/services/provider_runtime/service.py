@@ -579,9 +579,7 @@ class ProviderRuntimeService:
                 route,
                 "context_too_large",
                 (
-                    f"This conversation needs about {budget['required_tokens']:,} tokens, "
-                    f"but {route['model']} only holds {budget['context_window']:,}. "
-                    f"{budget['suggestion']}"
+                    f"This is more than {route['model']} can read at once. {budget['suggestion']}"
                 ),
                 0,
                 [],

@@ -142,7 +142,7 @@ class ToolRegistry:
             return "disabled"
         if tool.name == "load_skill" and not skills:
             return "no_skills"
-        if tool.name in computer.NAMES and not computer_service.enabled():
+        if tool.name in computer.NAMES and computer_service.blocked():
             return "computer_off"
         if tool.requires_repo and not has_repo:
             return "folder_required"

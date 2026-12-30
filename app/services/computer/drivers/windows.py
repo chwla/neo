@@ -481,7 +481,7 @@ def _shown(node: Node, kind: str) -> str | None:
 # -- doing ------------------------------------------------------------------------------
 
 
-def _again(number: int, careful: bool = False) -> Element:
+def _again(number: int, careful: bool = False, to_use: bool = True) -> Element:
     """The control Neo saw under this number, if it is still that control (see ``mac.py``)."""
 
     window, title = _seen_window
@@ -504,12 +504,30 @@ def _again(number: int, careful: bool = False) -> Element:
             f"The screen changed: that is now “{name}”, not “{element.name}”. Look again.",
             "changed",
         )
+    if not to_use:
+        element.element = now.element
+        return element
     if element.kind == "password field" or now.fact(uia.PASSWORD):
         raise Failed("That is a password field. Only the person may fill it in.", "refused")
     if now.fact(uia.ENABLED) is False:
         raise Failed(f"“{element.name}” is switched off in the app right now.", "off")
     element.element = now.element
     return element
+
+
+def frame(number: int) -> dict:
+    """Where a control is on the screen now, to point at it."""
+
+    element = _again(number, careful=True, to_use=False)
+    now = _windows().now(element.element)
+    place = now.fact(uia.PLACE)
+    if not place or len(place) != 4 or min(place[2:]) < 1:
+        raise Failed(f"“{element.name}” is not in sight. Scroll to it first.", "changed")
+    hidden = element.kind == "password field" or now.fact(uia.PASSWORD)
+    value = None if hidden or element.kind not in {"text field", "text area"} else (
+        str(now.fact(uia.VALUE) or "")[:2000]
+    )
+    return {"frame": [float(one) for one in place], "value": value}
 
 
 #: What to try with each kind of control, the most exact way first.
@@ -872,7 +890,7 @@ LOOKS_BESIDE = True
 OPERATIONS = {
     "apps": running_apps, "find": find, "open": open_thing, "look": look, "press": press,
     "type": type_text, "key": key, "menu": menu, "scroll": scroll, "picture": picture, "idle": idle,
-    "status": status, "ask": ask,
+    "status": status, "ask": ask, "frame": frame,
 }
 
 

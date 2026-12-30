@@ -123,6 +123,8 @@ _scroll_event = _declare(
     c_int32, c_int32,
 )
 _event_place = _declare(CG, "CGEventSetLocation", None, c_void_p, Point)
+_event_now = _declare(CG, "CGEventCreate", c_void_p, c_void_p)
+_event_at = _declare(CG, "CGEventGetLocation", Point, c_void_p)
 
 _TYPES = {
     name: _declare(library, f"{name}GetTypeID", ctypes.c_ulong)()
@@ -400,6 +402,8 @@ def open_thing(kind: str, target: str) -> dict:
 
 
 def _window_list() -> list[dict]:
+    from mac_words import bounds
+
     pointer = _windows(1 | 16, 0)  # on the screen, without the desktop itself
     if not pointer:
         return []
@@ -411,6 +415,7 @@ def _window_list() -> list[dict]:
             "pid": int(_python(_dictionary_get(row, _cf("kCGWindowOwnerPID"))) or 0),
             "layer": int(_python(_dictionary_get(row, _cf("kCGWindowLayer"))) or 0),
             "number": int(_python(_dictionary_get(row, _cf("kCGWindowNumber"))) or 0),
+            "place": bounds(_dictionary_get(row, _cf("kCGWindowBounds"))),
         })
     return found
 
@@ -442,8 +447,10 @@ _DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 class Element:
     """A control as it was when Neo looked, so that it can be checked before it is used."""
 
-    def __init__(self, ref: Ref, role: str, name: str, app: dict, place) -> None:
+    def __init__(self, ref: Ref | None, role: str, name: str, app: dict, place) -> None:
         self.ref, self.role, self.name, self.app, self.place = ref, role, name, app, place
+        #: Words that were read in a picture of the window have no ``ref``, only a place.
+        self.box: tuple[float, float, float, float] | None = None
 
 
 #: The controls of the last look, by number.
@@ -509,8 +516,45 @@ def _words_below(ref: Ref, depth: int = 0) -> str:
     )
 
 
-def look(app: str | None = None) -> dict:
-    """What is in the front window of an app: its text, and its controls with a number."""
+#: With fewer names than this, an app does not say what its window shows.
+_FEW = 4
+
+
+def _read_words(app: dict, window: Ref | None) -> list[tuple[str, tuple]]:
+    """The words in a picture of the app's window, each with its place on the screen."""
+
+    import mac_words
+
+    rows = [row for row in _window_list() if row["pid"] == app["pid"] and row["layer"] == 0]
+    corner = get(window, "AXPosition") if window else None
+    row = next((row for row in rows if corner and abs(row["place"][0] - corner.x) < 3
+                and abs(row["place"][1] - corner.y) < 3), rows[0] if rows else None)
+    if row is None:
+        return []
+    x, y, wide, high = row["place"]
+    return [(_short(text, 160), (x + left * wide, y + top * high, w * wide, h * high))
+            for text, left, top, w, h in mac_words.read(row["number"])]
+
+
+def _add_words(app: dict, window: Ref | None, result: dict, before: list) -> None:
+    global _last_number
+    for text, box in _read_words(app, window)[:MAX_ELEMENTS]:
+        centre = (box[0] + box[2] / 2, box[1] + box[3] / 2)
+        number = next((number for number, old in before if old.name == text
+                       and max(abs(a - b) for a, b in zip(old.place, centre, strict=True)) < 12),
+                      None)
+        if number is None or number in _seen:
+            _last_number += 1
+            number = _last_number
+        _seen[number] = element = Element(None, "words", text, app, centre)
+        element.box = box
+        result["items"].append({"id": number, "role": "words", "name": text, "value": None})
+
+
+def look(app: str | None = None, pictures: bool = False) -> dict:
+    """What is in the front window of an app: its text, and its controls with a number.
+
+    ``pictures``: where the app does not say it, read the words in a picture of the window."""
 
     global _seen_window
     if not _ax_trusted():
@@ -528,8 +572,10 @@ def look(app: str | None = None) -> dict:
         None,
     )
     before: dict[int, list[tuple[int, Element]]] = {}
+    words = [(number, element) for number, element in _seen.items() if element.ref is None]
     for number, element in _seen.items():
-        before.setdefault(_hash(element.ref.pointer), []).append((number, element))
+        if element.ref is not None:
+            before.setdefault(_hash(element.ref.pointer), []).append((number, element))
     _seen.clear()
     result = {"app": found, "window": None, "items": [], "cut": False, "menus": []}
     bar = get(root, "AXMenuBar")
@@ -539,6 +585,8 @@ def look(app: str | None = None) -> dict:
             if isinstance(item, Ref) and (title := get(item, "AXTitle"))
         ]
     if window is None:
+        _seen_window = (None, "")
+        _where_unnamed(found, None, result, pictures, words)
         return result
     result["window"] = _short(get(window, "AXTitle") or "", 160)
     _seen_window = (window, result["window"])
@@ -560,7 +608,23 @@ def look(app: str | None = None) -> dict:
     )
     deadline = time.monotonic() + MAX_SECONDS
     _walk(sheets[0] if sheets else window, found, result, deadline, before)
+    if not browser and not result["cut"]:
+        _where_unnamed(found, window, result, pictures, words)
     return result
+
+
+def _where_unnamed(
+    app: dict, window: Ref | None, result: dict, pictures: bool, before: list
+) -> None:
+    named = sum(1 for item in result["items"] if item.get("name") or item.get("text"))
+    if named >= _FEW or not (window or _has_window(app["pid"])):
+        return
+    if not pictures or not _screen_allowed():
+        result["unnamed"] = "not allowed" if pictures else "not read"
+        return
+    _add_words(app, window, result, before)
+    result["unnamed"] = "read"
+    result["window"] = result["window"] or ""
 
 
 def _wake(root: Ref, app: dict) -> bool:
@@ -708,7 +772,7 @@ def _has_controls(ref: Ref, depth: int = 0) -> bool:
 # -- doing ------------------------------------------------------------------------------
 
 
-def _again(number: int, careful: bool = False) -> Element:
+def _again(number: int, careful: bool = False, to_use: bool = True) -> Element:
     """The control Neo saw under this number, if it is still that control.
 
     For a step the person was asked about, the window has to be the one they were shown too:
@@ -721,6 +785,8 @@ def _again(number: int, careful: bool = False) -> Element:
     element = _seen.get(number)
     if element is None:
         raise Failed(f"There is no control {number} in the last look. Look again.", "changed")
+    if element.ref is None:
+        return _words_again(element, window)
     facts = _all(element.ref)
     if facts.get("AXRole") != element.role:
         raise Failed("That is no longer on the screen. Look again.", "changed")
@@ -733,11 +799,43 @@ def _again(number: int, careful: bool = False) -> Element:
             f"The screen changed: that is now “{name}”, not “{element.name}”. Look again.",
             "changed",
         )
+    if not to_use:
+        return element
     if facts.get("AXEnabled") is False:
         raise Failed(f"“{element.name}” is switched off in the app right now.", "off")
     if facts.get("AXSubrole") == "AXSecureTextField":
         raise Failed("That is a password field. Only the person may fill it in.", "refused")
     return element
+
+
+def _words_again(element: Element, window: Ref | None) -> Element:
+    """Words are pressed by their place, so they have to stand there still."""
+
+    for text, box in _read_words(element.app, window):
+        centre = (box[0] + box[2] / 2, box[1] + box[3] / 2)
+        if text == element.name and max(
+            abs(a - b) for a, b in zip(element.place, centre, strict=True)
+        ) < 12:
+            element.place, element.box = centre, box
+            return element
+    raise Failed(f"“{element.name}” is no longer there. Look again.", "changed")
+
+
+def frame(number: int) -> dict:
+    """Where a control is on the screen now, to point at it."""
+
+    element = _again(number, careful=True, to_use=False)
+    if element.box is not None:
+        return {"frame": list(element.box), "value": None}
+    place, size = get(element.ref, "AXPosition"), get(element.ref, "AXSize")
+    if not place or not size or min(size.w, size.h) < 1:
+        raise Failed(f"“{element.name}” is not in sight. Scroll to it first.", "changed")
+    value = None
+    if element.role in {"AXTextField", "AXTextArea", "AXComboBox"} and (
+        get(element.ref, "AXSubrole") != "AXSecureTextField"
+    ):
+        value = _short(get(element.ref, "AXValue"), 2000, lines=True)
+    return {"frame": [place.x, place.y, size.w, size.h], "value": value}
 
 
 def _can(element: Ref) -> list[str]:
@@ -750,6 +848,9 @@ def _can(element: Ref) -> list[str]:
 
 def press(number: int, careful: bool = False) -> dict:
     element = _again(number, careful)
+    if element.ref is None:
+        _click(element)
+        return {"pressed": element.name, "app": element.app["name"], "clicked": True}
     actions = _can(element.ref)
     if element.role in {"AXRow", "AXCell"} and "AXPress" not in actions:
         if _settable(element.ref, "AXSelected"):
@@ -778,9 +879,10 @@ def _click(element: Element) -> None:
         ["/usr/bin/open", "-b", element.app["id"]], capture_output=True, timeout=10, check=False
     )
     time.sleep(0.25)
-    spot = Point(*element.place)
-    for kind in (5, 1, 2):  # move, down, up
-        event = Ref(_mouse_event(None, kind, spot, 0))
+    now = Ref(_event_now(None))
+    before = _event_at(now.pointer)
+    for kind, spot in (*((kind, Point(*element.place)) for kind in (5, 1, 2)), (5, before)):
+        event = Ref(_mouse_event(None, kind, spot, 0))  # move, down, up, and back again
         _event_post(0, event.pointer)
         time.sleep(0.03)
 
@@ -797,6 +899,9 @@ def type_text(
     """Put text into a field, all at once where the app allows it, else key by key."""
 
     element = _again(number, careful)
+    if element.ref is None:
+        raise Failed("Neo reads this window from a picture and cannot tell its fields apart, so "
+                     "it does not write here. Ask the person to do that part.", "refused")
     before = get(element.ref, "AXValue")
     before = before if isinstance(before, str) else ""
     wanted = before + text if add else text
@@ -1058,7 +1163,7 @@ def _menu_items(ref: Ref) -> dict[str, Ref]:
 
 def scroll(number: int, direction: str = "down") -> dict:
     element = _again(number)
-    if direction == "here" and "AXScrollToVisible" in _can(element.ref):
+    if direction == "here" and element.ref and "AXScrollToVisible" in _can(element.ref):
         _check(_ax_do(element.ref.pointer, _cf("AXScrollToVisible")), "scroll there")
         return {"scrolled": direction, "app": element.app["name"]}
     lines = {"down": -8, "up": 8}.get(direction)
@@ -1142,7 +1247,7 @@ LOOKS_BESIDE = True
 OPERATIONS = {
     "apps": running_apps, "find": find, "open": open_thing, "look": look, "press": press,
     "type": type_text, "key": key, "menu": menu, "scroll": scroll, "picture": picture, "idle": idle,
-    "status": status, "ask": ask,
+    "status": status, "ask": ask, "frame": frame,
 }
 
 

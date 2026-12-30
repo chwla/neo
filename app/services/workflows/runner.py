@@ -183,8 +183,10 @@ def _look(profile: dict, run: Run) -> tuple[str, str | None]:
 def _cannot_use_apps() -> tuple[str, str] | None:
     """Why a step in an app cannot start: "failed", or "wait" when that passes by itself."""
 
+    from app.services.computer import choices
     from app.services.computer import service as computer
     from app.services.computer.client import ComputerError
+    from app.services.external_agents import auto
 
     if reason := computer.unsupported():
         return "failed", reason
@@ -193,6 +195,10 @@ def _cannot_use_apps() -> tuple[str, str] | None:
             "Neo may not use this computer yet. Switch it on in Settings, under Your computer, "
             "then try again."
         )
+    if choices.paused_until():
+        return "wait", "Waiting until your pause for using this computer ends."
+    if why := auto.apps_blocked("auto"):
+        return "failed", why
     try:
         state = computer.COMPUTER.permissions()
         if state.get("locked"):
