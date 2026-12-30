@@ -45,6 +45,8 @@ function ChatBackground({ background, intensity, calm = false }) {
   const hostRef = useRef(null);
   const canvasRef = useRef(null);
   const bloomRef = useRef(null);
+  const engineRef = useRef(null);
+  const calmRef = useRef(calm);
   const [refused, setRefused] = useState(null);
   const effect = effectById(refused && refused === background ? WITHOUT_WEBGL : background);
 
@@ -54,6 +56,7 @@ function ChatBackground({ background, intensity, calm = false }) {
       effect,
       intensity: intensityById(intensity),
       bloom: bloomRef.current,
+      calm: calmRef.current,
       // The render tier (performance.js): Light stills the field, and the loop
       // reports its frame intervals so Auto can tell a device that cannot keep up.
       isLight,
@@ -64,6 +67,7 @@ function ChatBackground({ background, intensity, calm = false }) {
       subscribeResting: subscribeFieldRests,
       onUnsupported: () => setRefused(effect.id),
     });
+    engineRef.current = engine;
     const unsubscribe = subscribeFieldPulse(() => engine.pulse());
     //: The cleanup is the whole contract with StrictMode, which mounts this
     //: twice in development. It also runs on every change of effect or
@@ -72,9 +76,16 @@ function ChatBackground({ background, intensity, calm = false }) {
     //: rather than leaving its loop running against the same canvas.
     return () => {
       unsubscribe();
+      engineRef.current = null;
       engine.destroy();
     };
   }, [effect, intensity]);
+
+  // Not a reason to build the engine again: the scene only steps back.
+  useEffect(() => {
+    calmRef.current = calm;
+    engineRef.current?.setCalm(calm);
+  }, [calm]);
 
   if (!effect) return null;
 

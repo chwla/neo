@@ -53,6 +53,50 @@ export function luminance([r, g, b]) {
   return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
 }
 
+//: The words of a chat stand in the scene itself. How much ink the two kinds of
+//: them are mixed with (steps 2 and 5 of the ramp in index.css, the dimmest a
+//: chat uses), and the contrast each has to keep.
+const WORDS = [[0.906, 7], [0.742, 4.5]];
+//: How much of that room is used. The rest is for what one colour cannot know:
+//: marks lying over each other, and a luminance the shaders only come close to.
+const SPARE = 0.7;
+
+/**
+ * The luminance a scene may reach behind words: the most on a dark ground, the
+ * least on a light one.
+ */
+export function lidFor({ ink, bg, isLight }) {
+  const ground = luminance(bg);
+  const limits = WORDS.map(([share, contrast]) => {
+    const words = luminance(ink.map((channel, i) => channel * share + bg[i] * (1 - share))) + 0.05;
+    return (isLight ? words * contrast : words / contrast) - 0.05;
+  });
+  const lid = isLight ? Math.max(...limits) : Math.min(...limits);
+  return ground + (lid - ground) * SPARE;
+}
+
+/**
+ * The palette for marks that words stand on: every colour keeps its hue and goes
+ * no further from the ground than the lid. `amount` runs from 0, the scene by
+ * itself, to 1. The shaders do the same to each pixel (`lay` in shader.js).
+ */
+export function quieten(palette, amount) {
+  if (!amount) return palette;
+  const ground = luminance(palette.bg);
+  const room = Math.abs(lidFor(palette) - ground);
+  const towards = (colour, share) => colour.map((channel, i) => palette.bg[i] + (channel - palette.bg[i]) * share);
+  const quiet = (colour) => {
+    const far = Math.abs(luminance(colour) - ground);
+    const wanted = (room * far) / (far + room);
+    let [share, step] = [0, 0.5];
+    for (let i = 0; i < 12; i += 1, step /= 2) {
+      if (Math.abs(luminance(towards(colour, share + step)) - ground) <= wanted) share += step;
+    }
+    return towards(colour, 1 - amount + amount * share).map(Math.round);
+  };
+  return { ...palette, accent: quiet(palette.accent), ink: quiet(palette.ink) };
+}
+
 export function rgba([r, g, b], alpha) {
   //: Clamped rather than trusted: intensity is a multiplier, so Vivid can push
   //: an effect's own alpha past 1, and a canvas given 1.4 silently draws

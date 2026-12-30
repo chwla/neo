@@ -155,6 +155,9 @@ export default {
     let colours = colourFamily(palette, 36, -52);
     let light = palette.isLight ? 1 : 0;
     let pulse = 0;
+    //: Stars add up, and in the bulge there are hundreds to a spot. With words in
+    //: front the brightest of them counts instead, so none gets past the lid.
+    const brightest = gl.getExtension("EXT_blend_minmax");
     const settled = (check) => [haze, star, stretch].every((program) => check(program.status()));
 
     function paintHaze(values) {
@@ -218,11 +221,15 @@ export default {
         setUniforms(gl, star, values);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, light ? gl.ONE_MINUS_SRC_ALPHA : gl.ONE);
+        if (colours.uCalm && brightest) gl.blendEquation(brightest.MAX_EXT);
         const at = gl.getAttribLocation(star.program, "aStar");
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
         gl.enableVertexAttribArray(at);
         gl.vertexAttribPointer(at, 4, gl.FLOAT, false, 0, 0);
-        gl.drawArrays(gl.POINTS, 0, count + FAR);
+        //: Without that way of blending only the far ones are left, over the haze.
+        const from = colours.uCalm && !brightest ? count : 0;
+        gl.drawArrays(gl.POINTS, from, count + FAR - from);
+        gl.blendEquation(gl.FUNC_ADD);
         gl.disable(gl.BLEND);
       },
       destroy() {

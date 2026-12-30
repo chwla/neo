@@ -14,7 +14,7 @@
  * the second, each drawing over the last.
  */
 
-import { readPalette } from "./palette.js";
+import { quieten, readPalette } from "./palette.js";
 import { backgroundDpr, createRenderBudget } from "./renderBudget.js";
 
 //: Vite substitutes an object literal for `import.meta.env` when it builds, so
@@ -34,6 +34,11 @@ const DEV = import.meta.env ? import.meta.env.DEV : false;
 //: unclamped 4-second delta teleports every particle off-screen at once and the
 //: field has to repopulate from nothing.
 const MAX_FRAME_MS = 50;
+
+//: How long a scene takes to step back when words come in front of it, and in how
+//: many steps: each one makes what an effect keeps of its colours again.
+const CALM_S = 0.3;
+const CALM_STEPS = 5;
 
 // Allow a little jitter without accidentally halving a nominal 60Hz display.
 const FRAME_SLACK_MS = 1.5;
@@ -178,6 +183,12 @@ export function createEngine(canvas, host, options) {
     typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
 
   let palette = readPalette();
+  //: 0 with the scene by itself, 1 with words in front of it; `calmed` is where it
+  //: is on the way, `calm` the step of that the colours were last made for.
+  let calmTo = options.calm ? 1 : 0;
+  let calmed = calmTo;
+  let calm = calmTo;
+  const colours = () => (shaded ? { ...palette, calm } : quieten(palette, calm));
   let instance = null;
   let width = 0;
   let height = 0;
@@ -359,6 +370,14 @@ export function createEngine(canvas, host, options) {
       resizePending = false;
     }
     const passed = Math.min(since, MAX_FRAME_MS) / 1000;
+    if (calm !== calmTo) {
+      calmed = Math.max(0, Math.min(1, calmed + (calmTo ? passed : -passed) / CALM_S));
+      const step = Math.round(calmed * CALM_STEPS) / CALM_STEPS;
+      if (step !== calm) {
+        calm = step;
+        instance.retint(colours());
+      }
+    }
     restingFor = isResting() ? restingFor + passed : 0;
     if (restingFor > REST_AFTER_S) pace = Math.max(0, pace - passed / SETTLE_S);
     else if (!restingFor) pace = Math.min(1, pace + passed / WAKE_S);
@@ -469,7 +488,7 @@ export function createEngine(canvas, host, options) {
     }
   }
 
-  const build = () => effect.create({ width, height, palette, intensity, gl, dpr: () => dpr });
+  const build = () => effect.create({ width, height, palette: colours(), intensity, gl, dpr: () => dpr });
 
   //: A browser may take a WebGL context back: a driver restarts, a laptop
   //: changes graphics chips. Everything made in it is gone, so the background is
@@ -533,7 +552,7 @@ export function createEngine(canvas, host, options) {
   //: gate, or a profile switch.
   const themeObserver = new MutationObserver(() => {
     palette = readPalette();
-    if (instance) instance.retint(palette);
+    if (instance) instance.retint(colours());
     if (wantsStillness() || atRest()) paintStill();
   });
   themeObserver.observe(document.documentElement, {
@@ -564,6 +583,15 @@ export function createEngine(canvas, host, options) {
     /** Something was sent. A field that is standing still stays still. */
     pulse() {
       if (running) instance?.pulse?.();
+    },
+    /** Whether words stand in front. A field that is standing still is there at once. */
+    setCalm(wanted) {
+      if (calmTo === (wanted ? 1 : 0)) return;
+      calmTo = wanted ? 1 : 0;
+      if (running) return;
+      calm = calmed = calmTo;
+      instance?.retint(colours());
+      if (wantsStillness() || atRest()) paintStill();
     },
     getStats() {
       return { quality: budget.level, fps: budget.fps, dpr, pixels: canvas.width * canvas.height };

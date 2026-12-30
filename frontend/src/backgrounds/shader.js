@@ -11,6 +11,8 @@
  * for the driver to finish compiling.
  */
 
+import { lidFor, luminance } from "./palette.js";
+
 const VERTEX = `
 attribute vec2 aAt;
 void main() { gl_Position = vec4(aAt, 0.0, 1.0); }`;
@@ -21,6 +23,10 @@ void main() { gl_Position = vec4(aAt, 0.0, 1.0); }`;
  * `lay` is the one place that knows about light and dark grounds. On a dark one
  * colour is laid down as light. On Paper there is no light to add to near-white,
  * so the same brightness becomes how much pigment there is instead.
+ *
+ * With words in front (`uCalm`) a pixel goes no further from the ground than
+ * `uLid`, the luminance they still read on. What is faint stays as it is, so the
+ * scene keeps its shapes and only its highlights come down.
  *
  * Either way no channel ends up above the coverage. A canvas holds premultiplied
  * colour, where that is not a colour at all: Chrome and Firefox add it, Safari
@@ -35,6 +41,7 @@ precision mediump float;
 uniform vec2 uSize;
 uniform float uTime, uGain, uDense, uLight, uPulse, uSeed, uPigment;
 uniform vec3 uAccent, uWarm, uCool, uInk, uBg;
+uniform float uCalm, uLid, uGround;
 
 float hash(float n) { return fract(sin(n) * 43758.5453); }
 float hash(vec2 p) {
@@ -71,6 +78,19 @@ float stars(vec2 p, float cells, float size) {
   float shine = step(0.72, h) * (0.35 + 0.65 * hash(id + 5.5));
   return shine * smoothstep(size, 0.0, d) * (0.6 + 0.4 * sin(uTime * (0.4 + h * 1.6) + h * 40.0));
 }
+vec4 behindWords(vec4 colour) {
+  if (uCalm <= 0.0) return colour;
+  vec3 seen = max(colour.rgb + uBg * (1.0 - colour.a), 0.0);
+  float far = abs(dot(pow(seen, vec3(2.2)), vec3(0.2126, 0.7152, 0.0722)) - uGround);
+  float room = abs(uLid - uGround);
+  float share = far < 0.0005 ? 1.0 : room * (1.0 - exp(-far / room)) / far;
+  if (uLight > 0.5) return colour * mix(1.0, share, uCalm);
+  // White light brought down is grey. The more a pixel loses, the more it takes of the accent.
+  float bright = max(colour.r, max(colour.g, colour.b));
+  vec3 tint = uAccent / max(0.001, max(uAccent.r, max(uAccent.g, uAccent.b))) * bright;
+  colour.rgb = mix(colour.rgb, tint, 0.45 * (1.0 - share) * uCalm);
+  return colour * mix(1.0, pow(share, 0.4545), uCalm);
+}
 vec4 lay(vec3 light, float strength) {
   // Half a level of noise, so a slow gradient over near-black does not band.
   float grain = (hash(gl_FragCoord.xy + fract(uTime) * 61.0) - 0.5) / 255.0;
@@ -78,10 +98,10 @@ vec4 lay(vec3 light, float strength) {
   float bright = max(light.r, max(light.g, light.b));
   if (uLight > 0.5) {
     float cover = 0.82 * (1.0 - exp(-bright * strength * 0.9));
-    return vec4(light / max(0.001, bright) * uPigment * cover, cover);
+    return behindWords(vec4(light / max(0.001, bright) * uPigment * cover, cover));
   }
   vec3 glow = clamp(1.0 - exp(-light * strength) + grain, 0.0, 1.0);
-  return vec4(glow, max(glow.r, max(glow.g, glow.b)));
+  return behindWords(vec4(glow, max(glow.r, max(glow.g, glow.b))));
 }
 `;
 
@@ -131,6 +151,9 @@ export function colourFamily(palette, warm = 32, cool = -48) {
     uInk: palette.ink.map((channel) => channel / 255),
     uBg: palette.bg.map((channel) => channel / 255),
     uPigment: 1,
+    uCalm: palette.calm || 0,
+    uLid: lidFor(palette),
+    uGround: luminance(palette.bg),
   };
   if (!palette.isLight) return family;
   const full = (colour) => colour.map((channel) => channel / Math.max(0.001, ...colour));

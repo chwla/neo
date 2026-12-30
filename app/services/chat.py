@@ -21,6 +21,7 @@ from app.core.config import get_settings
 from app.db.session import build_engine
 from app.models import Chat, ChatGeneration, ChatMessage
 from app.repositories.app_store import AppStore
+from app.services import own_lists
 from app.services.agent_core.guidance import agent_run_guidance
 from app.services.calendar.intent import is_social_pleasantry
 from app.services.calendar.service import (
@@ -1406,6 +1407,14 @@ class NeoChatService:
         if gallery is not None:
             search_intent = search_intent.model_copy(update={"route": "gallery"})
         if gallery is None and search_intent.route is None:
+            own = self._own_lists(prompt, persisted_messages, search_intent, timezone, chat_id,
+                                  user_message.id)
+            if own is not None:
+                reply, metadata = own
+                self.store.add_chat_message(chat_id, "assistant", reply, **metadata)
+                self.db.commit()
+                return reply
+        if gallery is None and search_intent.route is None:
             search_intent = self._route_turn(
                 prompt,
                 persisted_messages,
@@ -2096,6 +2105,18 @@ class NeoChatService:
             and not self._pending_image_ids and not computer.unsupported()
             and bool(plain.apps_to_open(prompt)[0])
         )
+        own = None
+        if gallery is None and search_intent.route is None and not an_order:
+            own = self._own_lists(prompt, search_history, search_intent, timezone, chat_id,
+                                  routing_message_id)
+        if own is not None:
+            reply, metadata = own
+            assistant = persist_assistant(reply, **metadata)
+            self.db.commit()
+            self.db.refresh(assistant)
+            yield {"type": "chunk", "content": reply}
+            yield {"type": "done", "message_id": assistant.id, "reply": reply, **metadata}
+            return
         if gallery is None and search_intent.route is None and not an_order:
             yield {"type": "status", "content": "Understanding request"}
             provisional = search_intent
@@ -3848,6 +3869,32 @@ class NeoChatService:
             self._store_search_intent(message_id, routed)
         self.last_search_intent = routed
         return routed
+
+    def _own_lists(
+        self,
+        prompt: str,
+        history: list[ChatMessage],
+        intent: ResolvedSearchIntent,
+        timezone: str | None,
+        chat_id: int,
+        message_id: int | None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """What Neo did with its own tasks, notes or projects, if the message is about them."""
+
+        if self._pending_image_ids or not own_lists.concerns(prompt):
+            return None
+        started = time.perf_counter()
+        answers = (m for m in reversed(history) if m.role == "assistant")
+        done = own_lists.handle(
+            prompt,
+            llm=self.helper_llm,
+            label=from_json(intent.source_label_json),
+            timezone=timezone,
+            last_answer=next((m.content for m in answers if m.response_kind != own_lists.KIND), ""),
+            key=f"chat:{chat_id}:{message_id}" if message_id is not None else None,
+        )
+        self._timings["own_lists_ms"] = int((time.perf_counter() - started) * 1000)
+        return done
 
     def _about_the_calendar(self, prompt: str, intent: ResolvedSearchIntent) -> bool:
         """Whether the calendar is asked first. "Please delete the team lunch" says nothing of

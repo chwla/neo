@@ -37,6 +37,7 @@ import { buildKeymap } from "./keys/keymap.js";
 import { useCommandHandlers, useKeyboardEngine, useScopes } from "./keys/useCommands.js";
 import WorkspaceIcon from "./WorkspaceIcon.jsx";
 import CalendarProposalCard from "./CalendarProposalCard.jsx";
+import OwnListCard from "./OwnListCard.jsx";
 import ReminderToast from "./ReminderToast.jsx";
 import GalleryImages from "./GalleryImages.jsx";
 import ImageLightbox from "./ImageLightbox.jsx";
@@ -1220,6 +1221,7 @@ export function ChatMessage({
   onToggleThinking,
   thinkingOpen,
   onOpenCalendar,
+  onOpenOwn,
   onOpenSettings,
   onOpenGalleryItem,
   onProposalResolved,
@@ -1432,6 +1434,9 @@ export function ChatMessage({
                 onResolved={onProposalResolved}
                 onOpenCalendar={onOpenCalendar}
               />
+            ) : null}
+            {message.metadata?.own_lists?.ids ? (
+              <OwnListCard about={message.metadata.own_lists} onOpen={onOpenOwn} />
             ) : null}
             {message.response_kind === "computer_offer" && onOpenSettings ? (
               <button type="button" className="neo-button primary message-offer" onClick={() => onOpenSettings("computer")}>
@@ -1894,7 +1899,7 @@ const OPENINGS = [
 ];
 
 /**
- * The composer is one solid object lying across the sheet: the message first,
+ * The composer is one solid object in front of the scene: the message first,
  * and under it what the next turn will be on the left, who answers and send on
  * the right.
  */
@@ -5538,6 +5543,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       setShowResearch(false); setShowNotes(false); setShowProjects(false); setShowTasks(false); setShowFiles(false); setShowRepos(false);
       setShowCalendar(true);
     },
+    onOpenOwn: (what, id) => {
+      if (what === "note") { openNotes(); setInitialNoteId(id); }
+      else if (what === "project") { openProjects(); setInitialProjectId(id); updatePermalink(projectPermalink(id)); }
+      else { openTasks(); setInitialTaskId(id); }
+    },
     onProposalResolved: handleProposalResolved,
     onAgentDecide: handleAgentDecide,
     onAgentDeliver: handleAgentDeliver,
@@ -5674,11 +5684,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             the bar was a rule drawn across the field for two labels. The other
             six views keep theirs. */}
         <ChatBackground background={background} intensity={intensity} calm={!showEmptyState} />
-        {/* The sheet a conversation is read on. Not part of the transcript, so its
-            edges stay put while the words move. */}
-        {showEmptyState
-          ? <SceneSwitch background={background} onChange={onBackgroundChange} />
-          : <div className="chat-sheet" aria-hidden="true" />}
+        {showEmptyState && <SceneSwitch background={background} onChange={onBackgroundChange} />}
         <section className="neo-shell" ref={transcriptRef}>
           {showEmptyState && <h1 className="sr-only">Neo</h1>}
 

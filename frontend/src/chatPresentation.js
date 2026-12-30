@@ -225,6 +225,7 @@ export function formatResponseKind(message) {
     calendar_clarification: "Calendar",
     calendar_read: "Calendar",
     computer_offer: "Your computer",
+    own_lists: "Your notes and tasks",
   };
   if (message.response_kind && labels[message.response_kind]) {
     return labels[message.response_kind];

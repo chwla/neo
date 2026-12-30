@@ -90,6 +90,8 @@ void main() {
   vec4 out4 = lay(light, 0.9);
   // The shadow is the one thing here that is darker than the page.
   float dark = shadow * veil * (uLight > 0.5 ? 0.8 : 0.75);
-  gl_FragColor = vec4(out4.rgb + uAccent * uPigment * uLight * 0.45 * dark * (1.0 - out4.a), max(out4.a, dark));
+  out4 = vec4(out4.rgb + uAccent * uPigment * uLight * 0.45 * dark * (1.0 - out4.a), max(out4.a, dark));
+  // On paper the hole itself is the darkest thing there is, and it is not light.
+  gl_FragColor = uLight > 0.5 ? behindWords(out4) : out4;
 }`,
 });

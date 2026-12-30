@@ -209,11 +209,7 @@ class TaskContextService:
             return None
         command = resolve_internal_chat_intent(prompt)
         if command is not None and command.action == "operation":
-            if re.match(r"^\s*(?:please\s+)?create\s+(?:a\s+)?task\b", prompt, re.I):
-                return (
-                    "Open Tasks and choose New Task to review the title, priority, and any "
-                    "linked project before creating it. Chat does not create tasks implicitly."
-                )
+            return None  # "Create a task ...": see ``app.services.own_lists``
         lowered = prompt.lower()
         intent = _task_query_intent(lowered)
         if intent is None:
