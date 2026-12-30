@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.core.paths import path_key
+from app.services.agent_core.tools import computer
 from app.services.agent_core.tools.base import AgentTool
 from app.services.agent_core.types import Grant, PermissionMode
 from app.services.agent_framework.permissions import (
@@ -46,6 +47,8 @@ _OVERLAY: dict[str, dict[PermissionMode, Outcome]] = {
     "command": {"plan": "propose", "normal": "ask", "auto": "allow"},
     "external_write": {"plan": "deny", "normal": "ask", "auto": "ask"},
     "delivery": {"plan": "deny", "normal": "ask", "auto": "ask"},
+    "computer": {"plan": "propose", "normal": "ask", "auto": "allow"},
+    "computer_careful": {"plan": "propose", "normal": "ask", "auto": "ask"},
     "forbidden": {"plan": "deny", "normal": "deny", "auto": "deny"},
 }
 
@@ -70,18 +73,28 @@ PRIVATE_READ_TOOLS: dict[str, tuple[str, ...]] = {
     "update_calendar_event": ("calendar",),
     "delete_calendar_event": ("calendar",),
     "load_skill": ("skill",),
+    # Every step in an app tells what it shows afterwards.
+    **dict.fromkeys(computer.NAMES, ("screen",)),
 }
 
 EGRESS_TOOLS: dict[str, str] = {
-    "web_search": "a search provider",
+    "web_search": "a search service",
     "web_fetch": "a website",
-    "run_command": "a command that can send data over the network",
-    "run_tests": "a test process that can send data over the network",
-    "write_file": "this workspace, which an external agent can read",
-    "edit_file": "this workspace, which an external agent can read",
-    "delete_file": "this workspace, which an external agent can read",
-    "create_checkpoint": "a workspace snapshot that can later be shared",
-    "deliver_changes": "your own repository",
+    "run_command": "a command that can use the internet",
+    "run_tests": "a test that can use the internet",
+    "write_file": "this folder, which a coding app can read",
+    "edit_file": "this folder, which a coding app can read",
+    "delete_file": "this folder, which a coding app can read",
+    "create_checkpoint": "a copy of this folder that can be shared later",
+    "deliver_changes": "your own folder",
+}
+
+#: Why Neo asks, for the person who reads the card: what the step does, not its class.
+_ASKS_BECAUSE = {
+    "workspace_write": "This changes files in the folder you gave Neo.",
+    "command": "This runs a command on your computer.",
+    "external_write": "This changes something in a service you connected.",
+    "delivery": "This puts the changes into your own folder.",
 }
 
 #: Shown when an edit to the user's own folder could not be undone afterwards.
@@ -92,7 +105,9 @@ UNRECOVERABLE_WRITE = (
 # A session-level grant is only ever offered for edits inside the managed copy.
 # Commands, external writes and delivery stay per-call: their arguments carry too
 # much variation for any predicate a user could meaningfully agree to up front.
-_GRANTABLE_RISKS = frozenset({"workspace_write"})
+# An ordinary step in one of the person's apps may be granted for that app; a careful one
+# never is, because each of those is a different message, purchase or deletion.
+_GRANTABLE_RISKS = frozenset({"workspace_write", "computer"})
 
 
 def _escapes_hard_forbidden(relative_path: str) -> bool:
@@ -133,12 +148,13 @@ _SOURCE_NAMES = {
     "gallery": "your gallery",
     "calendar": "your calendar",
     "skill": "an installed skill",
+    "screen": "an app on your screen",
     "chat_private": "this conversation",
     "project": "this project",
     "agent_def": "this agent's instructions",
     "notes": "your notes",
     "files": "your files",
-    LEGACY_CONTEXT_TAG: "earlier context whose source was not recorded",
+    LEGACY_CONTEXT_TAG: "something earlier whose source was not written down",
 }
 
 #: Tools that only change the workspace: nothing leaves the machine when they run.
@@ -195,7 +211,7 @@ class EgressContext:
         """What was read, in words a person recognises -- never the internal tag."""
 
         if self.label.is_unknown():
-            return "data of unrecorded origin"
+            return "something whose source was not written down"
         named = sorted({_SOURCE_NAMES.get(tag, "your private data") for tag in self.label.tags})
         return _join_words(named) or "your private data"
 
@@ -226,10 +242,16 @@ def grant_matches(grant: Grant, tool: AgentTool, arguments: dict[str, Any]) -> b
     permission for arguments the user never saw.
     """
 
-    if grant.tool_name != tool.name:
-        return False
     predicate = grant.predicate or {}
     kind = predicate.get("kind")
+    if kind == "place":
+        # Given for an app, so it covers every ordinary step there and none elsewhere.
+        if tool.place is None or tool.rule is None or tool.rule(arguments).risk != "computer":
+            return False
+        value = str(predicate.get("value") or "")
+        return bool(value) and tool.place(arguments) == value
+    if tool.rule is not None or grant.tool_name != tool.name:
+        return False
     if kind == "any":
         return True
     if kind == "path_prefix":
@@ -266,10 +288,21 @@ class PermissionResolver:
         egress: EgressContext | None = None,
         isolated: bool = True,
         undo_available: bool = True,
+        viewer: str = "",
     ) -> PermissionDecision:
+        """``viewer`` is who gets to see what an app shows, if the model is not here."""
+
         # 1. The denylist that predates modes, and cannot be argued with.
         if tool.name in DANGEROUS_TOOL_NAMES or tool.risk == "forbidden":
             return PermissionDecision("deny", f"'{tool.name}' is not available to agents.")
+
+        # A tool may say that this very call is more, or less, than its calls usually are.
+        risk, why = tool.risk, ""
+        if tool.rule is not None:
+            ruling = tool.rule(arguments)
+            risk, why = ruling.risk, ruling.why
+            if risk == "forbidden":
+                return PermissionDecision("deny", why)
 
         # 2. Input shape guards, reused verbatim from the connector tool layer.
         if not input_is_bounded(arguments):
@@ -310,13 +343,16 @@ class PermissionResolver:
         legacy_workspace_write = (
             egress is not None and egress.legacy_only and tool.name in _WORKSPACE_ONLY_EGRESS
         )
+        carried = ""
+        if egress is not None and egress.restricted and tool.sends_to and risk != "read":
+            carried = tool.sends_to(arguments, frozenset(egress.label.tags))
         if egress is not None and egress.restricted and not legacy_workspace_write and (
-            tool.name in EGRESS_TOOLS or tool.source == "connector"
+            tool.name in EGRESS_TOOLS or tool.source == "connector" or carried
         ):
-            destination = EGRESS_TOOLS.get(tool.name, "a connected service")
+            destination = carried or EGRESS_TOOLS.get(tool.name, "a connected service")
             reason = (
-                f"This run has read {egress.describe()}, and {tool.name} sends data to "
-                f"{destination}, so it needs your approval."
+                f"Neo has read {egress.describe()} for this task, and this sends something "
+                f"to {destination}. That is why it asks first."
             )
             if tool.risk == "command" and not isolated:
                 # The same card is the person's only chance to hear that the command
@@ -325,7 +361,10 @@ class PermissionResolver:
             return PermissionDecision("ask", reason, grantable=False)
 
         # 6. Only now does the mode have a say, and only to narrow.
-        outcome = resolve_outcome(tool.risk, mode)
+        outcome = resolve_outcome(risk, mode)
+        # Auto uses an app unasked because nothing it shows leaves the computer.
+        if risk == "computer" and viewer and outcome == "allow":
+            outcome = "ask"
 
         # 7. Without a sandbox a command runs with the user's whole account, so no
         #    mode runs one unattended: AUTO asks like NORMAL, no grant covers it, and
@@ -343,7 +382,9 @@ class PermissionResolver:
         if unrecoverable_write and outcome == "allow":
             outcome = "ask"
 
-        grantable = outcome == "ask" and tool.risk in _GRANTABLE_RISKS
+        grantable = outcome == "ask" and risk in _GRANTABLE_RISKS
+        if grantable and tool.place is not None:
+            grantable = bool(tool.place(arguments))
 
         if outcome == "ask":
             for grant in grants or []:
@@ -353,15 +394,20 @@ class PermissionResolver:
                     )
 
         reasons = {
-            "allow": f"{tool.risk} is permitted in {mode} mode.",
+            "allow": f"{risk} is permitted in {mode} mode.",
             "ask": (
-                f"{UNRECOVERABLE_WRITE} {tool.risk} requires approval in {mode} mode."
+                UNRECOVERABLE_WRITE
                 if unrecoverable_write
-                else f"{tool.risk} requires approval in {mode} mode."
+                else _ASKS_BECAUSE.get(risk, "Neo asks before it does this.")
             ),
-            "deny": f"{tool.risk} is not permitted in {mode} mode.",
+            "deny": f"{risk} is not permitted in {mode} mode.",
             "propose": "Plan mode proposes changes without making them.",
         }
+        if outcome == "ask" and tool.rule is not None:
+            where = tool.place(arguments) if tool.place else ""
+            reasons["ask"] = why or f"Neo asks before it uses {where or 'one of your apps'}."
+            if viewer and grantable:
+                reasons["ask"] += f" What it shows there goes to {viewer}."
         return PermissionDecision(outcome, reasons[outcome], grantable=grantable)
 
 

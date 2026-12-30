@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from uuid import UUID
 
 from sqlalchemy import or_, select
@@ -15,10 +16,12 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.models.memory import MemoryOwnerBinding, MemoryRecord
 from app.repositories.memory import MemoryRepository, MemoryRepositoryError
+from app.services.memory import shelf
 from app.services.memory.contracts import MemoryLifecycleState, Sensitivity
 from app.services.memory.prompt import (
     STABLE_MEMORY_POLICY,
     RecallPromptOrchestrator,
+    SecureMemoryPromptSerializer,
     repository_usage_recorder,
 )
 from app.services.memory.queries import (
@@ -48,18 +51,24 @@ MAX_ANSWER_PREFERENCE_CHARACTERS = 200
 def answer_preferences(db: Session) -> dict[UUID, str]:
     """The profile's lasting wishes about how Neo answers, oldest first.
 
-    Only these are put to a model as something to follow, and only in chat; all other
-    memories stay untrusted context. What could be more than a wish about style (what Neo may
-    do, a link, code) is left out here too, however it was saved.
+    Those are the wishes Neo learned, and whatever the person put under "How to answer me"
+    themselves; one they put elsewhere is none. Only these are put to a model as something to
+    follow, and only in chat; all other memories stay untrusted context. What could be more
+    than a wish about style (what Neo may do, a link, code) is left out here too, however it
+    was saved.
     """
 
     try:
+        chosen = shelf.filed_under(db, "answers")
         records = db.scalars(
             select(MemoryRecord)
             .where(
                 MemoryRecord.owner_id.in_(select(MemoryOwnerBinding.owner_id)),
                 MemoryRecord.status == MemoryLifecycleState.ACTIVE.value,
-                MemoryRecord.memory_type == MemoryType.PREFERENCE.value,
+                or_(
+                    MemoryRecord.memory_type == MemoryType.PREFERENCE.value,
+                    MemoryRecord.id.in_(chosen),
+                ),
                 MemoryRecord.scope_type == "global",
                 MemoryRecord.sensitivity == Sensitivity.NORMAL.value,
                 or_(
@@ -69,6 +78,8 @@ def answer_preferences(db: Session) -> dict[UUID, str]:
             )
             .order_by(MemoryRecord.created_at.desc(), MemoryRecord.id)
         ).all()
+        records = [one for one in records if one.id in chosen or is_answer_style(one.slot_key)]
+        placed = shelf.places(db, [one.id for one in records])
     except SQLAlchemyError:
         return {}
     found: dict[UUID, str] = {}
@@ -76,7 +87,7 @@ def answer_preferences(db: Session) -> dict[UUID, str]:
         text = " ".join((record.display_text or "").split())
         if (
             len(found) < MAX_ANSWER_PREFERENCES
-            and is_answer_style(record.slot_key)
+            and (placed.get(record.id) or {}).get("category") in (None, "answers")
             and 0 < len(text) <= MAX_ANSWER_PREFERENCE_CHARACTERS
             and not about_power(text)
             and not re.search(r"[<>`{}]", text)
@@ -102,8 +113,12 @@ def build_chat_memory_runtime(
     active_project_id: str | None = None,
     memory_enabled: bool = True,
     incognito: bool = False,
+    reveal: Callable[[MemoryRecord], str | None] | None = None,
 ) -> ChatMemoryRuntime | None:
-    """Build request-owned Phase 5 chat wiring or fail closed without legacy fallback."""
+    """Build request-owned Phase 5 chat wiring or fail closed without legacy fallback.
+
+    ``reveal`` reads sensitive memories (``CanonicalRecallService``); without it none is used.
+    """
     try:
         settings = get_settings()
         flags = MemorySettings.from_settings(settings)
@@ -136,9 +151,11 @@ def build_chat_memory_runtime(
         semantic_threshold=settings.semantic_similarity_threshold,
         vector_candidate_limit=settings.memory_vector_candidate_limit,
         fts_candidate_limit=settings.memory_fts_candidate_limit,
+        reveal=reveal,
     )
     orchestrator = RecallPromptOrchestrator(
         recall,
+        serializer=SecureMemoryPromptSerializer(partial(shelf.here_only, db)),
         usage_recorder=repository_usage_recorder(repository),
     )
 
@@ -157,6 +174,7 @@ def build_chat_memory_runtime(
             maximum_records=flags.recall_max_records,
             maximum_characters=flags.recall_max_chars,
             mode=mode,
+            always_in_mind=True,
             lexical_available=flags.lexical_recall_enabled,
         )
 

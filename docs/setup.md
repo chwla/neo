@@ -22,8 +22,8 @@ Both need a language model. Neo does not ship one; see [Choose a model](#choose-
 
 Platform support: macOS, Linux and Windows all run the same code, including agent undo,
 patch apply, delivery and Git checkpoints. What differs is the sandbox: only a validated macOS
-install has one, so elsewhere Neo's own commands and test runs each need your approval and
-external coding CLIs (Claude Code, Codex, ...) refuse to run. The README's "Supported platforms"
+install has one, so elsewhere Neo's own commands and test runs each need your approval, and only
+the coding CLIs that bring a sandbox (Claude Code, Codex) can run. The README's "Supported platforms"
 table lists every difference.
 
 ---
@@ -116,6 +116,20 @@ The image expects Ollama at `http://host.docker.internal:11434`. Docker Desktop 
 name. On Linux, add `--add-host=host.docker.internal:host-gateway` (with `docker run`) or an
 `extra_hosts` entry (with Compose), or set `OLLAMA_BASE_URL` to an address the container can
 reach.
+
+With Docker Engine on Linux, Ollama has to listen where a container can reach it too: on its own
+it only answers programs outside of containers. Find Docker's address with
+`ip -4 addr show docker0` (usually `172.17.0.1`), run `sudo systemctl edit ollama.service`, and
+add:
+
+```ini
+[Service]
+Environment="OLLAMA_HOST=172.17.0.1:11434"
+```
+
+Then run `sudo systemctl restart ollama`. In a terminal the `ollama` command needs the same
+`OLLAMA_HOST`. Do not use `0.0.0.0`: that opens Ollama to your whole network. If Neo still finds
+no models, a firewall on the computer may be in the way.
 
 ### Plain `docker run`
 
@@ -457,9 +471,26 @@ unavailable and nothing else changes.
 
 ### External coding CLIs
 
-Claude Code, Codex and similar CLIs can run as Agent Mode executors, **only on a validated macOS
-install**. Set `NEO_EXTERNAL_AGENTS_ENABLED=true` and, if needed, `NEO_CLAUDE_CODE_BIN` /
-`NEO_CODEX_BIN`. Set them up from the External agents panel.
+Claude Code, Codex and similar CLIs can do Agent Mode tasks on your own plan. Install the
+program, switch on **Allow external engines** in **Settings > Coding engines**, and connect it
+there: Neo opens the program's own sign-in and checks that it works. Set `NEO_CLAUDE_CODE_BIN` /
+`NEO_CODEX_BIN` if Neo does not find it. Claude Code and Codex use their own sandbox; this has
+been run on macOS, and is a preview on Linux and Windows. Every other CLI needs a validated
+macOS install.
+
+### Using the apps on your computer
+
+Switch on **Settings > Your computer > Let Neo use this computer**. On a Mac, press **Ask my Mac**,
+and switch on **Neo Helper** in the list macOS opens (Privacy & Security >
+Accessibility). Then ask in any chat, for example "make a note with my shopping list".
+
+If the switch is on and Neo still says it is not allowed, remove Neo Helper from that list with
+the minus button and press **Ask my Mac** again: macOS was holding on to an older copy.
+
+Linux and Windows are a preview. On Linux, press **Switch it on** if the page offers it: Neo reads
+apps through the accessibility service of the desktop (AT-SPI). An app that was already open may
+have to be opened again, and under Wayland Neo cannot press keys in other apps. Windows asks for
+nothing more, but it keeps Neo away from programs that run as administrator.
 
 ### Command line
 

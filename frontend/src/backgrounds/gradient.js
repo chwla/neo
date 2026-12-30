@@ -63,7 +63,7 @@ export default {
 
   //: No `bloom`, and it took a measurement to be sure of that. While the lines
   //: were hairlines this field was sparse the way Rain is and needed the
-  //: diffusion buffer to reach the glass at all. Widening them to close the gaps
+  //: diffusion buffer to show at all. Widening them to close the gaps
   //: between neighbours took the coverage past half a percent -- concentrated in
   //: bands rather than scattered, and three or four pixels wide, which is
   //: content an eighteen-pixel blur softens instead of erasing. The ribbons are

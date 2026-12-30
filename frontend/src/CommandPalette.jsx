@@ -135,8 +135,8 @@ export default function CommandPalette({
     </div>
   );
 
-  // Portalled for the same reason every other dialog is: the composer sets
-  // backdrop-filter, which makes it the containing block for anything fixed
-  // inside it.
+  // Portalled for the same reason every other dialog is: the composer is a stack
+  // of its own, and a dialog inside it would lie under the sidebar and the
+  // messages' menus.
   return typeof document === "undefined" ? palette : createPortal(palette, document.body);
 }

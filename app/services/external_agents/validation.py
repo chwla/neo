@@ -31,7 +31,7 @@ from pathlib import Path
 
 from app.core.config import get_settings
 from app.core.paths import remove_tree
-from app.services.external_agents import compat, credentials, detect
+from app.services.external_agents import compat, detect, own_sandbox
 from app.services.external_agents import env as env_module
 from app.services.external_agents.packaging import resolve_package
 from app.services.external_agents.types import ExternalAgentError, InvocationContext
@@ -120,7 +120,9 @@ def validate(executor: str) -> ValidationResult:
     if adapter is None:
         raise ExternalAgentError(f"No adapter for engine '{executor}'.")
 
-    isolation.require_available()
+    own = own_sandbox.supports(executor)
+    if not own:
+        isolation.require_available()
     detect.require_available(executor)
     binary = detect.resolve_binary(executor)
     if not binary:
@@ -150,7 +152,16 @@ def validate(executor: str) -> ValidationResult:
                 cwd=str(repo),
                 resume_id=None,
                 new_session_id=str(uuid.uuid4()),
-                disabled_tools=[],
+                disabled_tools=(
+                    own_sandbox.claude_blocked_tools() if executor == "claude_code" else []
+                ),
+                sandbox_args=(
+                    own_sandbox.claude_arguments(repo, home, read_only=False)
+                    if executor == "claude_code"
+                    else own_sandbox.codex_arguments(read_only=False)
+                    if own
+                    else []
+                ),
                 model=None,
                 effort=None,
                 unsafe=False,
@@ -167,45 +178,41 @@ def validate(executor: str) -> ValidationResult:
                 checks,
             )
 
-        # A per-run HOME, so the engine has somewhere to keep its own state while
-        # the real one stays denied, plus the access-token handoff: the sandbox
-        # denies the keychain, so without this the engine reports itself signed out.
-        try:
-            credential = credentials.for_executor(
-                executor, binary=binary, home=str(home)
-            )
-        except credentials.CredentialUnavailable as exc:
-            raise ExternalAgentError(str(exc)) from exc
-        credentials.write_files(credential)
-        checks["credential_scoped"] = bool(credential.env or credential.files)
-
         reported: list[dict] = []
 
         def on_line(line) -> None:
             if isinstance(line, dict):
                 reported.append(line)
 
-        result = isolation.run(
-            plan.argv,
-            cwd=str(repo),
-            env={
-                **env_module.build_env(
-                    home_env=spec.home_env,
-                    home_dir=str(getattr(settings, spec.home_setting, "") or ""),
-                ),
-                "HOME": str(home),
-                **credential.env,
-            },
-            purpose="engine_validation",
-            profile_id="validation",
-            workspace=str(repo),
-            thread_state=str(home),
-            exec_paths=(package.root,),
-            deny_ports=[int(getattr(settings, "port", 8000) or 8000)],
-            timeout=float(TIMEOUT_SECONDS),
-            stdin_text=plan.stdin_text,
-            on_line=on_line,
+        env = env_module.build_env(
+            home_env=spec.home_env,
+            home_dir=str(getattr(settings, spec.home_setting, "") or ""),
         )
+        if own:
+            result = own_sandbox.run(
+                plan.argv,
+                workspace=repo,
+                env={**env, **own_sandbox.environment(executor)},
+                profile_id="validation",
+                timeout=float(TIMEOUT_SECONDS),
+                stdin_text=plan.stdin_text,
+                on_line=on_line,
+            )
+        else:
+            result = isolation.run(
+                plan.argv,
+                cwd=str(repo),
+                env={**env, "HOME": str(home)},
+                purpose="engine_validation",
+                profile_id="validation",
+                workspace=str(repo),
+                thread_state=str(home),
+                exec_paths=(package.root,),
+                deny_ports=[int(getattr(settings, "port", 8000) or 8000)],
+                timeout=float(TIMEOUT_SECONDS),
+                stdin_text=plan.stdin_text,
+                on_line=on_line,
+            )
         cleanup_allowed = not result.quarantined
         checks["exit_code"] = result.exit_code
         checks["quarantined"] = result.quarantined
@@ -254,7 +261,9 @@ def validate(executor: str) -> ValidationResult:
             executor,
             package_hash=package.content_hash,
             source_path=package.source_path,
-            policy_hash=isolation_policy.policy_version(),
+            policy_hash=(
+                f"own-{own_sandbox.RULES_VERSION}" if own else isolation_policy.policy_version()
+            ),
         )
         compat.save(record)
         _LOG.info("engine_validated executor=%s", executor)

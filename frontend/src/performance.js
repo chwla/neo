@@ -18,8 +18,8 @@
  *     model's tier uses.
  *  3. A coarse prior: four or fewer processor threads.
  *
- * Light means one still frame of the background instead of an animation, no
- * glass blur over it (`[data-render="light"]` in index.css) and no idle
+ * Light means one still frame of the background instead of an animation, nothing
+ * sliding or fading in over it (`[data-render="light"]` in index.css) and no idle
  * download of panels nobody has opened yet. Nothing is hidden or removed.
  */
 

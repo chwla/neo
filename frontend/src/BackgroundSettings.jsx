@@ -100,7 +100,7 @@ export default function BackgroundSettings({
       onIntensityChange(previous.intensity);
       const name =
         BACKGROUNDS.find((entry) => entry.id === previous.background)?.name || previous.background;
-      setError(`Could not save that background. Still using ${name}.`);
+      setError(`Could not save that scene. Still using ${name}.`);
     } finally {
       if (current()) setSaving(false);
     }
@@ -111,12 +111,11 @@ export default function BackgroundSettings({
       {/* No heading: the dialog frame supplies it, and a second one would be
           announced twice by a screen reader. */}
       <p className="appearance-lede">
-        Motion behind the conversation, drawn in the theme&rsquo;s own accent. It sits
-        under the messages and never takes a click, and it holds still if your
-        system asks for reduced motion.
+        The place behind the conversation, in the colours of your theme. It steps back
+        while you read, and holds still if your computer asks for less motion.
       </p>
 
-      <div className="theme-grid bg-grid" role="radiogroup" aria-label="Background">
+      <div className="theme-grid bg-grid" role="radiogroup" aria-label="Scene">
         {BACKGROUNDS.map((entry) => (
           <BackgroundCard
             key={entry.id}
@@ -131,20 +130,22 @@ export default function BackgroundSettings({
         ))}
       </div>
 
-      <div className="bg-intensity" role="radiogroup" aria-label="Background intensity">
-        <span className="bg-intensity-label">Intensity</span>
-        {INTENSITIES.map((entry) => (
-          <button
-            key={entry.id}
-            type="button"
-            role="radio"
-            aria-checked={entry.id === intensity}
-            className={`bg-intensity-option ${entry.id === intensity ? "is-selected" : ""}`.trim()}
-            onClick={() => save({ intensity: entry.id })}
-          >
-            {entry.name}
-          </button>
-        ))}
+      <div className="bg-intensity" role="radiogroup" aria-label="Strength">
+        <span className="bg-intensity-label">Strength</span>
+        <div className="bg-intensity-options">
+          {INTENSITIES.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              role="radio"
+              aria-checked={entry.id === intensity}
+              className={`bg-intensity-option ${entry.id === intensity ? "is-selected" : ""}`.trim()}
+              onClick={() => save({ intensity: entry.id })}
+            >
+              {entry.name}
+            </button>
+          ))}
+        </div>
       </div>
 
       {error ? (
@@ -152,7 +153,7 @@ export default function BackgroundSettings({
       ) : null}
 
       <span className="appearance-saved" role="status">
-        {saving ? "Saving…" : ""}
+        {saving ? "Saving" : ""}
       </span>
     </div>
   );

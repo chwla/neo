@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -60,12 +62,24 @@ from app.services.agent_core.types import (
     status_for_stop_reason,
 )
 from app.services.agent_core.workspace import has_workspace, is_live
+from app.services.computer import plain, small
+from app.services.computer.screen import NO_CHANGE
+from app.services.computer.service import BEHIND, asked_by
 from app.services.disclosure import Label, from_json, join, public, to_json
 from app.services.disclosure.gate import ApprovedCall
 from app.services.isolation import launch
 from app.services.llm import LLMMessage
+from app.services.llm_registry.privacy import model_elsewhere
+from app.services.llm_registry.service import LLMRegistryService
 
 _LOG = logging.getLogger(__name__)
+COMPUTER_OPEN = "computer_open"
+MOST_THE_SAME = 4
+REJECTED = "rejected by user"
+SAID_NO = "You said no, so Neo stopped. What you declined was not done."
+#: How the result of writing starts (``tools/computer``).
+_WROTE = re.compile(r"Wrote “(.+?)” into “(.+?)” in ")
+_NO_APP = re.compile(r"This (?:Mac|computer) has no app called [^\n]+")
 
 
 class Suspended(Exception):
@@ -114,8 +128,11 @@ class AgentLoop:
         adjudicator: CompletionAdjudicator | None = None,
         context_window: int | None = None,
         memory_limited: bool = False,
+        app_llm_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.llm_factory = llm_factory
+        #: The same model without reasoning, for one field of a form after the other.
+        self.app_llm_factory = app_llm_factory
         self.registry = registry or ToolRegistry()
         self.adjudicator = adjudicator or CompletionAdjudicator(llm_factory)
         self.resolver = PermissionResolver()
@@ -147,6 +164,9 @@ class AgentLoop:
 
     def _finish(self, session: AgentSession, reason: str, summary: str) -> AgentSession:
         status = status_for_stop_reason(reason)
+        caution = self._caution(session.id) if status == "completed" else ""
+        if caution:
+            summary = f"{summary}\n\n{caution}"
         store.update_session(
             session.id,
             {
@@ -161,11 +181,26 @@ class AgentLoop:
             "failed": events.RUN_FAILED,
             "cancelled": events.RUN_CANCELLED,
         }[status]
-        self._backfill_anchor(session, summary)
+        self._backfill_anchor(session, summary, caution)
         self._emit(session.id, event, {"stop_reason": reason, "summary": summary})
         return self._session(session.id)
 
-    def _backfill_anchor(self, session: AgentSession, summary: str) -> None:
+    def _caution(self, session_id: str) -> str:
+        """What a person should know about a small model that worked in their apps."""
+
+        try:
+            tools = {row["tool_name"] for row in store.list_tool_calls(session_id)}
+            if not any(name.startswith("computer_") for name in tools):
+                return ""
+            said = store.list_events(session_id, limit=2000)
+            names = [event["model_name"] for event in said if event.get("model_name")]
+            models = LLMRegistryService().list_models()
+            return small.caution(names[-1] if names else "", models, tools)
+        except Exception:  # pragma: no cover - the run is over; it ends without the note
+            _LOG.warning("agent_caution_failed session=%s", session_id)
+            return ""
+
+    def _backfill_anchor(self, session: AgentSession, summary: str, caution: str = "") -> None:
         """Leave a finished run reading like any other reply in the chat.
 
         The anchor row held the turn's place while the run worked; filling it in
@@ -194,6 +229,9 @@ class AgentLoop:
         ]
         cloud = ", ".join(sorted({event["cloud"] for event in said if event.get("cloud")}))
         last = chunks[-1] if chunks else {}
+        answer = (last.get("content") or "").strip()
+        if answer and caution:
+            answer = f"{answer}\n\n{caution}"
         totals = {
             "prompt_tokens": sum(int(item.get("prompt_tokens") or 0) for item in chunks),
             "completion_tokens": sum(int(item.get("completion_tokens") or 0) for item in chunks),
@@ -204,7 +242,7 @@ class AgentLoop:
             store.update_anchor_message(
                 session.anchor_message_id,
                 {
-                    "content": (last.get("content") or "").strip() or summary,
+                    "content": answer or summary,
                     "provider_name": last.get("provider_name"),
                     "model_name": last.get("model_name"),
                     "route_name": last.get("route_name") or "agent",
@@ -273,16 +311,18 @@ class AgentLoop:
             session = self._session(session_id)
             if self._cancelled(session_id):
                 return session
-            finished = self._finish_file_task(session)
+            finished = self._finish_file_task(session) or self._finish_plain_request(session)
             if finished is not None:
                 return finished
 
+            if _was_told_no_twice(session.id):
+                return self._finish(session, "blocked", SAID_NO)
             stop = self._budget_breach(session, deadline)
             if stop:
                 return self._finish(session, "budget_exhausted", stop)
 
             try:
-                turn = self._think(session)
+                turn = self._plain_first_step(session) or self._think(session)
             except ToolProtocolError as exc:
                 return self._finish(
                     session, "failed", f"The model did not produce a usable tool call: {exc}"
@@ -364,12 +404,13 @@ class AgentLoop:
         if time.monotonic() > deadline:
             return f"Stopped after {budgets.max_seconds // 60} minutes without finishing."
         if session.tool_call_count >= budgets.max_tool_calls:
-            return f"Stopped after {budgets.max_tool_calls} tool calls without finishing."
+            return f"Stopped after using tools {budgets.max_tool_calls} times without finishing."
         if session.consecutive_errors >= budgets.max_consecutive_errors:
             return (
-                f"Stopped after {budgets.max_consecutive_errors} consecutive tool failures. "
-                "The agent was not making progress."
+                f"Stopped because {budgets.max_consecutive_errors} steps in a row did not work."
             )
+        if _goes_in_circles(session.id):
+            return "Stopped because Neo did the same step again and again without getting further."
         return None
 
     @staticmethod
@@ -483,6 +524,13 @@ class AgentLoop:
             "role": "user", "content": session.objective,
             "source_label": self._objective_label(session),
         })
+        from app.services.external_agents import auto
+
+        if so_far := auto.taken_over(session.id, has_repo):
+            store.append_message(session.id, {
+                "role": "user", "content": so_far,
+                "source_label": self._egress(session.id).label,
+            })
 
     @staticmethod
     def _objective_label(session: AgentSession) -> Label:
@@ -546,18 +594,24 @@ class AgentLoop:
                 project = None
         return repo, project
 
-    def _think(self, session: AgentSession) -> ModelTurn:
-        messages = _to_llm_messages(store.list_messages(session.id))
-        budget = context_budget(self.context_window, session.budgets.context_fraction)
-        schemas = self.registry.schemas(
+    def _schemas(self, session: AgentSession) -> list[dict]:
+        return self.registry.schemas(
             mode=session.mode,
             has_repo=has_workspace(session.repo_id),
             live=is_live(session.repo_id),
             disabled=frozenset(session.disabled_tools),
             skills=session.skills,
         )
+
+    def _think(self, session: AgentSession) -> ModelTurn:
+        messages = _to_llm_messages(store.list_messages(session.id))
+        llm = self.llm_factory
+        if self.app_llm_factory and _way_is_clear(session.id):
+            llm = self.app_llm_factory
+        budget = context_budget(self.context_window, session.budgets.context_fraction)
+        schemas = self._schemas(session)
         if not self.memory_limited:
-            return request_tool_calls(self.llm_factory(), fit(messages, budget), schemas)
+            return request_tool_calls(llm(), fit(messages, budget), schemas)
         # The window is what memory allows, so the schemas and a minimum reply
         # have to fit beside the transcript, not on top of it.
         tools = schema_tokens(schemas)
@@ -565,7 +619,7 @@ class AgentLoop:
         budget = max(_MIN_TRANSCRIPT_TOKENS, min(budget, self.context_window - reserve))
         fitted = fit(messages, budget)
         ceiling = step_output_tokens(self.context_window, estimate_tokens(fitted) + tools)
-        return request_tool_calls(self.llm_factory(), fitted, schemas, num_predict=ceiling)
+        return request_tool_calls(llm(), fitted, schemas, num_predict=ceiling)
 
     def _warn_if_window_small(self, session_id: str) -> None:
         if not self.memory_limited or self.context_window >= MIN_AGENT_CONTEXT:
@@ -677,6 +731,10 @@ class AgentLoop:
             )
 
     def _run_calls(self, session_id: str, calls: list[ToolCall]) -> None:
+        with asked_by(session_id):
+            self._run_each(session_id, calls)
+
+    def _run_each(self, session_id: str, calls: list[ToolCall]) -> None:
         for call in calls:
             session = self._session(session_id)
             if self._cancelled(session_id):
@@ -730,6 +788,7 @@ class AgentLoop:
                 isolated=launch.sandbox_available(),
                 undo_available=journal.undo_available()
                 or not is_live(session.repo_id),
+                viewer=model_elsewhere("agent") if tool.place is not None else "",
             )
 
             if decision.outcome == "deny":
@@ -836,11 +895,12 @@ class AgentLoop:
     def _execute(
         self, session: AgentSession, call: ToolCall, *, approved: ApprovedCall | None = None
     ) -> ToolResult:
-        return self.registry.execute(
-            call,
-            self._tool_context(session, approved=approved),
-            disabled=frozenset(session.disabled_tools),
-        )
+        with asked_by(session.id):
+            return self.registry.execute(
+                call,
+                self._tool_context(session, approved=approved),
+                disabled=frozenset(session.disabled_tools),
+            )
 
     def _request_approval(self, session: AgentSession, call, tool, decision) -> None:
         approval = store.insert_approval(
@@ -926,6 +986,56 @@ class AgentLoop:
 
     # --- stopping ------------------------------------------------------------
 
+    def _plain_first_step(self, session: AgentSession) -> ModelTurn | None:
+        """Opening an app that the request names needs no model (``computer/plain.py``)."""
+
+        if session.iterations:
+            return None
+        tool, given = COMPUTER_OPEN, "name"
+        first, _ = plain.apps_to_open(session.objective)
+        if not first and (page := plain.page_to_open(session.objective)):
+            tool, given, first = "computer_open_page", "address", [page]
+        if not first and (app := plain.app_to_work_in(session.objective)):
+            first = [app]
+        if not first or tool in session.disabled_tools or not any(
+            schema["function"]["name"] == tool for schema in self._schemas(session)
+        ):
+            return None
+        return ModelTurn(
+            tool_calls=[ToolCall(id=f"plain_{uuid.uuid4().hex[:12]}", name=tool,
+                                 arguments={given: one}) for one in first],
+            source_label=public("builtin:plain_request"),
+        )
+
+    def _finish_plain_request(self, session: AgentSession) -> AgentSession | None:
+        """End a request that was only to open something, once it is open."""
+
+        if session.iterations != 1:
+            return None
+        apps, whole = plain.apps_to_open(session.objective)
+        calls = store.list_tool_calls(session.id) if whole else []
+        if len(calls) != len(apps) or not calls or any(
+            call["tool_name"] != COMPUTER_OPEN or call["status"] != "ok" for call in calls
+        ):
+            return None
+        names = [str(call["arguments"].get("name")) for call in calls]
+        summary = (
+            f"{names[0]} is open." if len(names) == 1
+            else f"{', '.join(names[:-1])} and {names[-1]} are open."
+        )
+        if behind := [name for name, call in zip(names, calls, strict=True)
+                      if BEHIND in str(call["content"])]:
+            summary += (
+                f" This desktop does not let Neo bring {' and '.join(behind)} to the front, so "
+                "look behind your other windows."
+            )
+        store.append_message(session.id, {
+            "role": "assistant", "content": summary,
+            "source_label": public("builtin:plain_request"),
+        })
+        self._emit(session.id, events.CHUNK, {"content": summary})
+        return self._finish(session, "verified_complete", summary)
+
     def _finish_file_task(self, session: AgentSession) -> AgentSession | None:
         """Accept an explicit final file action only after its saved result exists.
 
@@ -966,34 +1076,167 @@ class AgentLoop:
         """Decide what an empty tool-call turn means. ``None`` means keep working."""
 
         session = self._session(session_id)
+        if missing := _app_not_there(session_id):
+            return self._finish(session, "blocked", missing)
+        if (left := _only_in_the_field(session_id)) and not self._was_told(session_id, left):
+            self._tell(session_id, left)
+            return None
         transcript = _to_llm_messages(store.list_messages(session_id))
         self._emit(session_id, events.STATUS, {"content": "Checking whether the task is complete"})
-        verdict = self.adjudicator.adjudicate(session, transcript)
+        in_apps = _steps_in_apps(session_id)
+        verdict = self.adjudicator.adjudicate(
+            session, transcript, **({} if in_apps is None else {"in_apps": in_apps})
+        )
         if self._cancelled(session_id):
             return self._session(session_id)
 
         if verdict.continue_working:
             store.update_session(session_id, {"adjudications": session.adjudications + 1})
-            store.append_message(
+            self._tell(
                 session_id,
-                {
-                    "role": "user",
-                    "content": (
-                        "You are not finished yet. Outstanding:\n"
-                        + "\n".join(f"- {item}" for item in verdict.unmet_criteria)
-                        + "\n\nContinue working. Use tools; do not just reply."
-                    ),
-                    # The outstanding items are the adjudicator's own words, and it
-                    # read this run's transcript to write them. A builtin label
-                    # would launder whatever that held into "text Neo ships", so
-                    # the message carries the run's restriction instead.
-                    "source_label": self._egress(session_id).label,
-                },
+                "You are not finished yet. Outstanding:\n"
+                + "\n".join(f"- {item}" for item in verdict.unmet_criteria)
+                + ("\n\nAlready done, never do these again:\n"
+                   + "\n".join(f"- {step}" for step in in_apps) if in_apps else "")
+                + "\n\nContinue working. Use tools; do not just reply.",
             )
-            self._emit(session_id, events.STATUS, {"content": "Checking remaining work"})
             return None
 
         return self._finish(session, verdict.stop_reason, verdict.summary)
+
+    def _tell(self, session_id: str, what: str) -> None:
+        """What is still to do, for the model."""
+
+        store.append_message(
+            session_id,
+            {
+                "role": "user",
+                "content": what,
+                # The outstanding items are the adjudicator's own words, and it
+                # read this run's transcript to write them. A builtin label
+                # would launder whatever that held into "text Neo ships", so
+                # the message carries the run's restriction instead.
+                "source_label": self._egress(session_id).label,
+            },
+        )
+        self._emit(session_id, events.STATUS, {"content": "Checking remaining work"})
+
+    @staticmethod
+    def _was_told(session_id: str, what: str) -> bool:
+        return any(row["content"] == what for row in store.list_messages(session_id))
+
+
+def _only_in_the_field(session_id: str) -> str:
+    """What to tell a model that ends with something written that nothing took up yet, or "".
+
+    The last of three reminders stood in the field for a new one, and the run said that all three
+    were added. Said once: a text can belong right where it is.
+    """
+
+    for row in reversed(store.list_tool_calls(session_id)):
+        if not row["tool_name"].startswith("computer_") or row["status"] != "ok":
+            continue
+        if row["tool_name"] in {"computer_look", "computer_scroll"}:
+            continue
+        found = _WROTE.match(row["content"] or "")
+        if row["tool_name"] != "computer_type" or found is None or row["arguments"].get("enter"):
+            return ""
+        text, field = found.groups()
+        # A text of several lines stands where it belongs.
+        if not re.search(rf"text field “{re.escape(field)}”[^\n]* = “", row["content"]):
+            return ""
+        return (
+            f"“{text}” only stands in the field “{field}” so far. If it has to be added, saved or "
+            "sent, do that now with the button for it. If it belongs right there, say what you did."
+        )
+    return ""
+
+
+def _goes_in_circles(session_id: str) -> bool:
+    """Whether the last steps all opened or read the very same thing.
+
+    A small model opened one page forty times. Keys, scrolling and presses are left out: doing
+    those again can be the task.
+    """
+
+    last = store.list_tool_calls(session_id)[-MOST_THE_SAME:]
+    return (
+        len(last) == MOST_THE_SAME
+        and last[0]["tool_name"] in {COMPUTER_OPEN, "computer_open_page", "computer_look"}
+        and all(
+            (row["tool_name"], row["arguments"]) == (last[0]["tool_name"], last[0]["arguments"])
+            for row in last
+        )
+    )
+
+
+def _way_is_clear(session_id: str) -> bool:
+    """Whether the last turn's steps in an app all worked, so the next one needs no reasoning.
+
+    Four fifths of the time a task in an app took went into reasoning before each small step.
+    It is still there where it helps: at the start, after a step that failed or changed nothing,
+    after a no, and when the check at the end found something missing.
+    """
+
+    answered = []
+    for row in reversed(store.list_messages(session_id)):
+        if row["role"] != "tool":
+            break
+        answered.append(str(row.get("tool_call_id")))
+    if not answered:
+        return False
+    calls = {row["call_id"]: row for row in store.list_tool_calls(session_id)}
+    return all(
+        calls.get(one, {}).get("status") == "ok"
+        and calls[one]["tool_name"].startswith("computer_")
+        and NO_CHANGE not in str(calls[one]["content"]) for one in answered
+    )
+
+
+def _was_told_no_twice(session_id: str) -> bool:
+    """Whether the person declined two steps in their apps, and nothing was done in between.
+
+    A model that was not allowed to delete a note asked five more times, each time in another way.
+    """
+
+    declined = 0
+    for row in reversed(store.list_tool_calls(session_id)):
+        if row["tool_name"].startswith("computer_") and row["status"] == "denied" and (
+            row["error"] == REJECTED
+        ):
+            declined += 1
+        elif row["status"] == "ok" and row["tool_name"] not in {COMPUTER_OPEN, "computer_look"}:
+            break
+    return declined > 1
+
+
+def _app_not_there(session_id: str) -> str:
+    """Why a run ended that needed an app this computer does not have, or "".
+
+    Sent on to finish the task, a model searched the web for something else until its time was up.
+    """
+
+    rows = store.list_tool_calls(session_id)
+    if not rows or rows[-1]["tool_name"] != COMPUTER_OPEN or rows[-1]["status"] != "error":
+        return ""
+    found = _NO_APP.search(rows[-1]["error"] or "")
+    return found.group() if found else ""
+
+
+def _steps_in_apps(session_id: str) -> list[str] | None:
+    """What a run did in the person's apps, in the words of the results themselves. None when it
+    used none; empty when it only looked."""
+
+    used = [
+        row for row in store.list_tool_calls(session_id)
+        if row["tool_name"].startswith("computer_") and row["status"] == "ok"
+    ]
+    if not used:
+        return None
+    return [
+        str(row["content"] or "").split("\n", 1)[0][:200]
+        for row in used if row["tool_name"] != "computer_look"
+    ][-40:]
 
 
 def resume_after_approval(loop: AgentLoop, session_id: str, approval_id: str) -> AgentSession:
@@ -1022,8 +1265,15 @@ def resume_after_approval(loop: AgentLoop, session_id: str, approval_id: str) ->
                 call_id=call.id,
                 name=call.name,
                 status="denied",
-                content="The user rejected this action. Do not retry it; find another approach.",
-                error="rejected by user",
+                content=(
+                    # Another way to the same end would go around the person's no.
+                    "The user said no to this, so this part of the task is over, in any other way "
+                    "too. If something else is left, do that. If not, end now: say what was done "
+                    "and what was not."
+                    if call.name.startswith("computer_") else
+                    "The user rejected this action. Do not retry it; find another approach."
+                ),
+                error=REJECTED,
             ),
         )
         store.update_session(session_id, {"status": "running"})

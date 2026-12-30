@@ -396,21 +396,24 @@ def render(
     )
     used_sources: list[str] = []
     cited_ids = [e for claim in context.claims for e in claim.evidence_ids]
-    cited_ids += [item.evidence_id for item in context.unverified]
-    for evidence_id in cited_ids:
+    quoted_ids = [item.evidence_id for item in context.unverified]
+    for evidence_id in cited_ids + quoted_ids:
         item = context.evidence_by_id.get(evidence_id)
         if item and item.source_id not in context.citation_numbers:
             context.citation_numbers[item.source_id] = len(context.citation_numbers) + 1
             used_sources.append(item.source_id)
     for source_id in used_sources:
         context.sources_by_id[source_id].used = True
-    metrics.sources_used = len(used_sources)
+    standing = {items[e].source_id for e in cited_ids if e in items}
+    cited_sources = [s for s in used_sources if s in standing]
+    metrics.sources_used = len(cited_sources)
+    metrics.sources_quoted = len(used_sources) - len(cited_sources)
     metrics.independent_domains = len(
-        {context.sources_by_id[s].independence_key for s in used_sources}
+        {context.sources_by_id[s].independence_key for s in cited_sources}
     )
     metrics.primary_sources = sum(
         1
-        for s in used_sources
+        for s in cited_sources
         if (assessment := context.sources_by_id[s].assessment) is not None
         and assessment.provenance == Provenance.A
     )
@@ -529,6 +532,8 @@ def _header(context: ReportContext) -> list[str]:
         f"{context.confidence.value} confidence",
         f"{_count(context.metrics.sources_used, 'source')} cited",
     ]
+    if quoted := context.metrics.sources_quoted:
+        facts.append(f"{quoted} quoted unverified")
     if core:
         facts.append(f"{established} of {_count(core, 'core question')} confirmed")
     return [f"# {_title(context)}", "", f"*{' · '.join(facts)}*"]
@@ -1742,6 +1747,7 @@ def _about(context: ReportContext) -> list[str]:
             f"({metrics.independent_domains} independent, "
             f"{metrics.primary_sources or 'none'} from original records)",
         ]
+        + ([f"{metrics.sources_quoted} quoted unverified"] if metrics.sources_quoted else [])
     )
     stop = _COMPLETION_TEXT[context.completion]
     if context.stop_detail and context.completion in (

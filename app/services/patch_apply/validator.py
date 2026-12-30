@@ -301,6 +301,16 @@ def _enforce_rule_constraints(artifact: dict, targets: list[dict]) -> None:
         raise ValueError("Resolved rules do not allow new files.")
 
 
+def _where_it_lands(repo: dict | None) -> str:
+    """Whose files are changed. The person reads this right before they say yes."""
+
+    if repo is None:
+        return "Neo changes its own copy of the file."
+    if repo.get("access") == repo_store.LIVE:
+        return f"This changes your own folder, {repo['original_path']}."
+    return "Neo changes its copy of the folder, and your own folder stays as it is."
+
+
 def validation_result(artifact_id: str, file_id: str | None = None) -> PatchValidationResult:
     try:
         _artifact, parsed, targets, _legacy, repo = _prepare_components(artifact_id, file_id)
@@ -336,8 +346,8 @@ def validation_result(artifact_id: str, file_id: str | None = None) -> PatchVali
         valid=not errors,
         target_files=statuses,
         warnings=[
-            "Applying is atomic and affects only Neo's managed workspace copy. "
-            "No tests or checkpoints run automatically."
+            f"{_where_it_lands(repo)} Either every file is changed or none is. No tests run by "
+            "themselves."
         ],
         errors=errors,
     )

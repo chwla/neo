@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
-import unicodedata
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
@@ -25,6 +23,8 @@ from app.services.memory.index_contracts import (
 from app.services.memory.indexes import DerivedDocumentBuilder
 from app.services.memory.policy import USAGE_AFFECTS_RANKING
 from app.services.memory.queries import (
+    LONGEST_IN_MIND,
+    MOST_IN_MIND,
     CanonicalMemoryView,
     MemoryQueryContext,
     RecallCandidate,
@@ -38,13 +38,17 @@ from app.services.memory.queries import (
     RecallScoreDiagnostic,
 )
 from app.services.memory.settings import MemorySettings
+from app.services.memory.strangers import BEHIND_THE_BEST
 from app.services.memory.taxonomy import CORE_IDENTITY_SLOT_KEYS, MemoryType
 from app.services.memory.versions import (
     EMBEDDING_IDENTITY_VERSION,
     VECTOR_METADATA_VERSION,
 )
+from app.services.memory.words import lexical_tokens, subject_words, tells_enough
 
 MAX_LEXICAL_CANDIDATES = 500
+#: The cosine that counts as similar before the embedding model's own scale is known.
+_FITS_UNTIL_KNOWN = 0.5
 TOKENIZER_VERSION = "neo.memory.tokenizer.unicode-word.v1"
 
 # Who the user is cannot be found by matching words.  "who am i" shares no token
@@ -55,57 +59,6 @@ TOKENIZER_VERSION = "neo.memory.tokenizer.unicode-word.v1"
 # them.  The set lives in ``taxonomy`` because the correction resolver reads the
 # same list; the import above re-binds the name here, so callers that already
 # read it from this module are unaffected.
-
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
-
-
-def _stem(token: str) -> str:
-    """Fold the common English inflections onto a shared stem.
-
-    Recall matched raw tokens, so "podcasting" did not match a memory that said
-    "podcasts" and a scoped question returned nothing at all.  This is a
-    deliberately small rule set rather than a full stemmer: it only has to make
-    the singular, plural and participle forms of the same word agree, and any
-    word it does not recognise is left exactly as written.
-    """
-
-    # Four-letter words are stemmed: "runs" has to reach "run" for it to agree
-    # with "running".  The guard sat at five, which left every four-letter plural
-    # unstemmed while its participle was folded.
-    if len(token) <= 3 or token.isdigit():
-        return token
-    if token.endswith("ies") and len(token) > 4:
-        return token[:-3] + "y"
-    # An "es" plural, but only after a sibilant -- those are the stems that need
-    # it ("sketches", "boxes", "wishes").  Elsewhere the "e" belongs to the stem
-    # and only the "s" comes off, so "makes" folds to "make" rather than "mak".
-    if token.endswith("es") and token[:-2].endswith(("s", "x", "z", "ch", "sh")):
-        return token[:-2]
-    for suffix in ("ing", "ed", "s"):
-        if token.endswith(suffix) and len(token) - len(suffix) >= 3:
-            return _undouble(token[: -len(suffix)])
-    return token
-
-
-def _undouble(stem: str) -> str:
-    """Drop a consonant doubled only to carry a suffix: "runn" -> "run".
-
-    English doubles a final consonant before ``-ing``/``-ed`` after a short
-    vowel, so stripping the suffix leaves a letter that was never part of the
-    word.  ``s``, ``l``, ``f`` and ``z`` are excluded because they double in the
-    stem itself -- undoubling those would turn "passing" into "pas" and
-    "falling" into "fal", neither of which matches "pass" or "falls".
-    """
-
-    if len(stem) > 3 and stem[-1] == stem[-2] and stem[-1] not in "slfz":
-        return stem[:-1]
-    return stem
-
-
-def lexical_tokens(value: str) -> tuple[str, ...]:
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    return tuple(_stem(token) for token in _TOKEN_RE.findall(normalized))
-
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
@@ -135,8 +88,13 @@ class CanonicalRecallService:
         semantic_threshold: float = 0.55,
         vector_candidate_limit: int = 50,
         fts_candidate_limit: int = 50,
+        reveal: Callable[[MemoryRecord], str | None] | None = None,
     ) -> None:
         self.repository = repository
+        #: Reads a sensitive memory, which is stored encrypted and in no index. Chats and tasks
+        #: have it, research does not. What it finds is marked to stay on this computer
+        #: (``prompt``, ``shelf``).
+        self.reveal = reveal
         self.flags = flags
         self.minimum_scoped_score = (
             flags.recall_min_score if minimum_scoped_score is None else minimum_scoped_score
@@ -194,10 +152,14 @@ class CanonicalRecallService:
         by_id = {record.id: record for record in records}
         by_id.update({record.id: record for record in semantic_records})
         records = list(by_id.values())
+        eligible = len(records)
+        told = self._told(records, context)
+        if context.mode is RecallMode.SCOPED_LEXICAL:
+            records = self._might_fit(query, records, semantic_scores, told)
         source_ids = self.repository.active_source_ids_for_records(
             [record.id for record in records]
         )
-        views, sensitivity_filtered = self._views(records, context, source_ids)
+        views, sensitivity_filtered = self._views(records, context, source_ids, told)
         if context.mode is RecallMode.SCOPED_LEXICAL:
             views = [view for view in views if view.canonical_id not in context.already_shown]
         suppressed_ids, suppressed_slots = self._suppression(context)
@@ -229,12 +191,12 @@ class CanonicalRecallService:
         diagnostic = RecallDiagnostic(
             owner_database_binding="matched",
             recall_mode=context.mode,
-            eligible_candidate_count=len(records),
+            eligible_candidate_count=eligible,
             filtered_inactive_count=inactive_filtered,
             filtered_expired_count=expired_filtered,
             filtered_sensitivity_count=sensitivity_filtered,
             domain_filtered_count=domain_filtered,
-            below_threshold_count=below_threshold,
+            below_threshold_count=below_threshold + eligible - len(records),
             diversity_dropped_count=diversity_dropped,
             budget_dropped_count=budget_dropped,
             suppressed_ids=suppressed,
@@ -425,13 +387,16 @@ class CanonicalRecallService:
                     self.vector_candidate_limit,
                 )
             )
+            knows = getattr(self.vector_index, "fits_from", None)
+            fits_from = knows(query_vector) if knows is not None else None
         except Exception:
             diagnostic["degraded"] = "semantic_unavailable"
             return {}, [], diagnostic
         diagnostic["candidate_count"] = len(hits)
         scores: dict[UUID, float] = {}
         records: list[MemoryRecord] = []
-        for raw_hit in hits:
+        fits_from, closest = _FITS_UNTIL_KNOWN if fits_from is None else fits_from, -1.0
+        for raw_hit in hits:  # the closest one comes first
             try:
                 hit = VectorCandidate.model_validate(raw_hit, from_attributes=True)
             except Exception:
@@ -508,6 +473,9 @@ class CanonicalRecallService:
                     hit.content_hash,
                 )
                 continue
+            closest = max(closest, float(hit.score))
+            if float(hit.score) < max(fits_from, closest - BEHIND_THE_BEST):
+                continue
             normalized = min(self.semantic_cap, max(0.0, (float(hit.score) + 1) / 2))
             if normalized < self.semantic_threshold:
                 continue
@@ -573,23 +541,65 @@ class CanonicalRecallService:
             "project_id": context.active_project_id,
         }
 
+    def _told(
+        self, records: Sequence[MemoryRecord], context: MemoryQueryContext
+    ) -> dict[str, str]:
+        """What the sensitive ones among ``records`` say, where they may be used at all."""
+
+        if self.reveal is None or context.mode is RecallMode.DETERMINISTIC:
+            return {}
+        read = {
+            record.id: self.reveal(record)
+            for record in records
+            if record.sensitivity == Sensitivity.SENSITIVE.value
+        }
+        return {key: said.strip() for key, said in read.items() if said and said.strip()}
+
+    def _might_fit(
+        self,
+        query: RecallQuery,
+        records: Sequence[MemoryRecord],
+        semantic_scores: Mapping[UUID, float],
+        told: Mapping[str, str],
+    ) -> list[MemoryRecord]:
+        """Leave out what shares nothing with the question, before anything costly is done."""
+
+        lexical = self.flags.lexical_recall_enabled and query.context.lexical_available
+        asked = subject_words(query.text) if lexical else frozenset()
+        return [
+            record
+            for record in records
+            if record.sensitivity != Sensitivity.NORMAL.value
+            and record.id not in told  # counted, and never searched
+            or record.slot_key in CORE_IDENTITY_SLOT_KEYS
+            and record.id not in told
+            or record.pinned and query.context.always_in_mind
+            or UUID(record.id) in semantic_scores
+            or asked
+            and not asked.isdisjoint(
+                lexical_tokens(told.get(record.id) or record.display_text or "")
+            )
+        ]
+
     @staticmethod
     def _views(
         records: Sequence[MemoryRecord],
         context: MemoryQueryContext,
         source_ids: dict[str, tuple[str, ...]],
+        told: Mapping[str, str] | None = None,
     ) -> tuple[list[CanonicalMemoryView], int]:
         views: list[CanonicalMemoryView] = []
         filtered = 0
         for record in records:
             sensitivity = Sensitivity(record.sensitivity)
-            if sensitivity is Sensitivity.SENSITIVE:
+            said = (told or {}).get(record.id)
+            if sensitivity is Sensitivity.SENSITIVE and said is None:
                 if not context.explicit_sensitive_lookup:
                     filtered += 1
                     continue
                 display = "[sensitive memory]"
             else:
-                display = (record.display_text or "").strip()
+                display = said or (record.display_text or "").strip()
                 if not display:
                     continue
                 # Kept before Neo refused credentials and standing permissions: never
@@ -640,33 +650,46 @@ class CanonicalRecallService:
         if not views:
             return [], 0, 0
         lexical_enabled = self.flags.lexical_recall_enabled and context.lexical_available
-        query_tokens = lexical_tokens(query.text) if lexical_enabled else ()
+        # Only the words that say what the question is about: "is" and "the" are in every memory.
+        query_tokens = tuple(sorted(subject_words(query.text))) if lexical_enabled else ()
+        asked = frozenset(query_tokens)
         documents = [lexical_tokens(view.display_text) for view in views]
         bm25 = self._bm25(query_tokens, documents)
         candidates: list[RecallCandidate] = []
         domain_filtered = 0
         below = 0
         semantic_scores = semantic_scores or {}
-        for view, lexical in zip(views, bm25, strict=True):
+        for view, document, lexical in zip(views, documents, bm25, strict=True):
             semantic = semantic_scores.get(view.canonical_id, 0)
+            if lexical > 0 and semantic <= 0 and not tells_enough(
+                asked.intersection(document), asked
+            ):
+                lexical = 0.0  # "work" in both is chance
             domain_fit = 1.0
             if context.allowed_domains:
                 domain_fit = 1.0 if view.domain_key in context.allowed_domains else 0.0
             if context.mode is RecallMode.SCOPED_LEXICAL and domain_fit == 0:
                 domain_filtered += 1
                 continue
-            # Freshness, confidence, importance and pinning may rank a relevant
-            # record, but they may never manufacture relevance. A scoped query
-            # with no lexical overlap therefore fails closed even when a record
-            # is recent, important, or pinned.  The one enumerated exception is
-            # a core identity slot, which is who the user is rather than a topic
-            # they mentioned and so cannot be reached by word overlap.
-            core_identity = view.slot_key in CORE_IDENTITY_SLOT_KEYS
+            # Freshness, confidence and importance may rank a relevant record, but
+            # they may never manufacture relevance. A scoped query with no lexical
+            # overlap therefore fails closed even when a record is recent or
+            # important. The two enumerated exceptions are a core identity slot,
+            # which is who the user is rather than a topic they mentioned and so
+            # cannot be reached by word overlap, and what the user told Neo to
+            # always keep in mind.
+            # Something sensitive is no part of who the user is in every answer.
+            always = (
+                view.slot_key in CORE_IDENTITY_SLOT_KEYS
+                and view.sensitivity is Sensitivity.NORMAL
+                or view.pinned
+                and context.always_in_mind
+            )
             if (
                 context.mode is RecallMode.SCOPED_LEXICAL
                 and lexical <= 0
                 and semantic <= 0
-                and not core_identity
+                and not always
             ):
                 below += 1
                 continue
@@ -681,7 +704,7 @@ class CanonicalRecallService:
             if (
                 context.mode is RecallMode.SCOPED_LEXICAL
                 and score.total < self.minimum_scoped_score
-                and not core_identity
+                and not always
             ):
                 below += 1
                 continue
@@ -792,6 +815,16 @@ class CanonicalRecallService:
         diversity_dropped = 0
         budget_dropped = 0
         deferred: list[RecallCandidate] = []
+        in_mind = (
+            [one for one in candidates if one.memory.pinned][:MOST_IN_MIND]
+            if context.always_in_mind and context.mode is RecallMode.SCOPED_LEXICAL
+            else []
+        )
+        most = context.maximum_records + len(in_mind)  # they take no place from what fits
+        if in_mind:
+            first = {one.memory.canonical_id for one in in_mind}
+            others = [one for one in candidates if one.memory.canonical_id not in first]
+            candidates = [*in_mind, *others]
         for candidate in candidates:
             view = candidate.memory
             if view.canonical_id in seen_ids or view.slot_key in seen_slots:
@@ -803,10 +836,9 @@ class CanonicalRecallService:
                 deferred.append(candidate)
                 continue
             cost = len(view.display_text) + 120
-            if (
-                len(selected) >= context.maximum_records
-                or used_chars + cost > context.maximum_characters
-            ):
+            if in_mind and view.canonical_id in first and len(view.display_text) <= LONGEST_IN_MIND:
+                cost = 0
+            if len(selected) >= most or used_chars + cost > context.maximum_characters:
                 budget_dropped += 1
                 continue
             selected.append(candidate)
@@ -818,10 +850,7 @@ class CanonicalRecallService:
         for candidate in deferred:
             view = candidate.memory
             cost = len(view.display_text) + 120
-            if (
-                len(selected) >= context.maximum_records
-                or used_chars + cost > context.maximum_characters
-            ):
+            if len(selected) >= most or used_chars + cost > context.maximum_characters:
                 budget_dropped += 1
                 continue
             if view.slot_key in seen_slots:

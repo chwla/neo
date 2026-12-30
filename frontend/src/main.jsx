@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 
 import App from "./App.jsx";
+import "./fonts/fonts.css";
 import "./index.css";
 import { NOTIFICATIONS_WORKER } from "./systemNotification.js";
 

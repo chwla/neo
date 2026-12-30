@@ -1,0 +1,89 @@
+/* Workflows (.wf). Loaded with that page, not with the app. Fields, buttons and menus are
+   the app's own; what is here is how the page lays them out. Nothing blurs or loops. */
+
+.wf-inner { width: 100%; max-width: 720px; margin: 0 auto; padding: 24px 0 48px; }
+.wf h1 { margin: 0; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); }
+.wf-lead { margin: 6px 0 0; max-width: 62ch; color: var(--neo-fg-6); font-size: 14px; line-height: 1.6; }
+.wf-notice, .wf-problem { margin: 12px 0 0; color: var(--neo-danger-text); font-size: 13px; line-height: 1.5; }
+.wf-notice:empty, .wf-problem:empty { margin: 0; }
+.wf-quiet { margin-top: 28px; color: var(--neo-fg-9); font-size: 14px; }
+.wf-note { margin: 12px 0 0; border-radius: 6px; background: var(--neo-lift-a06); padding: 10px 14px; color: var(--neo-fg-3); font-size: 14px; line-height: 1.55; }
+.wf-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.wf textarea, .wf input:not([type="radio"]), .wf select { min-width: 0; min-height: 34px; padding: 7px 12px; font-size: 14px; line-height: 1.5; }
+.wf select { padding-right: 34px; }
+.wf textarea { display: block; width: 100%; resize: vertical; }
+
+/* -- saying what is wanted: the message box again, standing on this page --------------- */
+.wf-describe { display: grid; gap: 10px; margin-top: 24px; border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 18px 20px 16px; }
+.wf .wf-describe > textarea::placeholder { color: var(--neo-fg-8); }
+.wf-describe:focus-within { border-color: var(--neo-fg-9); }
+.wf-describe > label { color: var(--neo-fg-1); font-size: 14px; font-weight: 600; }
+.wf .wf-describe > textarea { min-height: 76px; border: 0; background: transparent; padding: 0; outline: 0; color: var(--neo-fg-1); font-size: 16px; line-height: 1.55; resize: none; }
+.wf-examples { display: grid; margin: 4px -10px -6px; border-top: 1px solid var(--neo-line-bright); padding-top: 8px; }
+.wf-examples button { min-height: 34px; border: 0; border-radius: 6px; background: transparent; padding: 7px 10px; color: var(--neo-fg-6); font-size: 14px; line-height: 1.45; text-align: left; }
+.wf-examples button:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+
+/* -- the saved ones and their runs ----------------------------------------------------- */
+.wf-list { margin: 32px 0 0; padding: 0; list-style: none; }
+.wf-saved { border-top: 1px solid var(--neo-line-bright); padding: 18px 0; }
+.wf-saved-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.wf-saved h3 { margin: 0; color: var(--neo-fg-1); font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.wf-saved-top p { margin: 2px 0 0; color: var(--neo-fg-9); font-size: 13px; }
+.wf-saved-top .wf-buttons { flex: none; }
+.wf-ask { margin-top: 14px; border: 1px solid var(--neo-danger-line); border-radius: 10px; padding: 14px 16px; }
+.wf-ask p { margin: 0 0 12px; color: var(--neo-fg-3); font-size: 14px; }
+.wf-run { margin-top: 14px; }
+.wf-run-says { margin: 8px 0 12px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.wf-run-waiting .wf-run-says { color: var(--neo-warn-text); }
+.wf-run-failed .wf-run-says { color: var(--neo-danger-text); }
+.wf-track { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.wf-track li { display: flex; align-items: baseline; gap: 12px; color: var(--neo-fg-6); font-size: 14px; line-height: 1.5; }
+.wf-track li span { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.wf-track i, .wf-number { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid var(--neo-control); border-radius: 50%; color: var(--neo-fg-9); font-size: 12px; font-style: normal; font-variant-numeric: tabular-nums; }
+.wf-track-done i { border-color: var(--neo-success); color: var(--neo-success); }
+.wf-track li:is(.wf-track-now, .wf-track-waiting) { color: var(--neo-fg-1); }
+.wf-track-now i { border-color: var(--neo-accent); background: var(--neo-accent); color: var(--neo-on-accent); }
+.wf-track-waiting i { border-color: var(--neo-warn); color: var(--neo-warn-text); }
+.wf-track-failed i { border-color: var(--neo-danger); color: var(--neo-danger-text); }
+
+.wf-answer { max-height: 320px; margin: 0 0 14px; overflow-y: auto; border: 1px solid var(--neo-line-bright); border-radius: 6px; background: var(--neo-well); padding: 14px 16px; overflow-wrap: anywhere; }
+.wf-run details { margin: 0 0 12px; }
+.wf-run summary { width: fit-content; padding: 4px 0; color: var(--neo-fg-3); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.wf-run summary:hover { color: var(--neo-fg-1); }
+.wf-run details .wf-answer { margin: 8px 0 0; }
+
+/* -- the steps, being written ------------------------------------------------------------ */
+.wf-editor { margin-top: 24px; }
+.wf-editor h2 { margin: 0; color: var(--neo-fg-1); font: 600 18px var(--neo-font-display); outline: none; }
+.wf-name { display: grid; gap: 6px; margin-top: 18px; color: var(--neo-fg-6); font-size: 13px; font-weight: 500; }
+.wf-edit-steps { display: grid; margin: 22px 0 0; padding: 0; list-style: none; }
+.wf-edit-step { position: relative; display: flex; gap: 14px; padding-bottom: 22px; }
+.wf-number { position: relative; margin-top: 6px; background: var(--neo-bg); }
+/* The steps are one thing after another, so a line runs through them. */
+.wf-edit-step:not(:last-child)::before { content: ""; position: absolute; top: 28px; bottom: -6px; left: 11px; width: 1px; background: var(--neo-line-bright); }
+.wf-edit-main { flex: 1; min-width: 0; display: grid; gap: 8px; }
+.wf-edit-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.wf-edit-tools { display: flex; gap: 2px; }
+.wf-edit-tools button { width: 32px; height: 32px; border: 0; border-radius: 6px; background: transparent; color: var(--neo-fg-9); font-size: 14px; }
+.wf-edit-tools button:hover:not(:disabled) { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.wf-add { min-height: 32px; margin-left: 28px; border: 0; border-radius: 6px; background: transparent; padding: 0 8px; color: var(--neo-fg-3); font-size: 13px; font-weight: 500; }
+.wf-add:hover:not(:disabled) { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.wf-when { display: grid; gap: 12px; margin: 28px 0 24px; border: 0; border-top: 1px solid var(--neo-line-bright); padding: 14px 0 0; color: var(--neo-fg-3); font-size: 14px; }
+.wf-when legend { float: left; margin-bottom: 10px; padding: 0; color: var(--neo-fg-1); font-weight: 600; }
+.wf-when > label { display: flex; clear: both; align-items: center; gap: 10px; }
+.wf-clock { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding-left: 26px; }
+.wf-clock p { flex-basis: 100%; margin: 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.wf-days { display: flex; flex-wrap: wrap; gap: 4px; }
+.wf-days button { width: 40px; height: 34px; border: 1px solid var(--neo-control); border-radius: 6px; background: transparent; color: var(--neo-fg-9); font-size: 13px; }
+.wf-days button:hover { color: var(--neo-fg-1); }
+.wf-days button[aria-pressed="true"] { border-color: var(--neo-fg-3); background: var(--neo-fg-3); color: var(--neo-bg); font-weight: 600; }
+
+@media (max-width: 640px) {
+  .ws-panel.wf { padding: 4px 16px 40px; }
+  .wf-saved-top { flex-direction: column; align-items: flex-start; gap: 12px; }
+  .wf textarea, .wf input:not([type="radio"]), .wf select { font-size: 16px; }
+  .wf .neo-button, .wf-add, .wf-examples button, .wf-edit-tools button, .wf-days button { min-height: 44px; }
+  .wf-edit-tools button { width: 44px; }
+  .wf-clock { padding-left: 0; }
+}

@@ -106,9 +106,10 @@ class Chat(TimestampMixin, Base):
     #: ``server_default`` matters here, not just ``default``: agent_core writes
     #: chat rows through its own raw-sqlite3 INSERT (``create_chat_for_session``)
     #: that never goes through the ORM, so the NOT NULL fallback has to live in
-    #: the column's own DDL rather than in Python-side insert defaults.
+    #: the column's own DDL rather than in Python-side insert defaults. Unquoted,
+    #: as with ``external_models``.
     disabled_tools: Mapped[list[str]] = mapped_column(
-        JSON, nullable=False, default=list, server_default="'[]'"
+        JSON, nullable=False, default=list, server_default="[]"
     )
 
     #: Per-skill decisions for this chat, ``{slug: bool}``. A slug absent here
@@ -120,7 +121,7 @@ class Chat(TimestampMixin, Base):
     #: raw-sqlite3 INSERT in ``agent_core.store.create_chat_for_session`` never
     #: goes through the ORM, so the NOT NULL fallback has to be in the DDL.
     skill_overrides: Mapped[dict[str, bool]] = mapped_column(
-        JSON, nullable=False, default=dict, server_default="'{}'"
+        JSON, nullable=False, default=dict, server_default="{}"
     )
 
     project = relationship("Project", back_populates="chats")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from functools import partial
@@ -13,6 +14,8 @@ import requests
 from app.core.config import get_settings
 from app.db.memory_migrations import upgrade_memory
 from app.db.session import build_engine
+from app.models.memory import MemoryRecord
+from app.services.agent_core.types import EXTERNAL_EXECUTORS
 from app.services.llm_registry.engines import engine_traits
 from app.services.memory import keyring as memory_keyring
 from app.services.memory.adapters import (
@@ -20,8 +23,11 @@ from app.services.memory.adapters import (
     GenericMemoryAdapter,
     MemoryAdapterContext,
 )
+from app.services.memory.chat_model_extraction import online_reader
+from app.services.memory.coding_app_extraction import coding_app_reader
 from app.services.memory.contracts import ActorKind, EvidenceSpan, SourceKind
 from app.services.memory.coordinator import MemoryExecutionContext, MemoryMutationCoordinator
+from app.services.memory.crypto import EncryptedValue
 from app.services.memory.extraction import (
     ExtractionModelProvider,
     OllamaCapabilities,
@@ -372,6 +378,35 @@ def memory_crypto_for_profile(profile: dict) -> KeyringMemoryCrypto:
     return KeyringMemoryCrypto(ring=ring)
 
 
+def sensitive_reader(profile: dict) -> Callable[[MemoryRecord], str | None]:
+    """Reads one sensitive memory for an answer on this computer; None if it cannot be read.
+
+    The key is fetched for the first one, so nobody without such a memory waits for it.
+    """
+
+    crypto: KeyringMemoryCrypto | None = None
+
+    def read(record: MemoryRecord) -> str | None:
+        nonlocal crypto
+        try:
+            crypto = crypto or memory_crypto_for_profile(profile)
+            return crypto.decrypt(
+                EncryptedValue(
+                    ciphertext=record.encrypted_display_payload,
+                    algorithm=record.encryption_algorithm,
+                    key_version=record.encryption_key_version,
+                    nonce=record.display_nonce,
+                    associated_data=record.encryption_aad,
+                ),
+                associated_data=record.encryption_aad,
+            ).decode()
+        except Exception:  # noqa: BLE001 - the answer goes on without it
+            _EXTRACTION_LOG.warning("sensitive_memory_unreadable")
+            return None
+
+    return read
+
+
 def _capabilities_before_negotiation(
     settings: MemorySettings, mode: OllamaRequestMode
 ) -> OllamaCapabilities | None:
@@ -395,7 +430,35 @@ def _capabilities_before_negotiation(
     )
 
 
-def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider:
+def reads_elsewhere(asked: str | None) -> bool:
+    """Whether a message would now be read by an AI that is not on this computer."""
+
+    app = get_settings()
+    if native_extraction_model(app) is not None:
+        return False
+    settings = with_chat_model(MemorySettings.from_settings(app))
+    return online_reader(asked, settings) is not None or (
+        coding_app_reader(asked, settings) is not None
+    )
+
+
+def who_was_asked(asked: str | None) -> str:
+    """Which AI saw a message: the coding app, or the model its route leads to now."""
+
+    if not asked or asked in EXTERNAL_EXECUTORS:
+        return asked or ""
+    from app.services.provider_runtime.router import select
+
+    try:
+        chosen = select("chat", asked)
+        return f"{chosen['provider_id']}/{chosen['model_id']}"
+    except Exception:  # noqa: BLE001 - no usable route: then nobody online reads it either
+        return ""
+
+
+def _build_extraction_model(
+    settings: MemorySettings, asked: str | None = None
+) -> ExtractionModelProvider:
     native = native_extraction_model(get_settings())
     if native is not None:
         return NativeExtractionProvider(
@@ -404,6 +467,12 @@ def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider
             response_timeout_seconds=settings.extraction_response_timeout_seconds,
         )
     settings = with_chat_model(settings)
+    online = online_reader(asked, settings)
+    if online is not None:
+        return online
+    coding_app = coding_app_reader(asked, settings)
+    if coding_app is not None:
+        return coding_app
     request_mode, capabilities = _resolve_ollama_request_mode(settings)
     if capabilities is None and engine_traits(settings.extraction_provider).load_per_request:
         capabilities = _capabilities_before_negotiation(settings, request_mode)
@@ -419,7 +488,10 @@ def _build_extraction_model(settings: MemorySettings) -> ExtractionModelProvider
     )
 
 
-def build_memory_runtime(profile: dict) -> MemoryRuntime:
+def build_memory_runtime(profile: dict, *, asked: str | None = None) -> MemoryRuntime:
+    """``asked`` is the route whose model has seen the message: the only online model that may
+    read it for memories, when no model on this computer can."""
+
     profile_id = str(profile["id"])
     guest = bool(profile.get("is_guest"))
     settings = MemorySettings.from_settings(get_settings())
@@ -442,7 +514,7 @@ def build_memory_runtime(profile: dict) -> MemoryRuntime:
         # Negotiation can load another Ollama model. Start it only when
         # extraction needs a model, after its policy and deterministic checks.
         model_factory=(
-            partial(_build_extraction_model, settings)
+            partial(_build_extraction_model, settings, asked)
             if settings.extraction_enabled and settings.live_extraction_model_enabled
             else None
         ),

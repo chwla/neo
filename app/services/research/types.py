@@ -1096,7 +1096,10 @@ class ResearchTrace(BaseModel):
 class ResearchMetrics(BaseModel):
     searches_run: int = 0
     sources_reviewed: int = 0
+    #: Sources a finding stands on. One that is only quoted, with nothing checked against it,
+    #: is in the reference list too and is counted apart.
     sources_used: int = 0
+    sources_quoted: int = 0
     independent_domains: int = 0
     primary_sources: int = 0
     evidence_accepted: int = 0

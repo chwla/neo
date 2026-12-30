@@ -1,0 +1,147 @@
+/* Files, Projects and Repositories (.ws): a list, and beside it the one that is open. Loaded
+   with those pages, not with the app. Buttons and fields are the app's own. */
+
+.ws { display: grid; grid-template-columns: 320px minmax(0, 1fr); width: 100%; height: 100vh; height: 100dvh; min-width: 0; flex: 1; overflow: hidden; background: var(--neo-bg); }
+
+/* -- the list -------------------------------------------------------------------------------- */
+.ws-rail { display: flex; min-width: 0; flex-direction: column; overflow: hidden; border-right: 1px solid var(--neo-line-bright); }
+.ws-rail-head { display: grid; gap: 12px; padding: 20px 16px 0; }
+.ws-rail-top { display: flex; min-height: 34px; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-rail-title { margin: 0; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); }
+.ws-filters { display: grid; gap: 8px; padding: 12px 16px 8px; }
+.ws-search { position: relative; display: flex; align-items: center; }
+.ws-search .ws-icon { position: absolute; left: 11px; color: var(--neo-fg-9); pointer-events: none; }
+.ws-search input { width: 100%; min-height: 34px; padding: 6px 34px; font-size: 13px; }
+.ws-search-clear { position: absolute; right: 1px; display: grid; width: 32px; height: 32px; place-items: center; border: 0; border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-9); transition: background .12s ease, color .12s ease; }
+.ws-search-clear .ws-icon { position: static; }
+.ws-search-clear:hover { color: var(--neo-fg-1); transition-duration: 0s; }
+.ws-filter-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.ws-filter-row select { min-width: 0; min-height: 34px; flex: 1 1 110px; padding: 5px 12px; font-size: 13px; }
+.ws-filter-row [aria-pressed="true"] { background: var(--neo-lift-a10); color: var(--neo-fg-1); transition-duration: 0s; }
+.ws-count { margin: 0; padding: 4px 18px 6px; color: var(--neo-fg-9); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.ws-list { display: grid; align-content: start; gap: 1px; overflow-y: auto; padding: 0 8px 24px; }
+.ws-row { display: grid; width: 100%; gap: 3px; border: 0; border-radius: 6px; background: transparent; padding: 10px; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; text-align: left; text-decoration: none; transition: background .12s ease, color .12s ease; }
+.ws-row:hover { background: var(--neo-lift-a04); transition-duration: 0s; }
+.ws-row.active { background: var(--neo-lift-a10); transition-duration: 0s; }
+.ws-row-head { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
+.ws-row-pin { width: 12px; height: 12px; align-self: center; color: var(--neo-fg-9); }
+.ws-row-title { overflow: hidden; flex: 1; color: var(--neo-fg-2); font-size: 14px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.ws-row.active .ws-row-title { color: var(--neo-fg-1); }
+/* On the tone of the chosen row the quiet words need a step more. */
+.ws-row.active :is(.ws-facts, .ws-row-time, .ws-row-excerpt, .ws-row-pin) { color: var(--neo-fg-6); }
+.ws-row-time { flex: none; font-size: 12px; }
+.ws-row-excerpt { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.ws-list-empty { padding: 20px 10px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.55; }
+.ws-list-empty p { margin: 0 0 6px; }
+
+/* Small facts side by side: what sets them apart is the space between them. */
+.ws-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; margin: 0; color: var(--neo-fg-9); font-size: 12px; line-height: 1.6; }
+.ws-facts .warn { color: var(--neo-warn-text); }
+.ws-link { border: 0; background: transparent; padding: 4px 0; color: var(--neo-fg-3); font: 13px var(--neo-font-text); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.ws-link:hover { color: var(--neo-fg-1); text-decoration-color: currentColor; }
+
+/* -- the open one ------------------------------------------------------------------------------ */
+.ws-main { display: flex; min-width: 0; flex-direction: column; overflow: hidden; }
+.ws-blank { display: grid; height: 100%; align-content: center; justify-items: center; gap: 8px; padding: 24px; text-align: center; }
+.ws-blank h2 { margin: 0; color: var(--neo-fg-1); font: 600 18px/1.3 var(--neo-font-display); }
+.ws-blank p { margin: 0; max-width: 46ch; color: var(--neo-fg-6); font-size: 14px; line-height: 1.6; }
+.ws-blank .neo-button { margin-top: 10px; }
+
+.ws-toolbar { display: flex; min-height: 60px; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 10px 32px 0; }
+.ws-toolbar-state { display: flex; min-width: 0; flex: 1 1 260px; flex-wrap: wrap; align-items: baseline; gap: 0 14px; color: var(--neo-fg-9); font-size: 13px; }
+.ws-toolbar-title { overflow: hidden; max-width: 100%; color: var(--neo-fg-1); font: 600 18px/1.5 var(--neo-font-display); text-overflow: ellipsis; white-space: nowrap; }
+.ws-dot { display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--neo-control); }
+.ws-dot.dirty { background: var(--neo-warn); box-shadow: none; }
+.ws-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-right: -10px; }
+.ws-toolbar-actions .neo-button { margin: 0 10px 0 6px; }
+/* The quiet button: no edge until it is pointed at. */
+.ws-action { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 8px; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-6); font: 500 13px var(--neo-font-text); text-decoration: none; white-space: nowrap; transition: background .12s ease, color .12s ease; }
+.ws-action:hover:not(:disabled) { background: var(--neo-lift-a08); color: var(--neo-fg-1); transition-duration: 0s; }
+.ws-action.danger:hover:not(:disabled) { background: var(--neo-danger-a12); color: var(--neo-danger-bright); transition-duration: 0s; }
+
+.ws-tabs { display: flex; flex-wrap: wrap; gap: 0 20px; border-bottom: 1px solid var(--neo-line-bright); padding: 0 32px; }
+.ws-tab { display: flex; min-height: 40px; align-items: center; gap: 6px; border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 0; color: var(--neo-fg-9); font: 500 13px var(--neo-font-text); transition: background .12s ease, color .12s ease; }
+.ws-tab:hover { color: var(--neo-fg-1); transition-duration: 0s; }
+.ws-tab.on { border-bottom-color: var(--neo-fg-2); color: var(--neo-fg-1); transition-duration: 0s; }
+.ws-tab-count { color: var(--neo-fg-9); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.ws-stage { min-height: 0; flex: 1; overflow-y: auto; }
+.ws-doc { max-width: 784px; padding: 24px 32px 48px; }
+.ws-doc.wide { max-width: 1024px; }
+.ws .ws-doc .ws-title-input { width: 100%; margin-bottom: 16px; border: 0; border-radius: 0; background: transparent; padding: 0; color: var(--neo-fg-1); font: 600 22px/1.4 var(--neo-font-display); }
+.ws-textarea { width: 100%; min-height: 120px; margin-bottom: 16px; padding: 10px 12px; font-size: 14px; line-height: 1.6; resize: vertical; }
+.ws-field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.ws-field { display: grid; gap: 5px; color: var(--neo-fg-9); font-size: 13px; font-weight: 500; }
+.ws-field :is(select, input) { width: 100%; min-height: 34px; padding: 6px 12px; font-size: 13px; font-weight: 400; }
+
+.ws-section { margin-bottom: 28px; }
+.ws-section-head { display: flex; min-height: 34px; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.ws-section-title { margin: 0; color: var(--neo-fg-1); font: 600 14px/1.5 var(--neo-font-text); }
+.ws-empty-line, .ws-help { margin: 0 0 12px; max-width: 66ch; color: var(--neo-fg-6); font-size: 14px; line-height: 1.6; }
+.ws-pre { overflow: auto; margin: 0; border-radius: 6px; background: var(--neo-panel); padding: 16px 20px; color: var(--neo-fg-3); font: 13px/1.65 var(--neo-font-data); overflow-wrap: anywhere; white-space: pre-wrap; }
+.ws-origin { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; margin: 0; color: var(--neo-fg-3); font-size: 13px; }
+.ws-origin dt { color: var(--neo-fg-9); }
+.ws-origin dd { margin: 0; overflow-wrap: anywhere; }
+
+.ws-tiles { display: grid; border-top: 1px solid var(--neo-line-bright); }
+.ws-tile { display: flex; width: 100%; min-height: 48px; align-items: center; gap: 14px; border: 0; border-bottom: 1px solid var(--neo-line-bright); background: transparent; padding: 6px 0; color: var(--neo-fg-9); font-size: 13px; text-align: left; }
+.ws-tile strong { overflow: hidden; flex: 1; color: var(--neo-fg-2); font-size: 14px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+button.ws-tile:hover strong { color: var(--neo-fg-1); }
+.ws-tile :is(span, small) { flex: none; font-size: 12px; }
+.ws-tile .danger { color: var(--neo-danger-text); }
+.ws-tile .warn { color: var(--neo-warn-text); }
+.ws-tile .ws-tile-actions { display: flex; }
+.ws-attach { display: flex; gap: 8px; margin-top: 16px; }
+.ws-attach select { min-width: 0; max-width: 360px; min-height: 34px; flex: 1; padding: 5px 12px; font-size: 13px; }
+
+.ws-tile code { overflow: hidden; min-width: 0; color: var(--neo-fg-9); font: 12px var(--neo-font-data); text-overflow: ellipsis; white-space: nowrap; }
+.ws-tile .good { color: var(--neo-success); }
+.ws-output { max-height: 420px; margin: 10px 0 14px; }
+.ws-kinds { display: flex; flex-wrap: wrap; gap: 2px; margin: 12px 0 10px -10px; }
+.ws-kinds [aria-pressed="true"] { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+.ws-kinds + .ws-search { margin-bottom: 12px; }
+.ws-find { display: flex; gap: 8px; margin-bottom: 12px; }
+.ws-find :is(input, select) { min-width: 0; min-height: 34px; flex: 1; padding: 6px 12px; font-size: 13px; }
+.ws-none { margin-top: 10px; }
+.ws-more { margin-top: 14px; }
+.ws-more summary { width: max-content; min-height: 34px; padding: 7px 0; color: var(--neo-fg-6); font-size: 13px; font-weight: 500; }
+.ws-more summary:hover { color: var(--neo-fg-1); }
+.ws-more[open] summary { margin-bottom: 8px; }
+.ws-point { margin-top: 16px; }
+.ws-opened { padding: 14px 0 4px; }
+.ws-opened > .ws-facts { margin: 10px 0; font-size: 13px; }
+.ws-after { margin-top: 28px; }
+.ws-part { min-width: 0; margin: 0; }
+.ws-part figcaption { color: var(--neo-fg-6); font-size: 13px; }
+.ws-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0 14px; }
+.ws-links { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 10px 0 12px; }
+
+/* -- registering a repository ------------------------------------------------------------------ */
+.ws-folder { display: flex; align-items: end; gap: 8px; }
+.ws-folder .ws-field { flex: 1; min-width: 0; }
+.ws-register { display: grid; gap: 10px; margin-bottom: 14px; }
+.ws-consent { display: grid; grid-template-columns: auto 1fr; align-items: start; gap: 8px; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.ws-consent input { margin-top: 2px; }
+.ws-consent strong { display: block; color: var(--neo-fg-1); font-weight: 600; }
+.ws-rail-head + .ws-list { padding-top: 10px; }
+.ws-choices { display: grid; gap: 10px; }
+.ws-repo-filters { margin-bottom: 12px; }
+.ws-repo-filters .ws-search { flex: 2 1 220px; }
+.ws-repo-filters select { flex: 1 1 130px; }
+
+@media (max-width: 1000px) { .ws { grid-template-columns: 260px minmax(0, 1fr); } }
+@media (max-width: 640px) {
+  .ws { display: block; overflow: auto; }
+  .ws-rail { max-height: 52vh; border-right: 0; border-bottom: 1px solid var(--neo-line-bright); }
+  /* Nothing in the list and nothing open: the page is the first step, not two halves. */
+  .ws.is-bare .ws-rail { border-bottom: 0; }
+  .ws-blank { height: auto; padding: 48px 24px; }
+  .ws-toolbar, .ws-tabs { padding-right: 16px; padding-left: 16px; }
+  .ws-doc { padding: 20px 16px 40px; }
+  .ws :is(.ws-search input, .ws-filter-row select, .ws-field select, .ws-field input, .ws-textarea, .ws-attach select) { font-size: 16px; }
+}
+@media (pointer: coarse) {
+  .ws :is(.ws-search input, .ws-filter-row select, .ws-field select, .ws-field input, .ws-attach select, .ws-action, .ws-link, .ws-tab, .ws-title-input) { min-height: 44px; }
+  .ws-search-clear { width: 42px; height: 42px; }
+}

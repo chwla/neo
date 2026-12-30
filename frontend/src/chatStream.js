@@ -73,7 +73,10 @@ function reduce(state, event) {
     };
   }
   // Anything else means the run moved on, so a decided approval stops standing.
-  const moved = { ...base, approval: null };
+  // Except a word from a coding engine, which can go on with other things while one of its
+  // steps waits; Neo itself says when that question is settled.
+  const engineTalks = event.executor && event.executor !== "neo" && !type.startsWith("run.");
+  const moved = engineTalks ? base : { ...base, approval: null };
 
   switch (type) {
     case "turn.queued":
@@ -161,12 +164,14 @@ export function applyEvents(streams, events) {
  * other request in the app. The log's sequence is profile-wide, so a single
  * cursor orders all of them and each record says which chat it belongs to.
  */
-export function useChatStreams({ onTurnEnd } = {}) {
+export function useChatStreams({ onTurnEnd, onWorkflow } = {}) {
   const [streams, setStreams] = useState(() => new Map());
   // null means "server, you decide" -- and it answers on the stream itself.
   const cursorRef = useRef(null);
   const endRef = useRef(onTurnEnd);
   endRef.current = onTurnEnd;
+  const workflowRef = useRef(onWorkflow);
+  workflowRef.current = onWorkflow;
 
   const clear = useCallback((chatId) => {
     setStreams((current) => {
@@ -245,6 +250,11 @@ export function useChatStreams({ onTurnEnd } = {}) {
         return;
       }
       if (event.type === "idle") return;
+      if (event.type.startsWith("workflow.")) {
+        // About the run, not about a reply: it must not look like one being written.
+        workflowRef.current?.(event.chat_id, event);
+        return;
+      }
       queue.push(event);
       if (!frame) frame = requestAnimationFrame(flush);
       if (!backstop) backstop = setTimeout(flush, BACKSTOP_MS);

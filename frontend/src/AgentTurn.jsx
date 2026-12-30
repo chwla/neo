@@ -15,9 +15,51 @@ const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
 //: send rather than stop, exactly as chat does between answers.
 const WORKING = new Set(["queued", "running"]);
 
+const STATUS_WORDS = { ok: "Done", completed: "Done", error: "Did not work", failed: "Did not work", denied: "Not allowed", proposed: "Asking you", running: "Working" };
+
 function statusLabel(status) {
-  return String(status || "").replace(/_/g, " ");
+  const words = String(status || "").replace(/_/g, " ");
+  return STATUS_WORDS[status] || words.charAt(0).toUpperCase() + words.slice(1);
 }
+
+/** What a tool is called, as words: "read_file" is "Read file". */
+function toolLabel(name) {
+  return name?.startsWith("computer_") ? "Your computer" : statusLabel(name);
+}
+
+/** What a step was about: its own words, or the thing it was given to work on. */
+function stepSubject({ name, summary, arguments: given }) {
+  if (summary) return summary;
+  const action = name?.startsWith("computer_") ? statusLabel(name.slice(9)) : "";
+  return [action, Object.values(given || {}).find((value) => typeof value === "string")].filter(Boolean).join(" ");
+}
+
+/** How a step went, as a shape as well as a colour. */
+function Mark({ tone }) {
+  const paths = { ok: "m3 8.5 3.4 3.4L13 4.8", bad: "m4 4 8 8M12 4l-8 8", warn: "M8 3v6M8 12.4v.1", todo: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z" };
+  return (
+    <span className={`agent-mark ${tone}`} aria-hidden="true">
+      {paths[tone] ? <svg viewBox="0 0 16 16"><path d={paths[tone]} /></svg> : null}
+    </span>
+  );
+}
+
+/** Whether the line above already says all the step was given: one thing, word for word. */
+export function saidAlready({ summary, arguments: given }) {
+  const values = Object.values(given || {});
+  if (values.length !== 1) return values.length === 0;
+  return typeof values[0] === "string" && values[0].length > 2 && (summary || "").includes(values[0]);
+}
+
+/** How a run ended, for the ones that need a word. "Unverified" is no proof that it is done. */
+export const ENDINGS = {
+  unverified_complete: "Neo did not check the result",
+  incomplete: "This may not be finished",
+  blocked: "Neo could not go on",
+  failed: "This did not work",
+  budget_exhausted: "Stopped before it was done",
+  interrupted: "Stopped before it was done",
+};
 
 /**
  * The model streams its narration in chunks. One bubble per chunk would shred a
@@ -129,7 +171,7 @@ function AgentBubble({ role, text, html, markdown, entry, onCopy, extraActions, 
   return (
     <article className={`neo-chat-message ${isUser ? "user" : "assistant"}`}>
       <div className="message-stack">
-        <span className="message-sender">{isUser ? "You" : sender}</span>
+        <span className={isUser || sender === "Neo" ? "sr-only" : "message-sender"}>{isUser ? "You" : sender}</span>
         <div className="message-bubble">
           {renderedHtml ? (
             /* Escaped by the Markdown renderer before any tag is emitted. */
@@ -166,7 +208,7 @@ function AgentWorkingBubble({ sender = "Neo", statusText }) {
   return (
     <article className="neo-chat-message assistant thinking">
       <div className="message-stack">
-        <span className="message-sender">{sender}</span>
+        <span className={sender === "Neo" ? "sr-only" : "message-sender"}>{sender}</span>
         <div className="message-bubble pending-message-bubble">
           <div className="pending-message-header">
             <span role="status">{statusText || `${sender} is working`}</span>
@@ -180,14 +222,16 @@ function AgentWorkingBubble({ sender = "Neo", statusText }) {
 function ToolCard({ event }) {
   const [open, setOpen] = useState(false);
   const failed = event.status === "error" || event.status === "denied";
-  const tone = failed ? "bad" : event.status === "proposed" ? "warn" : "ok";
+  const running = !event.status || event.status === "running";
+  const tone = failed ? "bad" : event.status === "proposed" ? "warn" : running ? "live" : "ok";
   return (
     <div className={`agent-tool-card ${tone}`}>
-      <button type="button" className="agent-tool-head" onClick={() => setOpen((value) => !value)}>
-        <span className="agent-tool-name">{event.name}</span>
-        <span className="agent-tool-summary">{event.summary || ""}</span>
+      <button type="button" className="agent-tool-head" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        <Mark tone={tone} />
+        <span className="agent-tool-name">{toolLabel(event.name)}</span>
+        <span className="agent-tool-summary">{stepSubject(event)}</span>
         <span className={`agent-tool-status ${tone}`}>{statusLabel(event.status || "running")}</span>
-        {event.duration_ms ? <span className="agent-tool-time">{event.duration_ms}ms</span> : null}
+        {event.duration_ms ? <span className="agent-tool-time">{formatDuration(event.duration_ms)}</span> : null}
       </button>
       {open ? (
         <div className="agent-tool-body">
@@ -200,7 +244,55 @@ function ToolCard({ event }) {
   );
 }
 
-function ApprovalCard({ approval, busy, onDecide }) {
+const CHECKABLE = new Set([
+  "write_file", "edit_file", "delete_file", "create_directory", "run_command", "run_tests",
+  "deliver_changes", "create_checkpoint",
+]);
+
+/** For a step in one of the person's own apps: what it is, in words, and nothing else. */
+function ComputerApproval({ approval, busy, onDecide }) {
+  return (
+    <div className="agent-approval" role="alertdialog" aria-label="Neo asks first">
+      <div className="agent-approval-head">
+        <strong>Neo asks first</strong>
+      </div>
+      <div className="agent-approval-summary">{approval.summary || "Use an app"}</div>
+      <p className="agent-approval-reason">{approval.reason}</p>
+      <div className="agent-approval-actions">
+        {approval.grantable ? (
+          <button type="button" className="neo-button primary" disabled={busy} onClick={() => onDecide("allow_always")}>
+            Allow for this task
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={approval.grantable ? "neo-button" : "neo-button primary"}
+          disabled={busy}
+          onClick={() => onDecide("allow_once")}
+        >
+          {approval.grantable ? "Only this step" : "Yes, do it"}
+        </button>
+        <button type="button" className="neo-button" disabled={busy} onClick={() => onDecide("reject")}>
+          No
+        </button>
+      </div>
+      {approval.grantable ? (
+        <p className="agent-approval-note">
+          Neo still asks each time before it sends, deletes, buys or changes something.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function ApprovalCard(props) {
+  // A question still coming in names its tool as the event does, a stored one as the row does.
+  return (props.approval.tool_name || props.approval.name || "").startsWith("computer_")
+    ? <ComputerApproval {...props} />
+    : <ToolApproval {...props} />;
+}
+
+function ToolApproval({ approval, busy, onDecide }) {
   const [scope, setScope] = useState("");
   const pathArgument = approval.arguments?.path;
   const suggestion = useMemo(() => {
@@ -223,13 +315,13 @@ function ApprovalCard({ approval, busy, onDecide }) {
   }
 
   return (
-    <div className="agent-approval" role="alertdialog" aria-label="Approval required">
+    <div className="agent-approval" role="alertdialog" aria-label="Neo asks first">
       <div className="agent-approval-head">
-        <strong>Approval needed</strong>
-        <span>{approval.reason}</span>
+        <strong>Neo asks first</strong>
       </div>
-      <div className="agent-approval-summary">{approval.summary || approval.tool_name}</div>
-      <pre className="agent-approval-args">{JSON.stringify(approval.arguments, null, 2)}</pre>
+      <div className="agent-approval-summary">{approval.summary || toolLabel(approval.tool_name)}</div>
+      <p className="agent-approval-reason">{approval.reason}</p>
+      {saidAlready(approval) ? null : <pre className="agent-approval-args">{JSON.stringify(approval.arguments, null, 2)}</pre>}
       {approval.grantable ? (
         <label className="agent-approval-scope">
           <span>
@@ -252,7 +344,7 @@ function ApprovalCard({ approval, busy, onDecide }) {
         {approval.grantable ? (
           <button
             type="button"
-            className="neo-button secondary"
+            className="neo-button"
             disabled={busy}
             onClick={() => onDecide("allow_always", grantPredicate())}
           >
@@ -262,12 +354,12 @@ function ApprovalCard({ approval, busy, onDecide }) {
           </button>
         ) : null}
         <button type="button" className="neo-button" disabled={busy} onClick={() => onDecide("reject")}>
-          Reject
+          No
         </button>
       </div>
       {approval.grantable ? null : (
         <p className="agent-approval-note">
-          This action cannot be granted for the whole session; it is approved one call at a time.
+          Neo asks about this one every time.
         </p>
       )}
     </div>
@@ -280,14 +372,12 @@ function TodoPanel({ items }) {
   return (
     <aside className="agent-todo" aria-label="Agent checklist">
       <div className="agent-todo-head">
-        Checklist <span>{done}/{items.length}</span>
+        Checklist <span>{done} of {items.length} done</span>
       </div>
       <ul>
         {items.map((item, index) => (
           <li key={`${item.title}-${index}`} className={`agent-todo-item ${item.status}`}>
-            <span className="agent-todo-mark" aria-hidden="true">
-              {item.status === "completed" ? "✓" : item.status === "in_progress" ? "◐" : "○"}
-            </span>
+            <Mark tone={item.status === "completed" ? "ok" : item.status === "in_progress" ? "live" : "todo"} />
             {item.title}
           </li>
         ))}
@@ -355,7 +445,7 @@ export function executorFacts(executor, meta) {
 /** "handed to Codex", drawn between two stretches of work in one turn. */
 function StepDivider({ event }) {
   const name = event.name || EXECUTOR_NAMES[event.executor] || event.executor;
-  const label = event.index > 0 ? `handed to ${name}` : name;
+  const label = event.index > 0 ? `Handed to ${name}` : name;
   return (
     <div className="agent-step-divider" role="separator">
       <span className="agent-step-arrow" aria-hidden="true">→</span>
@@ -370,8 +460,8 @@ function DiffView({ patch, onClose }) {
   return (
     <section className="agent-diff">
       <div className="agent-diff-head">
-        <span>Diff</span>
-        <button type="button" onClick={onClose} aria-label="Close the diff">×</button>
+        <span>Changes</span>
+        <button type="button" onClick={onClose} aria-label="Close the changes">×</button>
       </div>
       <pre className="agent-diff-body">{patch}</pre>
     </section>
@@ -403,6 +493,15 @@ export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, pat
   const answer = active ? null : lastAssistantEntry(steps);
   const traceSteps = answer ? steps.filter((entry) => entry !== answer) : steps;
   const showSteps = active || traceOpen;
+  // Files and commands can be checked, and a run that changed some without a check says so.
+  // An answer, a note or a step in an app cannot, and calling those unverified only alarms.
+  const used = steps.filter((entry) => entry.kind === "tool");
+  const onlyApps = used.length > 0 && used.every((entry) => entry.name?.startsWith("computer_"));
+  const byEngine = Boolean(session.executor && session.executor !== "neo");
+  const uncheckedWork = byEngine ? !onlyApps : used.some((entry) => CHECKABLE.has(entry.name));
+  const outcome = !active && (session.stop_reason === "unverified_complete"
+    ? uncheckedWork
+    : Object.hasOwn(ENDINGS, session.stop_reason));
 
   // Every assistant voice inside this turn is the engine running it, named as
   // such. The turn's own answer is signed the same way by the message row that
@@ -413,9 +512,7 @@ export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, pat
     <div className={`agent-turn${active ? " is-active" : ""}`}>
       {showSteps ? (
         <div className={`agent-steps${working ? " is-working" : ""}`}>
-          <span className="agent-steps-rail" aria-hidden="true">
-            <span className="agent-steps-dot" />
-          </span>
+          <span className="agent-steps-rail" aria-hidden="true" />
           {traceSteps.map((entry) => {
             if (entry.kind === "step") return <StepDivider key={entry.id} event={entry} />;
             if (entry.kind === "tool") return <ToolCard key={entry.id} event={entry} />;
@@ -438,11 +535,9 @@ export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, pat
       ) : null}
 
       {approval ? <ApprovalCard approval={approval} busy={busy} onDecide={onDecide} /> : null}
-      {!active && ["blocked", "failed", "budget_exhausted", "unverified_complete", "interrupted"].includes(session.stop_reason) ? (
+      {outcome ? (
         <div className="agent-run-outcome" role="status">
-          <strong>{session.stop_reason === "unverified_complete"
-            ? "Completion unverified"
-            : statusLabel(session.stop_reason)}</strong>
+          <strong>{ENDINGS[session.stop_reason]}</strong>
           {session.summary ? <p>{session.summary}</p> : null}
         </div>
       ) : null}

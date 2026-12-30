@@ -404,7 +404,7 @@ def external_agent_compat(request: Request) -> dict[str, Any]:
 
 @router.post("/external-agents/{executor}/login")
 def start_login(executor: str, request: Request) -> dict[str, Any]:
-    """Start the CLI's own sign-in and return what it is saying so far."""
+    """Open the CLI's own sign-in in a window of its own."""
 
     _require_account(request)
 
@@ -416,7 +416,7 @@ def start_login(executor: str, request: Request) -> dict[str, Any]:
 
 @router.get("/external-agents/{executor}/login")
 def login_state(executor: str, request: Request) -> dict[str, Any]:
-    """Poll an in-flight sign-in: its URL, whether it wants a code, how it ended."""
+    """Whether the CLI says it is signed in yet."""
 
     _require_account(request)
 
@@ -425,32 +425,9 @@ def login_state(executor: str, request: Request) -> dict[str, Any]:
     return login.state(executor)
 
 
-class LoginCodeRequest(BaseModel):
-    code: str = Field(min_length=1, max_length=4096)
-
-
-@router.post("/external-agents/{executor}/login/code")
-def submit_login_code(
-    executor: str, request: LoginCodeRequest, http_request: Request
-) -> dict[str, Any]:
-    """Forward the code from the sign-in page to the waiting CLI.
-
-    Claude Code's browser flow ends on a page showing a code rather than on a
-    local callback, so this is the one piece of the exchange that has to travel
-    back through Neo. It goes to the child's stdin and is stored nowhere.
-    """
-
-    _require_account(http_request)
-
-    try:
-        return login.submit_code(executor, request.code)
-    except ExternalAgentError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-
 @router.delete("/external-agents/{executor}/login")
 def cancel_login(executor: str, request: Request) -> dict[str, Any]:
-    """Abandon a sign-in, killing the CLI and freeing its callback port."""
+    """Stop waiting for a sign-in. Its window stays open."""
 
     _require_account(request)
 

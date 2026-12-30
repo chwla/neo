@@ -64,7 +64,7 @@ export default {
   //: one or two. The distribution is what matters rather than the peak -- at ten
   //: the median cell lands near alpha 0.013, so an ordinary star gains no halo
   //: at all, while the top of the range carries the meteor and its head still
-  //: reads as light passing behind the glass. Sixteen haloes the dots too.
+  //: reads as light passing by. Sixteen haloes the dots too.
   bloom: 10,
 
   create({ width, height, palette, intensity }) {
@@ -133,7 +133,9 @@ export default {
       frame(ctx, dt, t) {
         const { isLight, glowMode } = colours;
         if (!starColour) tint(ctx);
-        const lift = (isLight ? 1.4 : 1) * alpha;
+        //: The sky is all there is to see here, so its stars are bright enough to be
+        //: one. `shine` and the meteors are both held at full strength.
+        const lift = (isLight ? 1.4 : 1.9) * alpha;
         ctx.fillStyle = starColour;
 
         for (const star of field) {

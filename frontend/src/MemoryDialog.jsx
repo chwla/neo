@@ -1,427 +1,506 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { waiting as underAnswers } from "./MemoryAsk.jsx";
+import { decidedAboutMemory } from "./MemoryUse.jsx";
+import MemoryChoices from "./MemoryChoices.jsx";
+import { ROWS, dayInWords, dayOf, endOfDay, howItIs, inView, matches, momentOf, sorted, worded } from "./memoryList.js";
 import { registerModal } from "./modalStack.js";
+import { useDialogFocus } from "./dialogFocus.js";
+import WorkspaceIcon from "./WorkspaceIcon.jsx";
+import "./memory.css";
 
-const SORT_OPTIONS = [
-  ["newest", "Newest First"],
-  ["oldest", "Oldest First"],
-  ["az", "A → Z"],
-];
+const SORT_OPTIONS = [["newest", "Newest first"], ["oldest", "Oldest first"], ["az", "A to Z"]];
+const TOMORROW = () => dayOf(new Date(Date.now() + 86_400_000).toISOString());
 
-// The six fields memory is organised into. The third entry is the storage type
-// the API is given when a memory is created into that field.
-const MEMORY_FIELDS = [
-  ["profile", "Profile", "identity"],
-  ["preferences", "Preferences", "preference"],
-  ["goals", "Goals", "goal"],
-  ["projects", "Projects", "project"],
-  ["events", "Events", "event"],
-  ["miscellaneous", "Miscellaneous", "knowledge"],
-];
-
-const MEMORY_TABS = MEMORY_FIELDS.map(([key, tabLabel]) => [key, tabLabel]);
-
-const STORAGE_TYPE_FOR_FIELD = Object.fromEntries(
-  MEMORY_FIELDS.map(([key, , storageType]) => [key, storageType]),
-);
-
-// Mirrors the server mapping so records saved before the API returned a field
-// still land in the right tab.
-const FIELD_FOR_TYPE = {
-  identity: "profile",
-  education: "profile",
-  employment: "profile",
-  preference: "preferences",
-  goal: "goals",
-  project: "projects",
-  event: "events",
-  activity: "events",
-  knowledge: "miscellaneous",
-};
-
-function fieldOf(record) {
-  return record.field || FIELD_FOR_TYPE[record.memory_type] || "miscellaneous";
+/** Where a memory counts: everywhere, or in one project. */
+function Where({ value, projects, onChange }) {
+  return (
+    <label>
+      Used in
+      <select value={value} onChange={(event) => onChange(event.target.value)}>
+        <option value="">Every chat</option>
+        {projects.map((project) => (
+          <option key={project.id} value={String(project.id)}>Only {project.name}</option>
+        ))}
+      </select>
+    </label>
+  );
 }
 
-function label(value) {
-  return String(value || "")
-    .split("_")
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
+function Category({ value, own, categories, onChange }) {
+  return (
+    <label>
+      Category
+      <select value={value} onChange={(event) => onChange(event.target.value)}>
+        <option value="">{own ? `${own} (by Neo)` : "Let Neo choose"}</option>
+        {categories.map((one) => <option key={one.key} value={one.key}>{one.name}</option>)}
+      </select>
+    </label>
+  );
 }
 
-// Scope decides who can read a memory; `learned_in` only says where it was
-// said. Both place a memory under a project in the Projects tab, because a
-// personal fact told inside a project stays global but still came from there.
-export function belongsToProject(record, projectId) {
-  return record.scope?.project_id === projectId
-    || (record.learned_in || []).some((entry) => entry.project_id === projectId);
+function Check({ checked, onChange, children }) {
+  return (
+    <label className="memory-check">
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span>{children}</span>
+    </label>
+  );
 }
 
-export function onProjectsTab(record) {
-  return record.scope?.type === "project"
-    || fieldOf(record) === "projects"
-    || (record.learned_in || []).length > 0;
+/** What Neo knew before, for a memory that was corrected. */
+function Earlier({ id }) {
+  const [entries, setEntries] = useState([]);
+  useEffect(() => {
+    let here = true;
+    api.memoryHistory(id).then((found) => here && setEntries(found), () => {});
+    return () => { here = false; };
+  }, [id]);
+  if (!entries.length) return null;
+  return (
+    <details className="memory-earlier">
+      <summary>Before that</summary>
+      <ul>{entries.map((entry, at) => <li key={at}>{entry.text} <small>until {dayInWords(entry.until)}</small></li>)}</ul>
+    </details>
+  );
 }
 
-function timestamp(value) {
-  const parsed = Date.parse(String(value || ""));
-  return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-function sortRecords(records, order) {
-  return [...records].sort((left, right) => {
-    if (order === "oldest") return timestamp(left.created_at) - timestamp(right.created_at);
-    if (order === "az") {
-      return String(left.display_text || left.canonical_value || "").localeCompare(
-        String(right.display_text || right.canonical_value || ""),
-        undefined,
-        { sensitivity: "base" },
-      );
-    }
-    return timestamp(right.created_at) - timestamp(left.created_at);
-  });
-}
-
-function MemoryRecord({ record, refresh, reportError }) {
-  const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState(record.display_text || "");
+function Editor({ record, categories, projects, run, onClose }) {
+  const [text, setText] = useState(record.display_text || "");
+  const [category, setCategory] = useState(record.category_chosen ? record.category : "");
+  const [project, setProject] = useState(record.scope?.project_id || "");
+  const [pinned, setPinned] = useState(Boolean(record.pinned));
+  const [hereOnly, setHereOnly] = useState(Boolean(record.here_only));
+  const [until, setUntil] = useState(dayOf(record.until));
   const [saving, setSaving] = useState(false);
+  const nameOf = (key) => categories.find((one) => one.key === key)?.name;
 
-  useEffect(() => setValue(record.display_text || ""), [record.display_text]);
-
-  async function save(event) {
-    event.preventDefault();
-    const cleaned = value.trim();
-    if (!cleaned) return;
-    setSaving(true);
-    reportError("");
-    try {
-      await api.updateMemory(record.id, {
-        value: cleaned,
-        display_text: cleaned,
-        expected_revision: record.revision,
-      });
-      setEditing(false);
-      await refresh();
-    } catch (error) {
-      reportError(error.message || String(error));
-    } finally {
-      setSaving(false);
-    }
+  // Only what was changed is sent, so the text of a memory that was only moved stays its own.
+  function changes() {
+    const said = text.trim();
+    return {
+      ...(said !== record.display_text && { value: said, display_text: said }),
+      ...(category !== (record.category_chosen ? record.category : "") && { category: category || null }),
+      ...(project !== (record.scope?.project_id || "") && { project_id: project || null }),
+      ...(pinned !== Boolean(record.pinned) && { pinned }),
+      ...(hereOnly !== Boolean(record.here_only) && { here_only: hereOnly }),
+      ...(until !== dayOf(record.until) && { until: endOfDay(until) }),
+    };
   }
 
-  async function forget() {
+  async function act(work) {
     setSaving(true);
-    reportError("");
-    try {
-      await api.deleteMemory(record.id);
-      await refresh();
-    } catch (error) {
-      reportError(error.message || String(error));
-    } finally {
-      setSaving(false);
-    }
+    const done = await run(work);
+    setSaving(false);
+    if (done) onClose();
+  }
+
+  function save(event) {
+    event.preventDefault();
+    const changed = changes();
+    if (!Object.keys(changed).length) onClose();
+    else act(() => api.updateMemory(record.id, { ...changed, expected_revision: record.revision }));
   }
 
   return (
-    <section className={`memory-card ${editing ? "is-open" : ""}`} data-memory-id={record.id}>
-      <div className="memory-card-head">
-        <div>
-          <p className="memory-card-summary">{record.display_text}</p>
-          <div className="memory-provenance">
-            <span>{label(fieldOf(record))}</span>
-            <span>{record.scope?.type === "project" ? `Only in ${record.scope.project_name}` : "Available everywhere"}</span>
-            {(record.learned_in || []).length > 0 && (
-              <span>Learned in {record.learned_in.map((entry) => entry.project_name).join(", ")}</span>
-            )}
-          </div>
-        </div>
-        <button
-          className="memory-card-edit"
-          type="button"
-          aria-expanded={editing}
-          onClick={() => setEditing((current) => !current)}
-        >
-          {editing ? "Cancel" : "Edit"}
-        </button>
+    <form className="memory-form" onSubmit={save}>
+      <label>
+        Memory
+        <textarea value={text} autoFocus rows={2} onChange={(event) => setText(event.target.value)} />
+      </label>
+      <div className="memory-pair">
+        <Category value={category} own={!record.category_chosen && nameOf(record.category)} categories={categories} onChange={setCategory} />
+        <Where value={project} projects={projects} onChange={setProject} />
+        <label>
+          Used until
+          <input type="date" value={until} min={until && until === dayOf(record.until) ? undefined : TOMORROW()} onChange={(event) => setUntil(event.target.value)} />
+        </label>
       </div>
-      <p className="dialog-caption">
-        Canonical value: {typeof record.canonical_value === "string"
-          ? record.canonical_value
-          : JSON.stringify(record.canonical_value)}
-      </p>
-      {editing && (
-        <div className="memory-card-body">
-          <form onSubmit={save}>
-            <label className="memory-field">
-              <span>Memory</span>
-              <textarea value={value} onChange={(event) => setValue(event.target.value)} />
-            </label>
-            <div className="memory-actions">
-              <button className="neo-button" type="submit" disabled={saving || !value.trim()}>
-                {saving ? "Saving…" : "Save correction"}
-              </button>
-              <button className="neo-button danger" type="button" disabled={saving} onClick={forget}>
-                Forget
-              </button>
-            </div>
-          </form>
+      <Check checked={pinned} onChange={setPinned}>Always keep this in mind, also when a question does not seem to need it</Check>
+      {record.private
+        ? <p className="memory-private">This one is private (health, an address or a number), so it never leaves this computer. Only an AI that runs here gets it, when it fits your question.</p>
+        : <Check checked={hereOnly} onChange={setHereOnly}>Keep on this computer: Neo gives it to no online AI or coding app. What is said about it in a chat is part of that chat</Check>}
+      <Earlier id={record.id} />
+      <div className="dialog-actions">
+        <button className="neo-button primary" type="submit" disabled={saving || !text.trim()}>{saving ? "Saving" : "Save"}</button>
+        <button className="neo-button" type="button" disabled={saving} onClick={onClose}>Cancel</button>
+        <button className="neo-button danger memory-last" type="button" disabled={saving} onClick={() => act(() => api.deleteMemory(record.id))}>Forget it</button>
+      </div>
+    </form>
+  );
+}
+
+function NewMemory({ view, categories, projects, run, onClose }) {
+  const [kind, id] = [view.slice(0, view.indexOf(":")), view.slice(view.indexOf(":") + 1)];
+  const [text, setText] = useState("");
+  // It starts where the person is looking, so it shows up there.
+  const [category, setCategory] = useState(kind === "category" ? id : "");
+  const [project, setProject] = useState(kind === "project" ? id : "");
+  const [saving, setSaving] = useState(false);
+
+  async function save(event) {
+    event.preventDefault();
+    const said = text.trim();
+    setSaving(true);
+    // All in one: it is never kept without what was chosen for it.
+    const done = await run(() => api.createMemory({
+      value: said,
+      display_text: said,
+      scope_type: project ? "project" : "global",
+      project_id: project || null,
+      category: category || null,
+      pinned: view === "pinned",
+      here_only: view === "here",
+    }));
+    setSaving(false);
+    if (done) onClose();
+  }
+
+  return (
+    <form className="memory-form memory-new" onSubmit={save}>
+      <label>
+        What should Neo remember?
+        <textarea value={text} autoFocus rows={2} onChange={(event) => setText(event.target.value)} />
+      </label>
+      <div className="memory-pair">
+        <Category value={category} categories={categories} onChange={setCategory} />
+        <Where value={project} projects={projects} onChange={setProject} />
+      </div>
+      <div className="dialog-actions">
+        <button className="neo-button primary" type="submit" disabled={saving || !text.trim()}>{saving ? "Saving" : "Save"}</button>
+        <button className="neo-button" type="button" disabled={saving} onClick={onClose}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+/** What Neo would like to keep and has not, because the person wants to be asked. */
+function Waiting({ entries, run }) {
+  if (!entries.length) return null;
+  return (
+    <section className="memory-waiting" aria-label="Waiting for your yes">
+      <h3>May Neo remember this?</h3>
+      {entries.map((entry) => (
+        <div key={entry.id} className="memory-request">
+          <p>{worded(entry)}</p>
+          <button className="neo-button" type="button" aria-label={`Yes, remember: ${worded(entry)}`} onClick={() => run(() => api.acceptMemoryCandidate(entry.id, { expected_revision: entry.revision }))}>Yes</button>
+          <button className="neo-button" type="button" aria-label={`No, leave out: ${worded(entry)}`} onClick={() => run(() => api.rejectMemoryCandidate(entry.id, { expected_revision: entry.revision }))}>No</button>
         </div>
-      )}
+      ))}
     </section>
   );
 }
 
-function ManualMemory({ refresh, reportError, projects, field, onClose }) {
-  const [value, setValue] = useState("");
-  // A new memory defaults to the field being viewed, so adding from a tab keeps
-  // the memory in that tab.
-  const [memoryField, setMemoryField] = useState(field);
-  const [scopeType, setScopeType] = useState(field === "projects" ? "project" : "global");
-  const [projectId, setProjectId] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  // Only the projects field is readable from a single project; every other
-  // field is personal to the user and stays global.
-  const projectScoped = memoryField === "projects";
-
-  function changeField(next) {
-    setMemoryField(next);
-    setScopeType(next === "projects" ? "project" : "global");
-  }
-
-  async function save(event) {
-    event.preventDefault();
-    const cleaned = value.trim();
-    if (!cleaned) return;
-    setSaving(true);
-    reportError("");
-    try {
-      await api.createMemory({
-        value: cleaned,
-        display_text: cleaned,
-        memory_type: STORAGE_TYPE_FOR_FIELD[memoryField],
-        scope_type: scopeType,
-        project_id: scopeType === "project" ? projectId : null,
-      });
-      setValue("");
-      await refresh();
-      onClose();
-    } catch (error) {
-      reportError(error.message || String(error));
-    } finally {
-      setSaving(false);
-    }
-  }
-
+function OwnCategory({ category, count, run, onRemoved }) {
+  const [name, setName] = useState(null);
   return (
-    <section className="memory-card is-open memory-add-card">
-      <div className="memory-card-head">
-        <p className="memory-card-summary">Add a memory</p>
-        <button className="neo-button" type="button" onClick={onClose}>Cancel</button>
-      </div>
-      <div className="memory-card-body">
-        <form onSubmit={save}>
-          <label className="memory-field">
-            <span>Memory</span>
-            <textarea
-              value={value}
-              autoFocus
-              onChange={(event) => setValue(event.target.value)}
-            />
-          </label>
-          <label className="memory-field">
-            <span>Field</span>
-            <select value={memoryField} onChange={(event) => changeField(event.target.value)}>
-              {MEMORY_FIELDS.map(([key, text]) => <option key={key} value={key}>{text}</option>)}
-            </select>
-          </label>
-          {projectScoped ? (
-            <label className="memory-field">
-              <span>Project</span>
-              <select
-                value={projectId}
-                onChange={(event) => setProjectId(event.target.value)}
-                required
-              >
-                <option value="">Choose a project</option>
-                {projects.map((project) => (
-                  <option key={project.id} value={project.id}>{project.name}</option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <p className="dialog-caption">Available in every chat and project.</p>
-          )}
-          <div className="memory-actions">
-            <button
-              className="neo-button"
-              type="submit"
-              disabled={saving || !value.trim() || (projectScoped && !projectId)}
-            >
-              {saving ? "Saving…" : "Add memory"}
-            </button>
-          </div>
+    <div className="memory-own">
+      {name === null ? (
+        <>
+          <button type="button" className="memory-quiet" onClick={() => setName(category.name)}>Rename</button>
+          <button
+            type="button"
+            className="memory-quiet"
+            title={count ? "Its memories stay. Neo sorts them again." : undefined}
+            onClick={async () => { if (await run(() => api.deleteMemoryCategory(category.key))) onRemoved(); }}
+          >
+            Remove category
+          </button>
+        </>
+      ) : (
+        <form onSubmit={async (event) => { event.preventDefault(); if (await run(() => api.updateMemoryCategory(category.key, { name }))) setName(null); }}>
+          <input aria-label="Name of the category" value={name} autoFocus maxLength={40} onChange={(event) => setName(event.target.value)} />
+          <button className="neo-button" type="submit" disabled={!name.trim()}>Save</button>
         </form>
-      </div>
-    </section>
+      )}
+    </div>
   );
 }
 
-export default function MemoryDialog({
-  onClose,
-}) {
+/** The list on the left: everything, then each category and each project that has memories. */
+function Index({ view, choose, records, categories, projects, run }) {
+  const [naming, setNaming] = useState(null);
+  const count = (key) => records.filter((record) => inView(record, key)).length;
+  const inProjects = projects
+    .map((project) => ({ key: `project:${project.id}`, name: project.name }))
+    .filter((entry) => count(entry.key) || entry.key === view);
+  const entry = ({ key, name }) => {
+    const held = count(key);
+    return (
+      <button key={key} type="button" className={`memory-place${held ? "" : " is-empty"}`} aria-current={view === key ? "true" : undefined} onClick={() => choose(key)}>
+        <span>{name}</span>{held > 0 && <small>{held}</small>}
+      </button>
+    );
+  };
+  return (
+    <nav className="memory-index" aria-label="Parts of memory">
+      {entry({ key: "all", name: "Everything" })}
+      {(count("pinned") > 0 || view === "pinned") && entry({ key: "pinned", name: "Always in mind" })}
+      {(count("here") > 0 || view === "here") && entry({ key: "here", name: "Kept on this computer" })}
+      <h3>Categories</h3>
+      {categories.map((one) => entry({ key: `category:${one.key}`, name: one.name }))}
+      {naming === null ? (
+        <button type="button" className="memory-place is-new" onClick={() => setNaming("")}><WorkspaceIcon name="plus" /><span>New category</span></button>
+      ) : (
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            let made = null;
+            if (await run(async () => { made = await api.createMemoryCategory({ name: naming }); })) {
+              setNaming(null);
+              choose(`category:${made.key}`);
+            }
+          }}
+        >
+          <input
+            aria-label="Name of the new category"
+            placeholder="Name, then Enter"
+            value={naming}
+            autoFocus
+            maxLength={40}
+            onChange={(event) => setNaming(event.target.value)}
+            onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setNaming(null); } }}
+            onBlur={() => { if (!naming.trim()) setNaming(null); }}
+          />
+        </form>
+      )}
+      {inProjects.length > 0 && <h3>Only in one project</h3>}
+      {inProjects.map(entry)}
+    </nav>
+  );
+}
+
+function facts(record, { view, categories }) {
+  const place = categories.find((one) => one.key === record.category)?.name;
+  const learned = (record.learned_in || []).map((entry) => entry.project_name);
+  return [
+    record.pinned && view !== "pinned" && "Always in mind",
+    place && !view.startsWith("category:") && place,
+    record.scope?.type === "project" && `Only in ${record.scope.project_name}`,
+    record.scope?.type !== "project" && learned.length > 0 && `Learned in ${learned.join(", ")}`,
+    record.here_only && view !== "here" && "Kept on this computer",
+    record.until && (momentOf(record.until) < Date.now()
+      ? `Not used since ${dayInWords(record.until)}` : `Used until ${dayInWords(record.until)}`),
+  ].filter(Boolean);
+}
+
+const NONE = [];
+
+/** ``only``: the memories of one answer, shown first when it was opened from there. */
+export default function MemoryDialog({ onClose, only = NONE }) {
   const [records, setRecords] = useState([]);
+  const [waiting, setWaiting] = useState([]);
+  const [categories, setCategories] = useState([]);
   const [projects, setProjects] = useState([]);
-  const [activeTab, setActiveTab] = useState("profile");
+  const [choices, setChoices] = useState(null);
+  const [view, setView] = useState(only.length ? "answer" : "all");
+  const [side, setSide] = useState("list"); // or "choices"
   const [adding, setAdding] = useState(false);
-  const [sortOrder, setSortOrder] = useState("newest");
-  const [projectFilter, setProjectFilter] = useState("all");
+  const [open, setOpen] = useState(null);
+  const [picked, setPicked] = useState(null); // a Set while several are being chosen
+  const [sure, setSure] = useState(false); // asked whether the chosen ones may go
+  const [looked, setLooked] = useState("");
+  const [order, setOrder] = useState("newest");
+  const [shown, setShown] = useState(ROWS);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  // On the modal stack like every other dialog: Escape closes it, and keyboard
-  // shortcuts wait until it is gone.
+  // On the modal stack like every other dialog: Escape closes it, and keyboard shortcuts wait
+  // until it is gone.
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => registerModal(() => closeRef.current?.()), []);
+  const dialogRef = useDialogFocus();
 
   const refresh = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const [memoryRecords, chatProjects] = await Promise.all([api.memory(), api.chatProjects()]);
-      setRecords(memoryRecords);
-      setProjects(chatProjects);
-    } catch (requestError) {
-      setError(requestError.message || String(requestError));
-    } finally {
-      setLoading(false);
-    }
+    const [kept, asked, places, chatProjects, decided] = await Promise.all([
+      api.memory(), api.memoryCandidates(), api.memoryCategories(), api.chatProjects(), api.memoryChoices(),
+    ]);
+    setRecords(kept);
+    setWaiting(asked);
+    underAnswers.now(asked);
+    setCategories(places);
+    setProjects(chatProjects);
+    setChoices(decided);
+    decidedAboutMemory(decided);
   }, []);
 
-  useEffect(() => { refresh(); }, [refresh]);
-  const visibleRecords = useMemo(
-    () => sortRecords(
-      records.filter((record) => activeTab === "projects"
-        ? onProjectsTab(record)
-        : record.scope?.type !== "project" && fieldOf(record) === activeTab),
-      sortOrder,
-    ),
-    [activeTab, records, sortOrder],
+  /** Do something, then show how things are now. Whether it worked is the answer. */
+  const run = useCallback(async (work) => {
+    setError("");
+    try {
+      await work();
+      await refresh();
+      return true;
+    } catch (caught) {
+      setError(caught.message || String(caught));
+      return false;
+    }
+  }, [refresh]);
+
+  useEffect(() => { run(async () => {}).finally(() => setLoading(false)); }, [run]);
+
+  const found = useMemo(
+    () => sorted(records.filter((record) => inView(record, view, only) && matches(record, looked)), order),
+    [looked, only, order, records, view],
   );
-  // A deleted project, or one picked before a refresh removed it, falls back
-  // to every project rather than to an empty tab with no way back.
-  const activeProjectFilter = projectFilter !== "all"
-    && projects.some((project) => String(project.id) === projectFilter)
-    ? projectFilter
-    : "all";
-  const shownProjects = activeProjectFilter === "all"
-    ? projects
-    : projects.filter((project) => String(project.id) === activeProjectFilter);
-  // Project-field memories saved before scoping existed have no project at
-  // all, so they get their own group rather than disappearing.
-  const unassigned = visibleRecords.filter(
-    (record) => !projects.some((project) => belongsToProject(record, String(project.id))),
-  );
+  const category = view.startsWith("category:") ? categories.find((one) => `category:${one.key}` === view) : null;
+  const title = category?.name
+    || projects.find((project) => `project:${project.id}` === view)?.name
+    || { answer: "With that answer", pinned: "Always in mind", here: "Kept on this computer" }[view] || "Everything";
+
+  function choose(next) {
+    setView(next);
+    setSide("list");
+    setAdding(false);
+    setOpen(null);
+    setPicked(null);
+    setShown(ROWS);
+  }
+
+  function pick(id) {
+    setSure(false);
+    setPicked((chosen) => {
+      const next = new Set(chosen);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }
+
+  const chosen = picked ? found.filter((record) => picked.has(record.id)) : [];
+  const withChosen = async (work) => {
+    setSure(false);
+    if (await run(work)) setPicked(null);
+  };
 
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
       <section
-        className="neo-dialog neo-dialog-wide memory-dialog"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="neo-dialog memory-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="memory-dialog-title"
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="dialog-title-row">
-          <h2 id="memory-dialog-title">Memories</h2>
-          <button className="dialog-close" type="button" aria-label="Close" onClick={onClose}>×</button>
+          <h2 id="memory-dialog-title">Memory</h2>
+          <button className="dialog-close" type="button" aria-label="Close" onClick={onClose}><WorkspaceIcon name="close" /></button>
         </div>
-        <div className="memory-tabs" role="tablist" aria-label="Memory sections">
-          {MEMORY_TABS.map(([key, tabLabel]) => (
-            <button
-              key={key}
-              className={key === activeTab ? "active" : ""}
-              type="button"
-              role="tab"
-              aria-selected={key === activeTab}
-              onClick={() => setActiveTab(key)}
-            >
-              {tabLabel}
-            </button>
-          ))}
-        </div>
-        {error && <div className="neo-error">{error}</div>}
-        <div className="memory-sort-bar">
-          <label>
-            <span>Sort</span>
-            <select value={sortOrder} onChange={(event) => setSortOrder(event.target.value)}>
-              {SORT_OPTIONS.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
-            </select>
-          </label>
-          {activeTab === "projects" && projects.length > 0 && (
-            <label>
-              <span>Project</span>
-              <select value={activeProjectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
-                <option value="all">All projects</option>
-                {projects.map((project) => (
-                  <option key={project.id} value={String(project.id)}>{project.name}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <button className="neo-button" type="button" onClick={refresh} disabled={loading}>Refresh</button>
-          <button
-            className="neo-button memory-add-toggle"
-            type="button"
-            aria-expanded={adding}
-            onClick={() => setAdding((open) => !open)}
-          >
-            + Add memory
+        <p className="memory-lead">
+          <span role="status">{howItIs(choices)}</span>{" "}
+          <button type="button" className="memory-quiet" aria-pressed={side === "choices"} onClick={() => setSide(side === "choices" ? "list" : "choices")}>
+            {side === "choices" ? "Back to the memories" : "Change how it works"}
           </button>
-        </div>
-        <div className="memory-scroll">
-          {adding && (
-            <ManualMemory
-              key={activeTab}
-              refresh={refresh}
-              reportError={setError}
-              projects={projects}
-              field={activeTab}
-              onClose={() => setAdding(false)}
-            />
-          )}
-          {loading ? (
-            <p className="dialog-caption">Loading memories…</p>
-          ) : visibleRecords.length === 0 ? (
-            <p className="dialog-caption">No saved memories</p>
-          ) : activeTab === "projects" ? (
-            <>
-              {shownProjects.map((project) => {
-                const projectRecords = visibleRecords.filter((record) => belongsToProject(record, String(project.id)));
-                return (
-                  <section className="memory-project-group" key={project.id}>
-                    <h3>{project.name}</h3>
-                    {projectRecords.length ? projectRecords.map((record) => (
-                      <MemoryRecord key={record.id} record={record} refresh={refresh} reportError={setError} />
-                    )) : <p className="dialog-caption">No memories from this project yet.</p>}
-                  </section>
-                );
-              })}
-              {activeProjectFilter === "all" && unassigned.length > 0 && (
-                <section className="memory-project-group" key="__unassigned">
-                  <h3>Not linked to a project</h3>
-                  {unassigned.map((record) => (
-                    <MemoryRecord key={record.id} record={record} refresh={refresh} reportError={setError} />
-                  ))}
-                </section>
+        </p>
+        {error && <div className="neo-error" role="alert">{error}</div>}
+        <div className="memory-sides">
+          <Index view={side === "list" ? view : ""} choose={choose} records={records} categories={categories} projects={projects} run={run} />
+          {side === "choices" ? (
+            <div className="memory-scroll">
+              <MemoryChoices
+                choices={choices}
+                choose={(change) => run(() => api.chooseMemory(change))}
+                count={records.length}
+                waiting={waiting.length}
+                refresh={refresh}
+                reportError={setError}
+              />
+            </div>
+          ) : (
+            <div className="memory-list">
+              <div className="memory-bar">
+                <h3>{title}</h3>
+                {category?.own && <OwnCategory key={category.key} category={category} count={found.length} run={run} onRemoved={() => choose("all")} />}
+                <button className={`neo-button${adding || open ? "" : " primary"}`} type="button" aria-expanded={adding} onClick={() => { setAdding((now) => !now); setOpen(null); }}>
+                  <WorkspaceIcon name="plus" />Add a memory
+                </button>
+              </div>
+              {(records.length > 6 || looked) && (
+                <div className="memory-find">
+                  <input type="search" aria-label="Find a memory" placeholder="Find" value={looked} onChange={(event) => { setLooked(event.target.value); setShown(ROWS); }} />
+                  <select value={order} aria-label="Order" onChange={(event) => setOrder(event.target.value)}>
+                    {SORT_OPTIONS.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+                  </select>
+                  <button type="button" className="memory-quiet" aria-pressed={picked !== null} onClick={() => { setPicked(picked ? null : new Set()); setSure(false); setOpen(null); }}>
+                    {picked ? "Done" : "Choose several"}
+                  </button>
+                </div>
               )}
-            </>
-          ) : visibleRecords.map((record) => (
-            <MemoryRecord key={record.id} record={record} refresh={refresh} reportError={setError} />
-          ))}
+              {picked && (
+                <div className="memory-chosen" role="group" aria-label="With the chosen memories">
+                  <button type="button" className="memory-quiet" onClick={() => { setSure(false); setPicked(new Set(chosen.length === found.length ? [] : found.map((record) => record.id))); }}>
+                    {chosen.length === found.length && found.length ? "None" : "All"}
+                  </button>
+                  <span role="status">{chosen.length} chosen</span>
+                  <select
+                    value=""
+                    aria-label="Move the chosen memories to"
+                    disabled={!chosen.length}
+                    onChange={(event) => {
+                      const to = event.target.value;
+                      withChosen(async () => { for (const record of chosen) await api.updateMemory(record.id, { category: to }); });
+                    }}
+                  >
+                    <option value="" disabled>Move to</option>
+                    {categories.map((one) => <option key={one.key} value={one.key}>{one.name}</option>)}
+                  </select>
+                  <button
+                    type="button"
+                    className="neo-button danger"
+                    disabled={!chosen.length}
+                    onClick={() => (sure ? withChosen(async () => {
+                      for (let at = 0; at < chosen.length; at += 100) {
+                        await api.forgetMemories({ ids: chosen.slice(at, at + 100).map((record) => record.id) });
+                      }
+                    }) : setSure(true))}
+                  >
+                    {sure ? `Forget ${chosen.length} for good` : `Forget ${chosen.length > 1 ? "them" : "it"}`}
+                  </button>
+                  {sure && <button type="button" className="neo-button" onClick={() => setSure(false)}>Keep</button>}
+                </div>
+              )}
+              <div className="memory-scroll">
+                {adding && <NewMemory key={view} view={view} categories={categories} projects={projects} run={run} onClose={() => setAdding(false)} />}
+                {view === "all" && !looked && <Waiting entries={waiting} run={run} />}
+                {found.slice(0, shown).map((record) => (
+                  <section key={record.id} className="memory-record" data-memory-id={record.id}>
+                    {picked && <input type="checkbox" aria-label={worded(record)} checked={picked.has(record.id)} onChange={() => pick(record.id)} />}
+                    <div className="memory-record-main">
+                      <p>{worded(record)}</p>
+                      <p className="memory-facts">{facts(record, { view, categories }).map((fact) => <span key={fact}>{fact}</span>)}</p>
+                    </div>
+                    {!picked && (
+                      <button
+                        className="memory-quiet"
+                        type="button"
+                        aria-expanded={open === record.id}
+                        aria-label={`Change: ${worded(record)}`}
+                        onClick={() => { setOpen(open === record.id ? null : record.id); setAdding(false); }}
+                      >
+                        Change
+                      </button>
+                    )}
+                    {open === record.id && <Editor record={record} categories={categories} projects={projects} run={run} onClose={() => setOpen(null)} />}
+                  </section>
+                ))}
+                {found.length > shown && (
+                  <button type="button" className="neo-button memory-more" onClick={() => setShown(shown + ROWS)}>Show {Math.min(ROWS, found.length - shown)} more</button>
+                )}
+                {loading ? <p className="memory-empty" role="status">Loading</p> : !found.length && !adding && !error && (
+                  <div className="memory-empty">
+                    <strong>{looked ? "Nothing found" : "Nothing here yet"}</strong>
+                    <p>
+                      {looked ? "Try fewer or other words."
+                        : category?.about ? `This is for: ${category.about.charAt(0).toLowerCase()}${category.about.slice(1)}. Tell Neo in a chat, or add it here.`
+                          : "Tell Neo something in a chat, for example “Remember that my sister's wedding is on 12 March.” Or add it here."}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </section>
     </div>

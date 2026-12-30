@@ -37,6 +37,11 @@ const TOOL_GROUP_ROWS = [
     description: "Read the calendar, and propose adding, changing, or removing events (always asks first).",
   },
   {
+    key: "computer",
+    label: "Your computer",
+    description: "Open your apps, read what they show, press buttons and type. Switch it on in Settings, under Your computer.",
+  },
+  {
     key: "gallery",
     label: "Gallery",
     description: "Find and read images you have shown Neo before, by what was in them.",

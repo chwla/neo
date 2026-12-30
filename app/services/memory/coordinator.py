@@ -187,7 +187,7 @@ class MemoryMutationCoordinator:
         self,
         context: MemoryExecutionContext,
         *,
-        limit: int = 200,
+        limit: int | None = None,
         include_archived: bool = False,
     ) -> tuple[CanonicalMemorySnapshot, ...]:
         owner = self._require_canonical_query_context(context)

@@ -1,15 +1,41 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api } from "./api.js";
+import { Modal } from "./App.jsx";
 import CodebaseIndex from "./CodebaseIndex.jsx";
+import FolderBrowser from "./FolderBrowser.jsx";
 import GitCheckpoints from "./GitCheckpoints.jsx";
 import TestRunner from "./TestRunner.jsx";
 import Icon from "./WorkspaceIcon.jsx";
+import "./workspace.css";
 
 function formatBytes(value) {
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const filesIn = (repo) => `${repo.indexed_file_count} ${repo.indexed_file_count === 1 ? "file" : "files"}`;
+/** Whether what Neo changes is the person's own folder. */
+const whereItWorks = (repo) => (repo.access === "live" ? "Neo works in it" : "Neo works on a copy");
+
+/** Looking for the folder instead of typing where it is. */
+function ChooseFolder({ onChoose, onClose }) {
+  const [view, setView] = useState(null);
+  return (
+    <Modal title="Choose a folder" onClose={onClose} className="open-folder">
+      <div className="open-folder-body">
+        <FolderBrowser onSelect={onChoose} onViewChange={setView} selectLabel="Choose"
+          selectTitle={(entry) => `Choose ${entry.display_path || entry.path}`} />
+        <div className="open-folder-actions">
+          {view?.display_path && <p className="open-folder-selected">You are in <code>{view.display_path}</code></p>}
+          <button className="ws-primary" type="button" onClick={() => onChoose(view.path)} disabled={!view?.can_attach}>
+            Choose this folder
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
 }
 
 export default function Repos({ onOpenFile, projectId = null, compact = false }) {
@@ -18,7 +44,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
   const [files, setFiles] = useState([]);
   const [path, setPath] = useState("");
   const [name, setName] = useState("");
-  const [confirm, setConfirm] = useState(false);
+  const [access, setAccess] = useState("");
   const [query, setQuery] = useState("");
   const [extension, setExtension] = useState("");
   const [language, setLanguage] = useState("");
@@ -28,6 +54,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [registering, setRegistering] = useState(false);
   const [tab, setTab] = useState("files");
+  const [choosing, setChoosing] = useState(false);
 
   const loadRepos = useCallback(async () => {
     const data = await api.reposList({ projectId });
@@ -50,22 +77,24 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
 
   async function register(event) {
     event.preventDefault();
-    if (!path.trim() || !confirm) return;
+    if (!path.trim() || !access) return;
     setBusy(true); setMessage("");
     try {
       const data = await api.registerRepo({
         path: path.trim(), name: name.trim() || null,
-        project_id: projectId || selectedProjectId || null, confirm: true,
+        project_id: projectId || selectedProjectId || null, confirm: true, access,
       });
-      setPath(""); setName(""); setConfirm(false); setSelected(data.repo); setRegistering(false);
+      setPath(""); setName(""); setAccess(""); setSelected(data.repo); setRegistering(false);
       await loadRepos(); await loadFiles(data.repo.id);
-      setMessage("Repository copied into Neo's managed workspace. The original was not changed.");
+      setMessage(access === "live"
+        ? "Added. Neo works in this folder itself."
+        : "Added. Neo works on a copy, and your folder stays as it is.");
     } catch (error) { setMessage(error.message); }
     finally { setBusy(false); }
   }
 
   async function remove() {
-    if (!selected || !window.confirm(`Remove ${selected.name} from Neo's repo index?`)) return;
+    if (!selected || !window.confirm(`Take ${selected.name} off the list? The folder on your computer stays as it is.`)) return;
     await api.deleteRepo(selected.id); setSelected(null); setFiles([]); await loadRepos();
   }
 
@@ -74,16 +103,22 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
 
   const registerForm = (
     <form className="ws-register" onSubmit={register}>
+      <div className="ws-folder">
+        <label className="ws-field">
+          <span>Where the folder is</span>
+          <input
+            value={path}
+            onChange={(event) => setPath(event.target.value)}
+            placeholder="The whole path, for example /home/me/my-app"
+          />
+        </label>
+        <button className="neo-button" type="button" onClick={() => setChoosing(true)}>Choose…</button>
+      </div>
+      {choosing && (
+        <ChooseFolder onChoose={(chosen) => { setPath(chosen); setChoosing(false); }} onClose={() => setChoosing(false)} />
+      )}
       <label className="ws-field">
-        <span>Folder path</span>
-        <input
-          value={path}
-          onChange={(event) => setPath(event.target.value)}
-          placeholder="/absolute/path/to/project"
-        />
-      </label>
-      <label className="ws-field">
-        <span>Display name</span>
+        <span>Name</span>
         <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Optional" />
       </label>
       {!compact && (
@@ -95,30 +130,37 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
           </select>
         </label>
       )}
-      <label className="ws-consent">
-        <input type="checkbox" checked={confirm} onChange={(event) => setConfirm(event.target.checked)} />
-        <span>Copy supported text files into Neo-managed storage. The original folder stays untouched.</span>
-      </label>
-      <button className="ws-primary" type="submit" disabled={busy || !path.trim() || !confirm}>
-        {busy ? "Registering…" : "Register repository"}
+      {/* Neither is chosen beforehand: it decides whether the person's own files change. */}
+      <div role="radiogroup" aria-label="Where Neo works" className="ws-choices">
+        {[
+          ["live", "Work in this folder", "What Neo changes, it changes there."],
+          ["managed", "Work on a copy", "Your folder stays as it is until you bring a change over, and Neo can keep points to go back to."],
+        ].map(([kind, label, help]) => (
+          <label className="ws-consent" key={kind}>
+            <input type="radio" name="repo-access" checked={access === kind} onChange={() => setAccess(kind)} />
+            <span><strong>{label}</strong> {help}</span>
+          </label>
+        ))}
+      </div>
+      <button className="neo-button primary" type="submit" disabled={busy || !path.trim() || !access}>
+        {busy ? "Reading the folder…" : "Add the folder"}
       </button>
     </form>
   );
 
   const detail = !selected ? (
     <div className="ws-blank">
-      <div className="ws-blank-mark"><Icon name="repo" /></div>
-      <h2>No repository selected</h2>
-      <p>Register a folder to copy its text files into Neo's managed workspace, then browse, index and test it here.</p>
+      <h2>Your code, in one place</h2>
+      <p>Add a folder with code to search it, run its tests and let Neo work on it.</p>
     </div>
   ) : (
     <>
       <div className="ws-toolbar">
         <div className="ws-toolbar-state">
           <span className="ws-toolbar-title">{selected.name}</span>
-          <span className="ws-meta">{selected.indexed_file_count} indexed</span>
-          <span className="ws-meta">{formatBytes(selected.total_bytes)}</span>
-          <span className="ws-badge mute">{selected.status}</span>
+          <span>{filesIn(selected)}</span>
+          <span>{formatBytes(selected.total_bytes)}</span>
+          <span>{whereItWorks(selected)}</span>
         </div>
         <div className="ws-toolbar-actions">
           <button className="ws-action danger" type="button" onClick={remove}>
@@ -129,7 +171,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
       </div>
 
       <nav className="ws-tabs" aria-label="Repository sections">
-        {[["files", "Files", files.length], ["index", "Index", null], ["tests", "Tests", null], ["git", "Git", null]].map(
+        {[["files", "Files", files.length], ["index", "Index", null], ["tests", "Tests", null], ["git", "Go back", null]].map(
           ([key, label, count]) => (
             <button
               key={key}
@@ -155,16 +197,16 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
                   <input
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
-                    placeholder="Search paths and content"
-                    aria-label="Search repository files"
+                    placeholder="Search names and text"
+                    aria-label="Search the files of this folder"
                   />
                 </div>
-                <select value={extension} onChange={(event) => setExtension(event.target.value)} aria-label="Extension">
-                  <option value="">All extensions</option>
+                <select value={extension} onChange={(event) => setExtension(event.target.value)} aria-label="Kind of file">
+                  <option value="">Every kind</option>
                   {extensions.map((item) => <option key={item}>{item}</option>)}
                 </select>
                 <select value={language} onChange={(event) => setLanguage(event.target.value)} aria-label="Language">
-                  <option value="">All languages</option>
+                  <option value="">Every language</option>
                   {languages.map((item) => <option key={item}>{item}</option>)}
                 </select>
               </div>
@@ -175,15 +217,15 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
                   {files.map((item) => (
                     <button type="button" key={item.id} className="ws-tile" onClick={() => onOpenFile?.(item.file_id)}>
                       <strong>{item.relative_path}</strong>
-                      <span className="ws-badge mute">{item.language || "text"}</span>
+                      <span>{item.language || "text"}</span>
                       <span>{formatBytes(item.size_bytes)}</span>
                     </button>
                   ))}
                 </div>
               )}
               <p className="ws-help">
-                {selected.metadata.ignored_files || 0} ignored files · {selected.metadata.ignored_dirs || 0} ignored
-                folders · indexed {selected.indexed_at ? new Date(selected.indexed_at).toLocaleString() : "pending"}
+                {selected.indexed_at ? `Read on ${new Date(selected.indexed_at).toLocaleString()}` : "Not read yet"}
+                {" · "}left out: {selected.metadata.ignored_files || 0} files and {selected.metadata.ignored_dirs || 0} folders
               </p>
             </section>
           )}
@@ -198,18 +240,18 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
   // Inside a project the page chrome belongs to the project, so render a flat section.
   if (compact) {
     return (
-      <div className="ws-embedded">
+      <div>
         <section className="ws-section">
           <div className="ws-section-head">
             <h3 className="ws-section-title">Repositories</h3>
             <button className="ws-action" type="button" onClick={() => setRegistering((value) => !value)}>
-              <Icon name="plus" />
-              {registering ? "Cancel" : "Register"}
+              {!registering && <Icon name="plus" />}
+              {registering ? "Cancel" : "Add"}
             </button>
           </div>
           {registering && registerForm}
           {repos.length === 0 ? (
-            <p className="ws-empty-line">No repositories registered.</p>
+            <p className="ws-empty-line">No code folders yet.</p>
           ) : (
             <div className="ws-tiles">
               {repos.map((repo) => (
@@ -220,7 +262,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
                   onClick={() => setSelected(selected?.id === repo.id ? null : repo)}
                 >
                   <strong>{repo.name}</strong>
-                  <span>{repo.indexed_file_count} files</span>
+                  <span>{filesIn(repo)}</span>
                   <span>{formatBytes(repo.total_bytes)}</span>
                 </button>
               ))}
@@ -243,13 +285,10 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
     <div className="ws">
       <aside className="ws-rail">
         <header className="ws-rail-head">
-          <div className="ws-rail-top">
-            <span className="ws-rail-count">{repos.length} repo{repos.length === 1 ? "" : "s"}</span>
-          </div>
-          <h1 className="ws-rail-title">Repositories</h1>
-          <button className="ws-primary" type="button" onClick={() => setRegistering((value) => !value)}>
-            <Icon name="plus" />
-            {registering ? "Cancel" : "Register repository"}
+          <div className="ws-rail-top"><h1 className="ws-rail-title">Repositories</h1></div>
+          <button className={`neo-button${registering || selected ? "" : " primary"}`} type="button" onClick={() => setRegistering((value) => !value)}>
+            {!registering && <Icon name="plus" />}
+            {registering ? "Cancel" : "Add a code folder"}
           </button>
         </header>
 
@@ -258,7 +297,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
         <div className="ws-list">
           {repos.length === 0 ? (
             <div className="ws-list-empty">
-              <p>No repositories registered.</p>
+              <p>No code folders yet.</p>
             </div>
           ) : repos.map((repo) => (
             <button
@@ -270,9 +309,10 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
               <span className="ws-row-head">
                 <span className="ws-row-title">{repo.name}</span>
               </span>
-              <span className="ws-row-meta">
-                <span className="ws-badge mute">{repo.status}</span>
-                <span className="ws-row-more">{repo.indexed_file_count} files · {formatBytes(repo.total_bytes)}</span>
+              <span className="ws-facts">
+                <span>{whereItWorks(repo)}</span>
+                <span>{filesIn(repo)}</span>
+                <span>{formatBytes(repo.total_bytes)}</span>
               </span>
             </button>
           ))}

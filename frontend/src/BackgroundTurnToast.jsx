@@ -9,6 +9,8 @@ const OUTCOMES = {
   "run.failed": "Stopped with an error",
   "run.cancelled": "Stopped",
   "run.interrupted": "Interrupted when Neo stopped",
+  "workflow.waiting": "Waiting for your OK",
+  "workflow.done": "Workflow finished",
 };
 
 /**
@@ -61,7 +63,7 @@ export default function BackgroundTurnToast({ notices, chatTitles, onOpen, onDis
         if (shown?.kind !== "page") return;
         shown.notification.onclick = () => {
           window.focus();
-          onOpen(notice.chatId);
+          onOpen(notice.chatId, notice.outcome);
           shown.notification.close();
         };
       });
@@ -89,7 +91,7 @@ export default function BackgroundTurnToast({ notices, chatTitles, onOpen, onDis
             className="reminder-toast-body reminder-toast-open"
             type="button"
             onClick={() => {
-              onOpen(notice.chatId);
+              onOpen(notice.chatId, notice.outcome);
               onDismiss(notice.id);
             }}
           >

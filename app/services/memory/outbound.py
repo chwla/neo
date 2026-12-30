@@ -1,10 +1,13 @@
 """What leaves this computer for a model elsewhere: memory, and the messages around it.
 
-Recall already leaves out sensitive memories and anything holding a credential or a standing
-permission. This is the last check before a request goes to a model that does not run here:
-any ``<memory>`` block that is sensitive or still holds such a value (stored before Neo knew
-to refuse it, or written by a path that missed it) is taken out, and the model is told that
-some details were withheld, so it neither invents them nor claims to know them.
+No memory goes along at all unless the person allowed it (``choices``): not the remembered
+facts, not the preferences they saved for every answer. The rest is for when they did.
+
+Recall leaves out anything holding a credential or a standing permission, and marks what is
+sensitive to stay here. This is the last check before a request goes to a model that does not
+run here: any ``<memory>`` block that is to stay, or still holds such a value (stored before
+Neo knew to refuse it, or written by a path that missed it), is taken out, and the model is told
+that some details were withheld, so it neither invents them nor claims to know them.
 
 The same goes for the messages themselves: a likely credential in what any message says, or in
 the arguments of a tool call, is replaced in the copy that is sent. The conversation keeps its
@@ -27,16 +30,36 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from app.services.memory import credentials
+from app.services.memory import choices, credentials
+from app.services.memory.prompt import STAYS_HERE
 
 _LOG = logging.getLogger("neo.memory.outbound")
 
 _BLOCK = re.compile(r"<memory(?P<attrs>\s[^>]*)?>\n(?P<body>.*?)\n</memory>\n?", re.DOTALL)
 _SENSITIVE_DISPLAY = "[sensitive memory]"
+
+
+def holds_memory(text: str) -> bool:
+    return re.search(r"<memory[\s>]", text) is not None
+
+
 WITHHELD_NOTE = (
     "Some remembered details were withheld from this model. Do not guess them; "
     "the person can tell you if they are needed."
 )
+KEPT_PRIVATE_NOTE = (
+    "The person keeps what Neo remembers about them on this computer, so you do not see it. If "
+    "they ask what you remember, say that, and that Neo's Memory page lets them share it."
+)
+#: Neo's own line at the end of a message (``chat._saved_preferences``).
+_WISHES = re.compile(r"^\(Follow my saved preferences?: .*\)$", re.MULTILINE)
+#: The same for wishes the person keeps on this computer: a line of their own, above it.
+_WISHES_HERE = re.compile(
+    r"^\(Follow my private saved preferences?: .*\)"
+    r"(?P<more>\n(?=\(Follow my saved preferences?: ))?",
+    re.MULTILINE,
+)
+_NO_WISHES = "(Follow my saved preference: none for this message.)"
 #: Stands in for a text that could not be checked, or not be made safe to send.
 OMITTED = "[Left out: Neo could not check this text for passwords or other credentials.]"
 
@@ -66,23 +89,30 @@ _PASSES = 3
 _Clean = Callable[[str, str], str]
 
 
-def _withheld(attrs: str, body: str) -> bool:
+def _withheld(attrs: str, body: str, leaves: bool = True) -> bool:
     text = html.unescape(body).strip()
     if 'sensitivity="sensitive"' in (attrs or "") or text == _SENSITIVE_DISPLAY:
+        return True
+    if leaves and STAYS_HERE in (attrs or ""):
         return True
     return credentials.PLACEHOLDER in text or len(_checked(credentials.find(text))) > 0
 
 
-def filter_text(text: str) -> tuple[str, int]:
-    """``text`` without the memory blocks a remote model may not see, and how many went."""
+def filter_text(text: str, *, leaves: bool = True) -> tuple[str, int]:
+    """``text`` without the memory blocks a remote model may not see, and how many went.
 
+    ``leaves=False``: it stays on this computer, so what the person keeps here may stay in.
+    """
+
+    if leaves:
+        text = _without_private_wishes(text)
     if "<memory" not in text:
         return text, 0
     removed = 0
 
     def drop(match: re.Match[str]) -> str:
         nonlocal removed
-        if _withheld(match.group("attrs") or "", match.group("body")):
+        if _withheld(match.group("attrs") or "", match.group("body"), leaves):
             removed += 1
             return ""
         return match.group(0)
@@ -91,6 +121,20 @@ def filter_text(text: str) -> tuple[str, int]:
     if removed:
         filtered = filtered.rstrip("\n") + "\n" + WITHHELD_NOTE
     return filtered, removed
+
+
+def _without_private_wishes(text: str) -> str:
+    return _WISHES_HERE.sub(lambda line: "" if line["more"] else _NO_WISHES, text)
+
+
+def without_memory(text: str, _name: str = "") -> str:
+    """``text`` without anything Neo remembers: for a model the person did not allow to see it."""
+
+    text = _WISHES.sub(_NO_WISHES, _without_private_wishes(text))
+    if "<memory" not in text:
+        return text
+    kept = _BLOCK.sub("", text)
+    return text if kept == text else kept.rstrip("\n") + "\n" + KEPT_PRIVATE_NOTE
 
 
 # --------------------------------------------------------------------------- detection
@@ -367,6 +411,8 @@ def for_remote(messages: Sequence[Any]) -> list[Any]:
 
     messages = list(messages)
     try:
+        if not choices.with_online_models():
+            messages = [_message(message, without_memory) for message in messages]
         check = _Check()
         for message in messages:
             _message(message, check.note)

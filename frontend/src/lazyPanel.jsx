@@ -25,7 +25,7 @@ class PanelErrorBoundary extends Component {
 // once, with no loading flash; one that is not keeps the fallback above. An
 // open panel never swaps component type under its own state. A part that appears only
 // when there is something to say passes `null` as its fallback.
-export function lazyPanel(load, fallback = <p role="status" aria-live="polite">Loading…</p>) {
+export function lazyPanel(load, fallback = <p className="view-loading" role="status" aria-live="polite">Loading…</p>) {
   let resolved = null;
   let inflight = null;
   const preload = () => {

@@ -28,6 +28,7 @@ const VIEW_TITLES = {
   projects: "Projects",
   tasks: "Tasks",
   calendar: "Calendar",
+  workflows: "Workflows",
   files: "Files",
   gallery: "Gallery",
   repos: "Repositories",

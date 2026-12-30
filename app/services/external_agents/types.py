@@ -132,6 +132,8 @@ class InvocationContext(BaseModel):
     #: the CLI's own configured level applies.
     effort: str | None = None
     unsafe: bool = False
+    #: Arguments that put this CLI's own sandbox in charge (``own_sandbox``).
+    sandbox_args: list[str] = Field(default_factory=list)
 
 
 class Invocation(BaseModel):

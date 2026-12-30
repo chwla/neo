@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api.js";
+import Icon from "./WorkspaceIcon.jsx";
+import "./localAi.css";
 
 // How each verdict is worded on screen. The backend decides which tier a model is in;
 // this only names it. Never a number, and never a unit.
@@ -106,23 +108,22 @@ export function rememberGoals(goals) {
 
 function GoalPicker({ goals, selected, onToggle, heading, children }) {
   return (
-    <section className="lm-goals">
-      <h2 className="lm-goals-heading">{heading}</h2>
-      <p className="lm-goal-hint">Choose as many as you like.</p>
-      <div className="lm-goal-grid" role="group" aria-label={heading}>
+    <section className="la-ask">
+      <h2>{heading}</h2>
+      <p className="la-small">Choose as many as you like.</p>
+      <div className="la-goals" role="group" aria-label={heading}>
         {goals.map((goal) => {
           const on = selected.includes(goal.id);
           return (
             <button
               key={goal.id}
               type="button"
-              className={`lm-goal${on ? " selected" : ""}`}
+              className={`la-goal${on ? " on" : ""}`}
               aria-pressed={on}
               onClick={() => onToggle(goal.id)}
             >
-              <span className="lm-goal-check" aria-hidden="true" />
-              <span className="lm-goal-label">{goal.label}</span>
-              <span className="lm-goal-detail">{goal.detail}</span>
+              <i aria-hidden="true">{on ? <Icon name="check" /> : null}</i>
+              <span>{goal.label}<small>{goal.detail}</small></span>
             </button>
           );
         })}
@@ -132,19 +133,19 @@ function GoalPicker({ goals, selected, onToggle, heading, children }) {
   );
 }
 
-// Once there are results the question is a filter, so it shrinks to one row of chips.
-// The description each card carried is still there, on hover.
+// Once there are results the question is a filter, so it shrinks to one row of switches.
+// The description each one carried is still there, on hover.
 export function GoalChips({ goals, selected, onToggle }) {
   return (
-    <div className="lm-chipbar" role="group" aria-label="What do you want it for?">
-      <span className="lm-chipbar-label">Use it for</span>
+    <div className="la-chips" role="group" aria-label="What do you want it for?">
+      <span>Use it for</span>
       {goals.map((goal) => {
         const on = selected.includes(goal.id);
         return (
           <button
             key={goal.id}
             type="button"
-            className={`lm-chip${on ? " on" : ""}`}
+            className={`la-chip${on ? " on" : ""}`}
             aria-pressed={on}
             title={goal.detail}
             onClick={() => onToggle(goal.id)}
@@ -157,11 +158,16 @@ export function GoalChips({ goals, selected, onToggle }) {
   );
 }
 
+/** The specifications side by side, set apart by space. */
+export function Specs({ parts }) {
+  return <p className="la-figures">{parts.filter(Boolean).map((part) => <span key={part}>{part}</span>)}</p>;
+}
+
 // The three things anyone deciding wants to know, as labelled sentences rather than a
 // bulleted list -- the label is what makes each one findable at a glance.
 function PlainFacts({ plain }) {
   return (
-    <dl className="lm-plainfacts">
+    <dl className="la-facts">
       <div>
         <dt>Speed</dt>
         <dd>{plain.speed}</dd>
@@ -181,48 +187,42 @@ function PlainFacts({ plain }) {
 function InstallButton({ item, state, onInstall, onCancel, primary = false }) {
   const oneClick = item.install_options?.[0]?.kind === "one_click";
   if (item.installed) {
-    return <p className="lm-installed">Already on this computer.</p>;
+    return <p className="la-small">Already on this computer.</p>;
   }
   if (!oneClick) {
-    return <p className="lm-note-manual">This one has to be set up by hand.</p>;
+    return <p className="la-small">This one has to be set up by hand.</p>;
   }
 
   const busy = state?.status === "working";
   return (
-    <div className="lm-install">
-      <div className="lm-install-actions">
+    <div className="la-install">
+      <div className="la-buttons">
         <button
           type="button"
-          className={`neo-button${primary ? " primary" : ""} lm-install-button`}
+          className={`neo-button${primary ? " primary" : ""}`}
           onClick={() => onInstall(item)}
           disabled={busy}
         >
-          {busy ? "Setting up…" : "Set this up for me"}
+          {busy ? "Setting up" : "Set this up for me"}
         </button>
-        {busy ? (
-          <button
-            type="button"
-            className="neo-button secondary lm-cancel-button"
-            onClick={() => onCancel(item)}
-          >
-            Cancel
-          </button>
+        {busy ? <button type="button" className="neo-button" onClick={() => onCancel(item)}>Cancel</button> : null}
+        {state?.downloadUrl ? (
+          <a className="la-link" href={state.downloadUrl} target="_blank" rel="noreferrer">Get Ollama</a>
         ) : null}
       </div>
       {state?.message ? (
-        <p className={`lm-install-status lm-install-${state.status}`}>{state.message}</p>
+        <p className={state.status === "failed" ? "la-problem" : "la-small"} role="status">{state.message}</p>
       ) : null}
-      {busy && typeof state.percent === "number" ? (
-        <div className="lm-bar" role="progressbar" aria-valuenow={state.percent}
-             aria-valuemin={0} aria-valuemax={100}>
-          <div className="lm-bar-fill" style={{ width: `${state.percent}%` }} />
-        </div>
-      ) : null}
-      {state?.downloadUrl ? (
-        <a className="lm-install-link" href={state.downloadUrl} target="_blank" rel="noreferrer">
-          Get Ollama
-        </a>
-      ) : null}
+      {busy && typeof state.percent === "number" ? <Progress percent={state.percent} label={`Downloading ${item.model.display_name}`} /> : null}
+    </div>
+  );
+}
+
+/** How far a download is. */
+export function Progress({ percent, label }) {
+  return (
+    <div className="la-bar" role="progressbar" aria-label={label} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+      <span style={{ width: `${percent}%` }} />
     </div>
   );
 }
@@ -230,34 +230,26 @@ function InstallButton({ item, state, onInstall, onCancel, primary = false }) {
 function ModelRow({ item, expanded, onToggle, installState, onInstall, onCancelInstall }) {
   const { model, fit, plain } = item;
   return (
-    <li className={`lm-row lm-row-${fit.tier}${expanded ? " open" : ""}`}>
-      <button
-        type="button"
-        className="lm-row-main"
-        aria-expanded={expanded}
-        onClick={() => onToggle(model.id)}
-      >
-        <span className="lm-row-name">{model.display_name}</span>
-        {item.installed ? <span className="lm-badge">Installed</span> : null}
-        <span className="lm-row-short">{plain.short}</span>
-        <span className="lm-row-chevron" aria-hidden="true" />
-      </button>
+    <li className="la-item">
+      <div className="la-item-main">
+        <button type="button" className="la-more" aria-expanded={expanded} onClick={() => onToggle(model.id)}>
+          <Icon name="next" />{model.display_name}
+        </button>
+        {item.installed ? <em>On this computer</em> : null}
+        <span>{plain.short.split(" · ").join(", ")}</span>
+      </div>
       {expanded ? (
-        <div className="lm-row-detail">
-          <p className="lm-row-fit">{plain.fit}</p>
+        <div className="la-details">
+          <p>{plain.fit}</p>
           <PlainFacts plain={plain} />
-          {fit.data_caveat ? <p className="lm-caveat">{fit.data_caveat}</p> : null}
-          <div className="lm-row-foot">
-            <InstallButton
-              item={item}
-              state={installState}
-              onInstall={onInstall}
-              onCancel={onCancelInstall}
-            />
-            <p className="lm-maker">
-              {String(model.id).split("/")[0]} · {model.license || "Licence not stated"}
-            </p>
-          </div>
+          {fit.data_caveat ? <p className="la-caveat">{fit.data_caveat}</p> : null}
+          <InstallButton
+            item={item}
+            state={installState}
+            onInstall={onInstall}
+            onCancel={onCancelInstall}
+          />
+          <p className="la-small">Made by {String(model.id).split("/")[0]}. {model.license ? `Licence: ${model.license}` : "Licence not stated"}.</p>
         </div>
       ) : null}
     </li>
@@ -414,7 +406,7 @@ export default function LocalModels({ onModelReady }) {
     const id = item.model.id;
     setInstalls((current) => ({
       ...current,
-      [id]: { status: "working", message: "Starting…", percent: 0 },
+      [id]: { status: "working", message: "Starting", percent: 0 },
     }));
 
     let finished = false;
@@ -485,14 +477,13 @@ export default function LocalModels({ onModelReady }) {
 
   if (asking) {
     return (
-      <div className="ws-panel lm lm-ask">
-        <div className="lm-ask-inner">
-          <header className="lm-ask-head">
-            <h1 className="lm-title">Run AI on this computer</h1>
-            <p className="lm-sub">
-              Neo can run AI models on your own machine. Nothing you type leaves it.
-            </p>
-          </header>
+      <div className="ws-panel la">
+        <div className="la-inner">
+          <h1>Run AI on this computer</h1>
+          <p className="la-lead">
+            A model is the AI that writes the answers. Neo can run one here, so what you ask it stays on
+            this computer. Web searches still send your search words out.
+          </p>
           <GoalPicker
             goals={goals}
             selected={chosen}
@@ -500,17 +491,12 @@ export default function LocalModels({ onModelReady }) {
             heading="What do you want to use it for?"
           >
             {goals.length ? (
-              <button
-                type="button"
-                className="neo-button primary lm-goal-continue"
-                onClick={finishQuestion}
-                disabled={!chosen.length}
-              >
+              <button type="button" className="neo-button primary" onClick={finishQuestion} disabled={!chosen.length}>
                 {chosen.length > 1 ? `Show models for these ${chosen.length}` : "Show me models"}
               </button>
             ) : null}
           </GoalPicker>
-          <p className="lm-quiet">
+          <p className="la-small">
             {machine
               ? "Neo has finished looking at your computer."
               : "Neo is looking at your computer while you decide."}
@@ -521,108 +507,87 @@ export default function LocalModels({ onModelReady }) {
   }
 
   return (
-    <div className="ws-panel lm">
-      <div className="lm-inner">
-        <header className="lm-head">
-          <div className="lm-head-text">
-            <h1 className="lm-title">Models on this computer</h1>
-            <p className="lm-verdict">
-              {machine ? machine.summary : "Looking at what this computer can do…"}
-            </p>
-            {machine ? <p className="lm-specline">{specLine(machine)}</p> : null}
+    <div className="ws-panel la">
+      <div className="la-inner">
+        <header className="la-head">
+          <h1>Models on this computer</h1>
+          <div className="la-head-actions">
+            <button type="button" className="neo-button" onClick={rescan} disabled={rescanning}>
+              {rescanning ? "Checking" : "Check again"}
+            </button>
           </div>
-          <button type="button" className="lm-rescan" onClick={rescan} disabled={rescanning}>
-            {rescanning ? "Checking…" : "Check again"}
-          </button>
+          <p className="la-lead">{machine ? machine.summary : "Looking at what this computer can do."}</p>
+          {machine ? <Specs parts={specLine(machine).split(" · ")} /> : null}
         </header>
 
         {(machine?.probe_notes || []).map((note) => (
-          <p key={note.code} className={`lm-note lm-note-${note.severity}`}>
+          <p key={note.code} className={`la-note${note.severity === "warning" ? " warn" : ""}`}>
             {note.message}
           </p>
         ))}
 
-        {error ? <div className="neo-error lm-error">{error}</div> : null}
+        {error ? <div className="neo-error" role="alert">{error}</div> : null}
 
         <GoalChips goals={goals} selected={chosen} onToggle={toggleOnResults} />
 
         {loading ? (
-          <p className="lm-quiet">Working out what runs best here…</p>
+          <p className="la-checking" role="status">Working out what runs best here</p>
         ) : (
           <>
             {grouped.top ? (
-              <section className="lm-top">
-                <div className="lm-top-main">
-                  <p className="lm-flag">Best for this</p>
-                  <h2 className="lm-top-name">
-                    {grouped.top.model.display_name}
-                    {grouped.top.installed ? <span className="lm-badge">Installed</span> : null}
-                  </h2>
-                  <p className="lm-top-fit">{grouped.top.plain.fit}</p>
-                  <PlainFacts plain={grouped.top.plain} />
-                </div>
-                <div className="lm-top-action">
-                  <InstallButton
-                    item={grouped.top}
-                    state={installs[grouped.top.model.id]}
-                    onInstall={install}
-                    onCancel={cancelInstall}
-                    primary
-                  />
-                </div>
+              <section className="la-pick">
+                <p className="la-small">Best for this</p>
+                <h2>{grouped.top.model.display_name}</h2>
+                <p>{grouped.top.plain.fit}</p>
+                <PlainFacts plain={grouped.top.plain} />
+                <InstallButton
+                  item={grouped.top}
+                  state={installs[grouped.top.model.id]}
+                  onInstall={install}
+                  onCancel={cancelInstall}
+                  primary
+                />
               </section>
             ) : null}
 
-            {shownGroups.length ? (
-              <section className="lm-listbox">
-                {shownGroups.map((group) => (
-                  <div key={group.tier} className={`lm-group lm-group-${group.tier}`}>
-                    <h2 className="lm-group-label">{group.label}</h2>
-                    <ul className="lm-list">
-                      {group.items.map((item) => (
-                        <ModelRow
-                          key={item.model.id}
-                          item={item}
-                          expanded={expandedId === item.model.id}
-                          onToggle={(id) => setExpandedId(expandedId === id ? null : id)}
-                          installState={installs[item.model.id]}
-                          onInstall={install}
-                          onCancelInstall={cancelInstall}
-                        />
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-                {fitCount > PREVIEW_COUNT ? (
-                  <button
-                    type="button"
-                    className="lm-more"
-                    aria-expanded={showAll}
-                    onClick={() => setShowAll(!showAll)}
-                  >
-                    {showAll ? "Show fewer" : `Show all ${fitCount} that run here`}
-                  </button>
-                ) : null}
+            {shownGroups.map((group) => (
+              <section key={group.tier} className="la-section">
+                <h2>{group.label}</h2>
+                <ul className="la-items">
+                  {group.items.map((item) => (
+                    <ModelRow
+                      key={item.model.id}
+                      item={item}
+                      expanded={expandedId === item.model.id}
+                      onToggle={(id) => setExpandedId(expandedId === id ? null : id)}
+                      installState={installs[item.model.id]}
+                      onInstall={install}
+                      onCancelInstall={cancelInstall}
+                    />
+                  ))}
+                </ul>
               </section>
+            ))}
+            {fitCount > PREVIEW_COUNT ? (
+              <button type="button" className="la-link" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+                {showAll ? "Show fewer" : `Show all ${fitCount} that run here`}
+              </button>
             ) : null}
 
             {grouped.tooBig.length ? (
-              <section className="lm-toobig">
-                <button
-                  type="button"
-                  className="lm-disclosure"
-                  aria-expanded={showTooBig}
-                  onClick={() => setShowTooBig(!showTooBig)}
-                >
+              <section className="la-section">
+                <button type="button" className="la-link" aria-expanded={showTooBig} onClick={() => setShowTooBig(!showTooBig)}>
                   {showTooBig ? "Hide" : "Show"} {grouped.tooBig.length}{" "}
                   {grouped.tooBig.length === 1 ? "model" : "models"} this computer cannot run
                 </button>
                 {showTooBig ? (
-                  <ul className="lm-list lm-list-toobig">
+                  <ul className="la-items">
                     {grouped.tooBig.map((item) => (
-                      <li key={item.model.id} className="lm-row lm-row-too_big">
-                        <span className="lm-row-name">{item.model.display_name}</span>
-                        <span className="lm-row-reason">{item.fit.reason}</span>
+                      <li key={item.model.id} className="la-item">
+                        <div className="la-item-main">
+                          <strong>{item.model.display_name}</strong>
+                          <span>{item.fit.reason}</span>
+                        </div>
                       </li>
                     ))}
                   </ul>

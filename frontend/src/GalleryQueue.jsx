@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
 import { placed, timeLeft } from "./localAi.js";
-import "./galleryQueue.css";
+import "./gallery.css";
 
 const LOOK_EVERY_MS = 2000;
 
@@ -107,21 +107,21 @@ export function PictureQueue({ queue, ask, onError }) {
       <div className="gal-queue-actions">
         {asking ? (
           <>
-            <button className="gal-btn primary" type="button" disabled={busy} onClick={() => run(api.describeGallery)}>
+            <button className="neo-button" type="button" disabled={busy} onClick={() => run(api.describeGallery)}>
               {queue.on_this_computer ? "Describe now" : "Send and describe"}
             </button>
-            <button className="gal-btn" type="button" onClick={() => setAsking(false)}>Cancel</button>
+            <button className="neo-button" type="button" onClick={() => setAsking(false)}>Cancel</button>
           </>
         ) : (
           <>
             {queue.model && (idle || !queue.asked) ? (
-              <button className="gal-btn" type="button" disabled={busy}
+              <button className="neo-button" type="button" disabled={busy}
                 onClick={() => (before ? setAsking(true) : run(api.describeGallery))}>
                 Describe now
               </button>
             ) : null}
             {idle ? null : (
-              <button className="gal-btn" type="button" disabled={busy} onClick={() => run(api.stopGallery)}>Stop</button>
+              <button className="neo-button" type="button" disabled={busy} onClick={() => run(api.stopGallery)}>Stop</button>
             )}
           </>
         )}

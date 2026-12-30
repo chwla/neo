@@ -640,13 +640,35 @@ _SUPPORT_PLAN = re.compile(
 )
 
 
+#: "will be released on May 1", "is set to be released in May": no report of a release.
+_STILL_TO_COME = re.compile(
+    r"\b(?:will|shall|would|should|may|might|could|(?P<to>to))\s+(?:\w+\s+){0,2}?be\s+"
+    r"(?:\w+ly\s+)?(?:released|launched|published|premiered|debuted|opened|made available|out|"
+    r"available|streaming)\b",
+    re.IGNORECASE,
+)
+#: "The first phone to be released in China", "used to be available": over all the same.
+_LONG_AGO = re.compile(
+    r"\b(?:used|\w+est|first|second|third|last|only|\w+th)\b[^.!?]*$", re.IGNORECASE
+)
+
+
 def support_framing(text: str) -> str | None:
     """``"done"`` when ``text`` reports an event as having happened, ``"planned"`` when it
     gives it as a plan, else ``None``. A sentence that does both counts as done."""
 
-    if _SUPPORT_DONE.search(text or ""):
+    text = text or ""
+    plans = [
+        one
+        for one in _STILL_TO_COME.finditer(text)
+        if not (one["to"] and _LONG_AGO.search(text[: one.start()]))
+    ]
+    rest = text
+    for one in reversed(plans):
+        rest = f"{rest[: one.start()]} {rest[one.end() :]}"
+    if _SUPPORT_DONE.search(rest):
         return "done"
-    if _SUPPORT_PLAN.search(text or ""):
+    if plans or _SUPPORT_PLAN.search(rest):
         return "planned"
     return None
 

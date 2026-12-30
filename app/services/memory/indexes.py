@@ -6,7 +6,6 @@ import hashlib
 import heapq
 import json
 import math
-import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -14,10 +13,11 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import numpy as _numpy
 from sqlalchemy import delete, select, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.memory_migrations import MEMORY_FTS5_TABLE
 from app.models.memory import MemoryFtsDocument, MemoryRecord, MemoryVectorPoint
+from app.services.memory import strangers
 from app.services.memory.contracts import MemoryLifecycleState, Sensitivity
 from app.services.memory.index_contracts import (
     DerivedDocument,
@@ -32,16 +32,11 @@ from app.services.memory.versions import (
     EMBEDDING_IDENTITY_VERSION,
     VECTOR_METADATA_VERSION,
 )
-
-_TOKEN = re.compile(r"[a-z0-9]+")
+from app.services.memory.words import search_terms
 
 
 def _id(label: str) -> str:
     return str(uuid5(NAMESPACE_URL, label))
-
-
-def _tokens(value: str) -> tuple[str, ...]:
-    return tuple(_TOKEN.findall(value.casefold()))
 
 
 def _aware(value: datetime) -> datetime:
@@ -204,15 +199,28 @@ class SqliteMemoryFtsIndex:
                 {"owner_id": owner_id, "memory_id": memory_id},
             )
             session.delete(row)
+            self._rewrite(session)
             return True
+
+    @staticmethod
+    def _rewrite(session: Session) -> None:
+        """SQLite only marks a deleted entry: its words would stay in the index until later
+        writes happen to merge them away."""
+
+        session.execute(
+            text(f"INSERT INTO {MEMORY_FTS5_TABLE}({MEMORY_FTS5_TABLE}) VALUES ('optimize')")
+        )
 
     def search(self, owner_id: str, query: str, limit: int) -> list[dict[str, object]]:
         self._require_available()
         bounded_limit = min(max(1, int(limit)), 500)
-        terms = sorted(set(_tokens(query)))
+        terms = search_terms(query)
         if not terms:
             return []
-        match_query = " OR ".join(f'"{term}"' for term in terms)
+        # A longer word also stands for what it begins: "sketch" finds "sketching".
+        match_query = " OR ".join(
+            f'"{term}"' + ("*" if len(term) > 3 or not term.isascii() else "") for term in terms
+        )
         with self.engine.connect() as connection:
             rows = connection.execute(
                 text(
@@ -290,6 +298,7 @@ class SqliteMemoryFtsIndex:
             result = session.execute(
                 delete(MemoryFtsDocument).where(MemoryFtsDocument.owner_id == owner_id)
             )
+            self._rewrite(session)
             return int(result.rowcount or 0)
 
     def health(self) -> ProviderHealth:
@@ -389,6 +398,13 @@ class SqliteMemoryVectorIndex:
             MemoryVectorPoint.provider_version == provider.provider_version,
             MemoryVectorPoint.dimension == provider.dimension,
         )
+
+    def fits_from(self, query_vector: Sequence[float]) -> float | None:
+        """The cosine from which a memory fits this question, when that is known."""
+
+        if self.identity is None:
+            return None
+        return strangers.fits_from(self.engine, self.identity, query_vector)
 
     def search(self, query_vector: Sequence[float], owner_id: str, limit: int):
         bounded_limit = min(max(1, int(limit)), 500)

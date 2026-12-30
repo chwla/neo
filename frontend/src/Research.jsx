@@ -1,15 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { modelTitle } from "./chatPresentation.js";
 import FeatureNotice from "./FeatureNotice.jsx";
 import ResearchReport, { parseReport, revealAbout, tidyTitle } from "./ResearchReport.jsx";
 import Icon from "./WorkspaceIcon.jsx";
+import "./research.css";
 
 /* Depth changes how thoroughly Neo investigates, not how long the report is. */
 const DEPTHS = [
-  ["quick", "Quick", "Core answer from the strongest sources; stops as soon as it's established"],
-  ["standard", "Standard", "Every major aspect, cross-checked"],
-  ["deep", "Deep", "Broader context, conflicts investigated, strictest verification"],
+  ["quick", "Quick", "The main answer from the strongest sources. Stops as soon as it is settled."],
+  ["standard", "Standard", "Every main part of the question, with sources checked against each other."],
+  ["deep", "Deep", "More background, disagreements looked into, and the strictest checks."],
+];
+
+/* Questions to begin with, while there are no reports yet. One fills the box and starts nothing. */
+const EXAMPLES = [
+  "Is a heat pump worth it in an old house?",
+  "Which e-reader is easiest to read in the sun?",
+  "How do airlines decide the price of a seat?",
 ];
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
@@ -44,6 +53,30 @@ const PHASES = {
   writing: "Writing the report",
 };
 
+/* The steps the engine names itself, before and after the phases above. */
+const STEPS = {
+  Queued: "Waiting for its turn",
+  Starting: "Getting ready",
+  "Loading model": "Getting ready",
+  Planning: PHASES.planning,
+  "Plan ready": PHASES.planning,
+  "Building claims": PHASES.verifying,
+  "Checking citations": PHASES.verifying,
+  "Writing report": PHASES.writing,
+};
+
+/** What a run has been through so far, each stage once, the one it is in last. */
+export function stagesOf(run) {
+  const seen = new Set();
+  for (const entry of run?.progress_log || []) {
+    const label = PHASES[entry.phase] || STEPS[entry.current_step];
+    if (!label) continue;
+    seen.delete(label);
+    seen.add(label);
+  }
+  return [...seen];
+}
+
 const SUFFICIENCY = {
   established: ["Confirmed", ""],
   hedged: ["Reported, not confirmed", "warn"],
@@ -65,21 +98,58 @@ const PROVENANCE = {
   C: ["unverified", ""],
   D: ["weak", "warn"],
 };
+/* Why a page was set aside, and what kind of publisher it is, in plain words. */
+const REJECTED = {
+  irrelevant: "about something else",
+  duplicate: "copy of another source",
+  near_duplicate: "nearly the same as another source",
+  poor_extraction: "could not be read properly",
+  low_authority: "not reliable enough",
+  insufficient_content: "too little on the page",
+  wrong_entity: "about something else",
+  stale: "out of date",
+  fetch_failure: "could not be opened",
+  unsupported_format: "in a form Neo cannot read",
+  planted_instruction: "tried to give the AI orders",
+};
+const ROLE = {
+  issuer_record: "first-hand source",
+  institutional: "institution",
+  independent_expert: "independent expert",
+  reporting: "news report",
+  reference: "reference work",
+  community: "forum",
+  aggregator: "collects other pages",
+  promotional: "advertising",
+};
+/* What would settle a question of the plan. */
+const SETTLED_BY = {
+  issuer: "needs a first-hand source",
+  measurement: "needs figures",
+  consensus: "needs what experts agree on",
+  evaluative: "needs independent reviews",
+};
 const CLAIM_FIT = {
-  establishes: "establishes",
-  supports: "supports",
-  context: "context only",
+  establishes: "settles it",
+  supports: "supports it",
+  context: "background only",
   insufficient: "cannot support a finding",
 };
+
+function capital(text) {
+  return text ? text[0].toUpperCase() + text.slice(1) : "";
+}
 
 function words(value) {
   return String(value || "").replaceAll("_", " ");
 }
 
-function statusTone(status) {
-  if (status === "completed") return "ok";
-  if (status === "failed" || status === "cancelled") return "bad";
-  return "run";
+/** What the list says about an earlier run beside its date; nothing when it simply ended well. */
+function endingOf(item) {
+  if (!TERMINAL.has(item.status)) return `Working on it, ${item.progress_percent || 0}%`;
+  if (item.status === "failed") return "Did not finish";
+  if (item.status === "cancelled") return "Stopped";
+  return item.has_report ? "" : "No report";
 }
 
 function hostOf(url) {
@@ -102,9 +172,9 @@ function relativeTime(iso) {
   if (Number.isNaN(time)) return "";
   const diff = Date.now() - time;
   if (diff < 60000) return "just now";
-  if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`;
-  if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`;
-  if (diff < 7 * 86400000) return `${Math.floor(diff / 86400000)}d ago`;
+  if (diff < 3600000) return `${plural(Math.floor(diff / 60000), "minute")} ago`;
+  if (diff < 86400000) return `${plural(Math.floor(diff / 3600000), "hour")} ago`;
+  if (diff < 7 * 86400000) return `${plural(Math.floor(diff / 86400000), "day")} ago`;
   return shortDate(iso);
 }
 
@@ -153,6 +223,7 @@ export function heroFacts(run, metrics, states) {
     facts.push(`${plural(metrics.sources_used, "source")} cited`);
     if (metrics.independent_domains) facts.push(`${metrics.independent_domains} independent`);
   }
+  if (metrics?.sources_quoted) facts.push(`${metrics.sources_quoted} quoted unverified`);
   if (core.length) facts.push(`${established.length} of ${plural(core.length, "question")} confirmed`);
   return facts;
 }
@@ -173,7 +244,7 @@ export function runClock(progress, live = true) {
   if (!live) return `ran for ${elapsed}`;
   const left = progress.remaining_seconds;
   if (left !== null && left !== undefined) {
-    return left < 60 ? `${elapsed} so far · almost done` : `${elapsed} so far · about ${minutes(left)} left`;
+    return left < 60 ? `${elapsed} so far, almost done` : `${elapsed} so far, about ${minutes(left)} left`;
   }
   return progress.ceiling_seconds > 0 ? `${elapsed} of up to ${minutes(progress.ceiling_seconds)}` : "";
 }
@@ -188,7 +259,7 @@ export function researchCapable(models) {
 /** A mode's expected duration on this machine, for the depth picker; empty when unmeasured. */
 export function modeEstimate(estimates, depth) {
   const seconds = estimates?.modes?.[depth]?.seconds;
-  return seconds === null || seconds === undefined ? "" : `about ${minutes(seconds)} here`;
+  return seconds === null || seconds === undefined ? "" : `about ${minutes(seconds)}`;
 }
 
 /** Whether a target is one subject's share of a question asked of several. */
@@ -215,6 +286,8 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
   const [planning, setPlanning] = useState(false);
 
   const [runs, setRuns] = useState([]);
+  //: Whether the list has been read, so an empty page is never mistaken for an empty list.
+  const [listed, setListed] = useState(false);
   const [activeId, setActiveId] = useState(null);
   const [run, setRun] = useState(null);
   const [starting, setStarting] = useState(false);
@@ -236,12 +309,15 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
   //: Shown while polling is failing and being retried; cleared once it recovers.
   const [pollWarning, setPollWarning] = useState("");
   const questionRef = useRef(null);
+  //: The heading of what is on screen, which takes the focus when that changes.
+  const headingRef = useRef(null);
   //: The plan preview in flight, so it can be cancelled or ignored once the question changes.
   const planRequest = useRef(null);
 
   const loadRuns = useCallback(async () => {
     try {
       setRuns((await api.researchList(40)).jobs || []);
+      setListed(true);
     } catch (err) {
       setError(err.message);
     }
@@ -358,7 +434,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
         if (!alive) return;
         failures += 1;
         setPollWarning(
-          `Lost contact with Neo while watching this run (${err.message || "request failed"}). Retrying…`,
+          `Lost contact with Neo while watching this run (${err.message || "request failed"}). Trying again.`,
         );
       }
       handle = setTimeout(tick, Math.min(15000, 2000 * 2 ** Math.min(failures, 3)));
@@ -391,12 +467,14 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
   const reportTitle = useMemo(() => tidyTitle(parseReport(run?.report).title), [run?.report]);
   const confidence = run?.metadata?.confidence || "";
 
-  const stats = [
-    ["Searches", (run?.generated_queries || []).length],
-    ["Read", reviewed.length],
-    ["Evidence", accepted.length],
-    ["Open questions", openQuestions],
-  ];
+  const stages = useMemo(() => stagesOf(run), [run]);
+  const soFar = [
+    latest?.core_targets ? `${latest.core_established} of ${plural(latest.core_targets, "main question")} settled` : "",
+    plural((run?.generated_queries || []).length, "search").replace("searchs", "searches"),
+    `${plural(reviewed.length, "page")} read`,
+    `${plural(accepted.length, "passage")} kept`,
+    openQuestions ? `${plural(openQuestions, "question")} still open` : "",
+  ].filter(Boolean);
 
   function stopPlanning() {
     planRequest.current?.controller.abort();
@@ -448,12 +526,14 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
         // The reviewed plan, as edited; without one the run plans for itself.
         ...(draftPlan ? { plan: draftPlan } : {}),
       });
+      setQuestion("");
       setPreview(null);
       setDraftPlan(null);
       setRun(null);
       setActiveId(started.job_id);
       setComposing(false);
       setTab("report");
+      focusHeading();
       await loadRuns();
     } catch (err) {
       setError(err.message || "Research run failed to start.");
@@ -471,14 +551,21 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
     }
   }
 
+  // The row that was pressed is gone with the list, so the focus goes to the new heading.
+  function focusHeading() {
+    window.requestAnimationFrame(() => headingRef.current?.focus({ preventScroll: true }));
+  }
+
   function open(id) {
     setError("");
     setSavedNote(null);
     setComposing(false);
+    if (id !== activeId) setRun(null);
     setTab("report");
     setActiveId(id);
     // Re-opening the run already open restarts watching it.
     setWatchNonce((value) => value + 1);
+    focusHeading();
   }
 
   async function saveToNote() {
@@ -504,7 +591,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
     }
   }
 
-  function newRun() {
+  function showStart() {
     setComposing(true);
     setActiveId(null);
     setRun(null);
@@ -512,6 +599,12 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
     setDraftPlan(null);
     setSavedNote(null);
     setError("");
+    focusHeading();
+  }
+
+  function newRun(again = "") {
+    showStart();
+    setQuestion(again);
     window.requestAnimationFrame(() => questionRef.current?.focus());
   }
 
@@ -528,240 +621,311 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
     ["plan", "Plan", (run?.plan?.targets || []).filter((t) => !t.parent_id).length],
   ];
 
-  return (
-    <div className="rs">
-      <section className="rs-main">
-        <header className="rs-bar">
-          <span className="rs-bar-title">Research</span>
-          <div className="rs-bar-actions">
-            {live && (
-              <button className="rs-btn danger" type="button" onClick={cancel}>
-                <Icon name="stop" />
-                Stop
-              </button>
-            )}
-            {run?.report && run.status === "completed" && (
-              <button className="rs-btn" type="button" onClick={saveToNote}>
-                <Icon name="note" />
-                Save as note
-              </button>
-            )}
-            <button className="rs-btn primary" type="button" onClick={newRun}>
-              <Icon name="plus" />
-              New question
-            </button>
-          </div>
-        </header>
+  const depthLabel = DEPTHS.find(([value]) => value === depth)?.[1] || depth;
+  const messages = (
+    <>
+      {error && (
+        <div className="neo-error rs-message" role="alert">
+          <span>{error}</span>
+          <button type="button" className="rs-icon" onClick={() => setError("")} aria-label="Dismiss">
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
 
-        <div className="rs-scroll">
-          {error && (
-            <div className="rs-error">
-              <Icon name="warning" />
-              <span>{error}</span>
-              <button type="button" onClick={() => setError("")} aria-label="Dismiss">
-                <Icon name="close" />
-              </button>
-            </div>
+      {pollWarning && <p className="rs-notice rs-message" role="status">{pollWarning}</p>}
+
+      {savedNote && (
+        <p className="rs-notice rs-message" role="status">
+          <span>{savedNote.already_saved ? "Already saved as a note." : "Saved as a note."}</span>
+          {onOpenNote && (
+            <button type="button" className="rs-link" onClick={() => onOpenNote(savedNote.note.id)}>Open note</button>
           )}
+        </p>
+      )}
+    </>
+  );
 
-          {pollWarning && (
-            <div className="rs-notice rs-notice-warn" role="status">
-              <Icon name="refresh" />
-              <span>{pollWarning}</span>
-            </div>
-          )}
+  if (composing) {
+    return (
+      <div className="ws-panel rs">
+        <div className="rs-inner">
+          <h1 ref={headingRef} tabIndex={-1}>Research</h1>
+          <p className="rs-lead">
+            Neo searches the web and reads what it finds, keeps what answers your question, and writes a
+            report. It says which sources it used, and what it could not confirm.
+          </p>
+          <FeatureNotice feature="research" className="rs-message" onOpen={onOpenAiSettings} />
+          {messages}
 
-          {savedNote && (
-            <div className="rs-notice">
-              <Icon name="check" />
-              <span>{savedNote.already_saved ? "Already saved as a note." : "Saved as a note."}</span>
-              {onOpenNote && (
-                <button type="button" onClick={() => onOpenNote(savedNote.note.id)}>
-                  Open note
-                  <Icon name="next" />
-                </button>
-              )}
-            </div>
-          )}
-
-          {composing || !run ? (
-            <div className="rs-composer">
-              <FeatureNotice feature="research" onOpen={onOpenAiSettings} />
-              <div className="rs-composer-head">
-                <h1>What do you want answered?</h1>
-                <p>Neo works out what needs to be established, searches and reads sources, keeps only evidence that answers the question, and reports what it could and could not verify. Preview the plan to see the research questions first.</p>
-              </div>
-
-              <textarea
-                ref={questionRef}
-                className="rs-question"
-                value={question}
-                onChange={(event) => {
-                  setQuestion(event.target.value);
-                  // A plan answers the question it was made for; a new question needs a new one.
-                  if (planRequest.current) stopPlanning();
-                  if (draftPlan) {
-                    setPreview(null);
-                    setDraftPlan(null);
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    (event.metaKey || event.ctrlKey)
-                    && event.key === "Enter"
-                    && estimates?.search_enabled !== false
-                  ) {
-                    start();
-                  }
-                }}
-                placeholder="Ask anything worth researching: a comparison, a decision, how something works, what the evidence says."
-                aria-label="Research question"
-                rows={4}
-              />
-
-              <div className="rs-depths" role="radiogroup" aria-label="Depth">
-                {DEPTHS.map(([value, label, detail]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    role="radio"
-                    aria-checked={depth === value}
-                    className={`rs-depth ${depth === value ? "on" : ""}`.trim()}
-                    onClick={() => {
-                      depthChosenRef.current = true;
-                      setDepth(value);
-                    }}
-                  >
-                    <strong>{label}</strong>
-                    <span>{detail}</span>
-                    {modeEstimate(estimates, value) && (
-                      <span className="rs-depth-time">{modeEstimate(estimates, value)}</span>
-                    )}
+          <form
+            className="rs-ask"
+            onSubmit={(event) => {
+              event.preventDefault();
+              start();
+            }}
+          >
+            <label htmlFor="rs-question">What do you want to know?</label>
+            <textarea
+              id="rs-question"
+              ref={questionRef}
+              value={question}
+              onChange={(event) => {
+                setQuestion(event.target.value);
+                // A plan answers the question it was made for; a new question needs a new one.
+                if (planRequest.current) stopPlanning();
+                if (draftPlan) {
+                  setPreview(null);
+                  setDraftPlan(null);
+                }
+              }}
+              onKeyDown={(event) => {
+                if (
+                  (event.metaKey || event.ctrlKey)
+                  && event.key === "Enter"
+                  && estimates?.search_enabled !== false
+                ) {
+                  start();
+                }
+              }}
+              placeholder="A comparison, a decision, how something works, what the evidence says"
+              rows={3}
+            />
+            {listed && !runs.length && !question && (
+              <div className="rs-examples" role="group" aria-label="Examples">
+                {EXAMPLES.map((text) => (
+                  <button key={text} type="button" onClick={() => { setQuestion(text); questionRef.current?.focus(); }}>
+                    {text}
                   </button>
                 ))}
               </div>
+            )}
 
-              {estimates?.search_enabled === false && (
-                <p className="rs-plan-warn">
-                  Web search is turned off, so research would have nothing to search. Choose a
-                  search provider in Settings, then come back.
+            <div className="rs-depths" role="radiogroup" aria-labelledby="rs-depths-label">
+              <p id="rs-depths-label">How thorough</p>
+              {DEPTHS.map(([value, label, detail]) => (
+                <label key={value} className={`rs-depth ${depth === value ? "on" : ""}`.trim()}>
+                  <input
+                    type="radio"
+                    name="rs-depth"
+                    value={value}
+                    checked={depth === value}
+                    onChange={() => {
+                      depthChosenRef.current = true;
+                      setDepth(value);
+                    }}
+                  />
+                  <strong>{label}</strong>
+                  <span>{detail}</span>
+                  <em>{modeEstimate(estimates, value)}</em>
+                </label>
+              ))}
+            </div>
+
+            {draftPlan && (
+              <PlanEditor
+                plan={draftPlan}
+                caps={estimates?.modes?.[depth]?.caps}
+                depthLabel={depthLabel}
+                onChange={setDraftPlan}
+                onReset={() => setDraftPlan(structuredClone(preview))}
+              />
+            )}
+
+            {estimates?.search_enabled === false && (
+              <p className="rs-warn">
+                Web search is turned off, so there is nothing to research with. Turn it on in Settings, then come back.
+              </p>
+            )}
+
+            <div className="rs-ask-foot">
+              <button
+                className="neo-button primary"
+                type="submit"
+                title="Command or Ctrl and Enter"
+                disabled={starting || !question.trim() || estimates?.search_enabled === false}
+              >
+                {starting ? "Starting" : draftPlan ? "Start with this plan" : "Start research"}
+              </button>
+              <button
+                className="neo-button"
+                type="button"
+                disabled={!planning && !question.trim()}
+                onClick={previewPlan}
+              >
+                {planning ? "Stop planning" : draftPlan ? "Plan again" : "See the plan first"}
+              </button>
+              {models.length > 0 && (
+                <label className="rs-model">
+                  <span>Written by</span>
+                  <select
+                    value={researchModelId}
+                    disabled={savingModel}
+                    onChange={(event) => chooseModel(event.target.value)}
+                    aria-label="Which AI does the research"
+                  >
+                    {!models.some((item) => item.id === researchModelId) && <option value="">Choose an AI</option>}
+                    {models.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.display_name && item.display_name !== item.model_name ? item.display_name : modelTitle(item.model_name)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            {planning && <p className="rs-planning" role="status">Working out which questions to settle. This can take a minute.</p>}
+          </form>
+
+          <section className="rs-past">
+            <header>
+              <h2>Earlier research</h2>
+              {runs.length > 0 && (
+                confirmClear ? (
+                  <span className="rs-confirm">
+                    <span>Delete all of it?</span>
+                    <button type="button" className="neo-button" onClick={() => setConfirmClear(false)}>Keep</button>
+                    <button type="button" className="neo-button danger" onClick={clearHistory}>Delete all</button>
+                  </span>
+                ) : (
+                  <button type="button" className="rs-link" onClick={() => setConfirmClear(true)}>Delete all</button>
+                )
+              )}
+            </header>
+            {runs.length ? (
+              <ul>
+                {runs.map((item) => {
+                  const ending = endingOf(item);
+                  return (
+                    <li key={item.id}>
+                      <button type="button" className="rs-past-open" onClick={() => open(item.id)}>
+                        <strong>{item.user_query}</strong>
+                        <span className="rs-facts">
+                          {ending && (
+                            <span className={TERMINAL.has(item.status) ? "" : "live"}>{ending}</span>
+                          )}
+                          <span>{relativeTime(item.created_at)}</span>
+                          <span>{DEPTHS.find(([value]) => value === item.depth)?.[1] || words(item.depth)}</span>
+                        </span>
+                      </button>
+                      {confirmDelete === item.id ? (
+                        <span className="rs-confirm">
+                          <button type="button" className="neo-button" autoFocus onClick={() => setConfirmDelete(null)}>Keep</button>
+                          <button type="button" className="neo-button danger" onClick={() => deleteRun(item.id)}>
+                            {TERMINAL.has(item.status) ? "Delete" : "Stop and delete"}
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rs-icon"
+                          aria-label={`Delete research: ${item.user_query}`}
+                          title="Delete"
+                          onClick={() => setConfirmDelete(item.id)}
+                        >
+                          <Icon name="trash" />
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : listed && (
+              <p className="rs-quiet">Your reports are kept here, so you can come back to them.</p>
+            )}
+          </section>
+        </div>
+      </div>
+    );
+  }
+
+  const title = run ? (!live && reportTitle) || run.user_query : runs.find((item) => item.id === activeId)?.user_query;
+  return (
+    <div className="rs rs-reading">
+      <header className="rs-bar">
+        <button className="rs-back" type="button" onClick={showStart}>
+          <Icon name="back" />
+          All research
+        </button>
+        {live && <button className="neo-button" type="button" onClick={cancel}>Stop</button>}
+        {run?.report && run.status === "completed" && (
+          <button className="neo-button" type="button" onClick={saveToNote}>Save as note</button>
+        )}
+        <button className="neo-button" type="button" onClick={() => newRun()}>New question</button>
+      </header>
+
+      <div className="rs-scroll" key={activeId}>
+        <article className="rs-inner">
+          {messages}
+          <h1 ref={headingRef} tabIndex={-1}>{title || "Research"}</h1>
+          {!run ? (
+            <p className="rs-quiet" role="status">Opening</p>
+          ) : (
+            <>
+              <p className="rs-facts">
+                <span>{DEPTHS.find(([value]) => value === run.depth)?.[1] || words(run.depth)}</span>
+                <span>{relativeTime(run.created_at)}</span>
+                {!live && runClock(latest, false) && <span>{runClock(latest, false)}</span>}
+                {!live && cloud && <span>Answered online by {cloud}</span>}
+                {!live && facts.map((fact) => <span key={fact}>{fact}</span>)}
+              </p>
+              {!live && (confidence || (completion && completion[0] !== "Complete")) && (
+                <p className="rs-standing">
+                  {confidence && (
+                    <button
+                      type="button"
+                      className={`rs-conf ${confidence}`}
+                      title="Why Neo says so"
+                      onClick={() => {
+                        setTab("report");
+                        window.requestAnimationFrame(revealAbout);
+                      }}
+                    >
+                      {confidence[0].toUpperCase() + confidence.slice(1)} confidence
+                    </button>
+                  )}
+                  {completion && completion[0] !== "Complete" && <span>{completion[0]}</span>}
                 </p>
               )}
 
-              <div className="rs-options">
-                {models.length > 0 && (
-                  <label className="rs-option">
-                    Model
-                    <select
-                      value={researchModelId}
-                      disabled={savingModel}
-                      onChange={(event) => chooseModel(event.target.value)}
-                      aria-label="Research model"
-                    >
-                      {!models.some((item) => item.id === researchModelId) && <option value="">Choose a model</option>}
-                      {models.map((item) => (
-                        <option key={item.id} value={item.id}>{item.display_name || item.model_name}</option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <div className="rs-composer-actions">
-                  <button
-                    className="rs-btn"
-                    type="button"
-                    disabled={!planning && !question.trim()}
-                    onClick={previewPlan}
-                    title={planning ? "Stop planning" : undefined}
-                  >
-                    <Icon name={planning ? "stop" : "layers"} />
-                    {planning ? "Planning… (stop)" : draftPlan ? "Re-plan" : "Preview plan"}
-                  </button>
-                  <button
-                    className="rs-btn primary lg"
-                    type="button"
-                    disabled={starting || !question.trim() || estimates?.search_enabled === false}
-                    onClick={start}
-                  >
-                    <Icon name="play" />
-                    {starting ? "Starting…" : draftPlan ? "Run this plan" : "Run research"}
-                    <kbd>⌘⏎</kbd>
-                  </button>
-                </div>
-              </div>
-
-              {draftPlan && (
-                <PlanEditor
-                  plan={draftPlan}
-                  caps={estimates?.modes?.[depth]?.caps}
-                  depthLabel={DEPTHS.find(([value]) => value === depth)?.[1] || depth}
-                  onChange={setDraftPlan}
-                  onReset={() => setDraftPlan(structuredClone(preview))}
-                />
-              )}
-            </div>
-          ) : (
-            <article className="rs-run">
-              <header className="rs-hero">
-                <div className="rs-hero-eyebrow">
-                  <span>{words(run.depth)} research</span>
-                  <span>{relativeTime(run.created_at)}</span>
-                  {!live && runClock(latest, false) && <span>{runClock(latest, false)}</span>}
-                </div>
-                <h1 className="rs-question-title">{(!live && reportTitle) || run.user_query}</h1>
-                {!live && (confidence || facts.length > 0 || completion || cloud) && (
-                  <div className="rs-hero-meta">
-                    {confidence && (
-                      <button
-                        type="button"
-                        className={`rs-conf ${confidence}`}
-                        title="Why this confidence level"
-                        onClick={() => {
-                          setTab("report");
-                          window.requestAnimationFrame(revealAbout);
-                        }}
-                      >
-                        <i aria-hidden="true" />
-                        {confidence[0].toUpperCase() + confidence.slice(1)} confidence
-                      </button>
-                    )}
-                    {completion && completion[0] !== "Complete" && (
-                      <span className={`rs-chip ${completion[1]}`.trim()}>{completion[0]}</span>
-                    )}
-                    {cloud && <span className="rs-hero-facts">Answered by a cloud model: {cloud}</span>}
-                    {facts.length > 0 && <span className="rs-hero-facts">{facts.join(" · ")}</span>}
-                  </div>
-                )}
-              </header>
-
-              {(live || run.status === "failed") && (
-                <div className="rs-progress-card">
-                  <div className="rs-progress-top">
-                    <span className="rs-step">{phaseLabel}</span>
-                    {runClock(latest, live) && <span className="rs-pct">{runClock(latest, live)}</span>}
-                  </div>
-                  <p className="rs-progress-note">
-                    {latest?.core_targets
-                      ? `${latest.core_established} of ${latest.core_targets} core questions confirmed`
-                      : run.current_step || "Queued"}
-                  </p>
-                  <div className="rs-stats">
-                    {stats.map(([label, value]) => (
-                      <div className="rs-stat" key={label}>
-                        <strong>{value}</strong>
-                        <span>{label}</span>
-                      </div>
+              {live && (
+                <section className="rs-now" aria-label="What Neo is doing">
+                  <ol>
+                    {stages.filter((label) => label !== (STEPS[phaseLabel] || phaseLabel)).map((label) => (
+                      <li key={label}><Icon name="check" /><span>{label}</span></li>
                     ))}
-                  </div>
-                  {run.error && <p className="rs-run-error">{run.error}</p>}
-                </div>
+                    <li className="now" role="status"><i aria-hidden="true" /><span>{STEPS[phaseLabel] || phaseLabel}</span></li>
+                  </ol>
+                  <p className="rs-facts">
+                    {runClock(latest, true) && <span>{runClock(latest, true)}</span>}
+                    {soFar.map((fact) => <span key={fact}>{fact}</span>)}
+                  </p>
+                </section>
+              )}
+              {run.status === "failed" && (
+                <section className="rs-now rs-stopped">
+                  <p>{run.error || "Neo could not finish this one."}</p>
+                  <button
+                    type="button"
+                    className="neo-button primary"
+                    onClick={() => {
+                      depthChosenRef.current = true;
+                      if (DEPTHS.some(([value]) => value === run.depth)) setDepth(run.depth);
+                      newRun(run.user_query);
+                    }}
+                  >
+                    Ask it again
+                  </button>
+                </section>
               )}
 
-              <nav className="rs-tabs">
+              <nav className="rs-tabs" aria-label="Parts of this research">
                 {tabs.map(([value, label, count]) => (
                   <button
                     key={value}
                     type="button"
                     className={`rs-tab ${tab === value ? "on" : ""}`.trim()}
+                    aria-current={tab === value ? "true" : undefined}
                     onClick={() => setTab(value)}
                   >
                     {label}
@@ -774,15 +938,15 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
                 run.report ? (
                   <ResearchReport markdown={run.report} />
                 ) : (
-                  <Placeholder icon={live ? "refresh" : "book"}>
-                    {live ? "The report is written once claims are verified. Evidence and sources fill in as they arrive." : "No report was produced for this run."}
+                  <Placeholder>
+                    {live ? "The report comes last, once every statement has been checked. Until then, Evidence and Sources show what Neo has found." : "There is no report for this one."}
                   </Placeholder>
                 )
               )}
 
               {tab === "evidence" && (
                 legacy ? (
-                  <Placeholder icon="quote">This run was recorded before structured evidence existed; only its report is available.</Placeholder>
+                  <Placeholder>This one is from before Neo kept its evidence. Only the report is here.</Placeholder>
                 ) : (
                   <EvidenceView plan={run.plan} evidence={accepted} linked={linkedEvidence} claims={claims} sources={sources} live={live} states={targetStates} />
                 )
@@ -790,7 +954,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
 
               {tab === "sources" && (
                 legacy ? (
-                  <Placeholder icon="globe">This run was recorded before source classification existed.</Placeholder>
+                  <Placeholder>This one is from before Neo kept a list of its sources.</Placeholder>
                 ) : (
                   <SourcesView sources={sources} live={live} />
                 )
@@ -800,84 +964,19 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
                 run.plan ? (
                   <PlanView plan={run.plan} trace={trace} completion={completion} stopDetail={run.metadata?.stop_detail} />
                 ) : (
-                  <Placeholder icon="layers">{live ? "Planning…" : "No structured plan was stored for this run."}</Placeholder>
+                  <Placeholder>{live ? "Neo is still working out the plan." : "No plan was kept for this one."}</Placeholder>
                 )
               )}
-            </article>
+            </>
           )}
-        </div>
-      </section>
-
-      <aside className="rs-rail">
-        <header className="rs-rail-head">
-          <h2>History</h2>
-          {runs.length > 0 && (
-            confirmClear ? (
-              <span className="rs-rail-confirm">
-                <button type="button" onClick={() => setConfirmClear(false)}>Cancel</button>
-                <button type="button" className="danger" onClick={clearHistory}>Clear all</button>
-              </span>
-            ) : (
-              <button type="button" className="rs-rail-clear" onClick={() => setConfirmClear(true)}>
-                <Icon name="trash" />
-              </button>
-            )
-          )}
-        </header>
-        <div className="rs-rail-list">
-          {runs.length ? runs.map((item) => (
-            <div className="rs-histitem" key={item.id}>
-              <button
-                type="button"
-                className={`rs-histrow ${activeId === item.id && !composing ? "active" : ""}`.trim()}
-                onClick={() => open(item.id)}
-              >
-                <span className="rs-histrow-top">
-                  <span className={`rs-dot ${statusTone(item.status)}`} />
-                  <span className="rs-histrow-title">{item.user_query}</span>
-                </span>
-                <span className="rs-histrow-meta">
-                  <span>{relativeTime(item.created_at)}</span>
-                  <span>{words(item.depth)}</span>
-                  {!TERMINAL.has(item.status) && <span>{item.progress_percent || 0}%</span>}
-                  {item.has_report && <Icon name="book" />}
-                </span>
-              </button>
-              {confirmDelete === item.id ? (
-                <span className="rs-rail-confirm rs-histrow-confirm">
-                  <button type="button" onClick={() => setConfirmDelete(null)}>Cancel</button>
-                  <button type="button" className="danger" onClick={() => deleteRun(item.id)}>
-                    {TERMINAL.has(item.status) ? "Delete" : "Stop & delete"}
-                  </button>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="rs-histrow-delete"
-                  aria-label={`Delete research: ${item.user_query}`}
-                  title="Delete this run"
-                  onClick={() => setConfirmDelete(item.id)}
-                >
-                  <Icon name="trash" />
-                </button>
-              )}
-            </div>
-          )) : (
-            <p className="rs-rail-empty">Runs you start show up here.</p>
-          )}
-        </div>
-      </aside>
+        </article>
+      </div>
     </div>
   );
 }
 
-function Placeholder({ icon, children }) {
-  return (
-    <div className="rs-placeholder">
-      <Icon name={icon} />
-      <p>{children}</p>
-    </div>
-  );
+function Placeholder({ children }) {
+  return <p className="rs-quiet">{children}</p>;
 }
 
 /** Evidence the verified claims cite, grouped by the question it answers. */
@@ -912,32 +1011,28 @@ function EvidenceView({ plan, evidence, linked, claims, sources, live, states })
   }, [plan, items]);
 
   if (!evidence.length) {
-    return <Placeholder icon="quote">{live ? "Nothing accepted yet." : "No evidence passed the relevance and grounding checks."}</Placeholder>;
+    return <Placeholder>{live ? "Neo has not kept anything yet." : "Nothing Neo read passed its checks."}</Placeholder>;
   }
 
   return (
     <div className="rs-groups">
       {linked.length !== evidence.length && (
-        <button type="button" className="rs-btn" onClick={() => setShowAll((value) => !value)}>
-          {showAll ? `Show only evidence cited by claims (${linked.length})` : `Show all accepted evidence (${evidence.length})`}
+        <button type="button" className="rs-link" onClick={() => setShowAll((value) => !value)}>
+          {showAll ? `Show only what the report uses (${linked.length})` : `Show everything Neo kept (${evidence.length})`}
         </button>
       )}
-      {!groups.length && <Placeholder icon="quote">No claim cites accepted evidence yet.</Placeholder>}
+      {!groups.length && <Placeholder>The report does not use any of it yet.</Placeholder>}
       {groups.map(([target, list]) => {
         const state = stateById.get(target.id);
         const standing = state ? SUFFICIENCY[state.sufficiency] : null;
         return (
           <section className="rs-group" key={target.id}>
-            <h2>
-              {target.text}
-              <em>{list.length}</em>
-            </h2>
+            <h2>{target.text}</h2>
             {standing && (
-              <p className="rs-group-note">
-                <span className={`rs-chip ${standing[1]}`.trim()}>{standing[0]}</span>
-                {BASIS[state.basis] ? ` ${BASIS[state.basis]}` : ""}
-                {ORIGIN[state.origin_status] ? ` · ${ORIGIN[state.origin_status]}` : ""}
-                {(state.reasons || []).length ? ` · ${state.reasons.join("; ")}` : ""}
+              <p className="rs-facts">
+                <span className={standing[1]}>{standing[0]}{BASIS[state.basis] ? ` ${BASIS[state.basis]}` : ""}</span>
+                {ORIGIN[state.origin_status] && <span>{ORIGIN[state.origin_status]}</span>}
+                {(state.reasons || []).length > 0 && <span>{state.reasons.join("; ")}</span>}
               </p>
             )}
             {list.map((item) => {
@@ -948,24 +1043,23 @@ function EvidenceView({ plan, evidence, linked, claims, sources, live, states })
                 <figure className="rs-evidence" key={item.id}>
                   <blockquote>{item.excerpt}</blockquote>
                   {citing.length > 0 && (
-                    <p className="rs-evidence-claims">Supports: {citing.map((claim) => claim.text).join(" · ")}</p>
+                    <p>In the report: {citing.map((claim) => claim.text).join(" ")}</p>
                   )}
-                  <figcaption>
+                  <figcaption className="rs-facts">
                     {source?.url ? (
-                      <a href={source.url} target="_blank" rel="noreferrer">
-                        <Icon name="globe" />
+                      <a className="rs-out" href={source.url} target="_blank" rel="noreferrer">
                         {source.title || source.host || hostOf(source.url)}
                       </a>
                     ) : (
                       <span>{source?.title || "Source"}</span>
                     )}
-                    {provenance && <span className={`rs-chip ${provenance[1]}`.trim()}>{provenance[0]}</span>}
-                    {CLAIM_FIT[item.claim_fit] && <span className="rs-chip">{CLAIM_FIT[item.claim_fit]}</span>}
+                    {provenance && <span className={provenance[1]}>{provenance[0]}</span>}
+                    {CLAIM_FIT[item.claim_fit] && <span>{CLAIM_FIT[item.claim_fit]}</span>}
                     {(item.freshness_fit === "stale" || item.freshness_fit === "aging") && (
-                      <span className="rs-chip warn">{item.freshness_fit}</span>
+                      <span className="warn">{item.freshness_fit === "stale" ? "out of date" : "getting old"}</span>
                     )}
-                    {item.superseded_by && <span className="rs-chip warn">replaced by a newer statement</span>}
-                    {item.contradiction_group && <span className="rs-chip warn">conflicting</span>}
+                    {item.superseded_by && <span className="warn">replaced by a newer statement</span>}
+                    {item.contradiction_group && <span className="warn">other sources disagree</span>}
                   </figcaption>
                 </figure>
               );
@@ -984,12 +1078,12 @@ function SourcesView({ sources, live }) {
   const setAside = sources.filter((source) => !source.used && (source.rejection_reason || source.duplicate_of || !isReviewed(source)));
 
   if (!sources.length) {
-    return <Placeholder icon="globe">{live ? "Still searching." : "No sources were read for this run."}</Placeholder>;
+    return <Placeholder>{live ? "Neo is still searching." : "Neo read no pages for this one."}</Placeholder>;
   }
 
   const sections = [
-    ["Cited in the report", used],
-    ["Read, not cited", reviewedOnly],
+    ["Used in the report", used],
+    ["Read, but not used", reviewedOnly],
     ["Set aside", setAside],
   ].filter(([, list]) => list.length);
 
@@ -997,39 +1091,25 @@ function SourcesView({ sources, live }) {
     <div className="rs-groups">
       {sections.map(([heading, list]) => (
         <section className="rs-group" key={heading}>
-          <h2>
-            {heading}
-            <em>{list.length}</em>
-          </h2>
-          <div className="rs-sources">
+          <h2>{heading}</h2>
+          <ul className="rs-list">
             {list.map((source) => (
-              <a
-                className={`rs-source ${isReviewed(source) ? "" : "unread"}`.trim()}
-                key={source.id}
-                href={source.url}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <span className="rs-source-body">
-                  <strong>{source.title || source.host || source.url}</strong>
-                  <span className="rs-source-meta">
-                    <span className="rs-source-host">{source.host || hostOf(source.url)}</span>
-                    {source.assessment?.role && <span className="rs-chip">{words(source.assessment.role)}</span>}
-                    {PROVENANCE[source.assessment?.provenance] && (
-                      <span className={`rs-chip ${PROVENANCE[source.assessment.provenance][1]}`.trim()}>
-                        {PROVENANCE[source.assessment.provenance][0]}
-                      </span>
-                    )}
-                    {source.published_date && <span>{shortDate(source.published_date)}</span>}
-                    {source.duplicate_of && <span className="rs-chip warn">copy of another source</span>}
-                    {source.rejection_reason && <span className="rs-chip warn">{words(source.rejection_reason)}</span>}
-                    {source.http_status && !isReviewed(source) && <span className="rs-chip warn">HTTP {source.http_status}</span>}
-                  </span>
+              <li key={source.id}>
+                <a className="rs-out" href={source.url} target="_blank" rel="noreferrer">{source.title || source.host || source.url}</a>
+                <span className="rs-facts">
+                  <span>{source.host || hostOf(source.url)}</span>
+                  {source.published_date && <span>{shortDate(source.published_date)}</span>}
+                  {ROLE[source.assessment?.role] && <span>{ROLE[source.assessment.role]}</span>}
+                  {PROVENANCE[source.assessment?.provenance] && (
+                    <span className={PROVENANCE[source.assessment.provenance][1]}>{PROVENANCE[source.assessment.provenance][0]}</span>
+                  )}
+                  {source.duplicate_of && !/duplicate/.test(source.rejection_reason || "") && <span className="warn">copy of another source</span>}
+                  {source.rejection_reason && <span className="warn">{REJECTED[source.rejection_reason] || words(source.rejection_reason)}</span>}
+                  {source.http_status && !isReviewed(source) && <span className="warn">answered with error {source.http_status}</span>}
                 </span>
-                <Icon name="external" />
-              </a>
+              </li>
             ))}
-          </div>
+          </ul>
         </section>
       ))}
     </div>
@@ -1093,7 +1173,7 @@ function PlanEditor({ plan, caps, depthLabel, onChange, onReset }) {
         <textarea
           value={question.text}
           maxLength={300}
-          rows={1}
+          rows={Math.max(1, Math.ceil((question.text || "").length / 52))}
           aria-label="Research question"
           onChange={(event) => update(question.id, { text: event.target.value })}
         />
@@ -1104,7 +1184,7 @@ function PlanEditor({ plan, caps, depthLabel, onChange, onReset }) {
         >
           {PRIORITY.map(([tier, label]) => <option key={tier} value={tier}>{label}</option>)}
         </select>
-        <button type="button" className="rs-plan-remove" aria-label="Remove this question" onClick={() => remove(question.id)}>
+        <button type="button" className="rs-icon" aria-label="Remove this question" onClick={() => remove(question.id)}>
           <Icon name="close" />
         </button>
       </li>
@@ -1112,37 +1192,35 @@ function PlanEditor({ plan, caps, depthLabel, onChange, onReset }) {
   }
 
   return (
-    <section className="rs-plan rs-plan-edit">
+    <section className="rs-plan-edit">
       <div className="rs-plan-edit-head">
-        <div>
-          <h2>Research plan</h2>
-          <p>Edit, reprioritise, remove or add questions. Research follows this plan as you leave it.</p>
-        </div>
-        <button type="button" className="rs-btn" onClick={onReset}>Reset</button>
+        <h2>The plan</h2>
+        <button type="button" className="rs-link" onClick={onReset}>Undo my changes</button>
+        <p>These are the questions Neo will settle. Change, remove or add some. Neo follows the plan as you leave it.</p>
       </div>
 
       {over.length > 0 && caps && (
-        <p className="rs-plan-warn">
-          {depthLabel} researches at most{" "}
-          {PRIORITY.map(([tier, label]) => `${caps[tier]} ${label.toLowerCase()}`).join(", ")} questions.
-          The extra {over.map(([, label]) => label.toLowerCase()).join(" and ")} questions will be left out;
-          choose a deeper mode or remove some.
+        <p className="rs-warn">
+          {depthLabel} settles at most{" "}
+          {PRIORITY.filter(([tier]) => caps[tier]).map(([tier, label]) => `${caps[tier]} marked ${label}`).join(", ")}.
+          The extra ones marked {over.map(([, label]) => label).join(" and ")} will be left out.
+          Choose a more thorough one above, or remove some.
         </p>
       )}
 
       {groups.map(([item, own]) => (
-        <div className="rs-plan-block" key={item.id}>
-          <h2>{item.name}</h2>
-          <ol className="rs-plan-list rs-plan-edit-list">{own.map(row)}</ol>
+        <div className="rs-plan-part" key={item.id}>
+          <h3>{capital(words(item.name))}</h3>
+          <ol className="rs-plan-rows">{own.map(row)}</ol>
         </div>
       ))}
       {orphaned.length > 0 && (
-        <div className="rs-plan-block">
-          <h2>Other questions</h2>
-          <ol className="rs-plan-list rs-plan-edit-list">{orphaned.map(row)}</ol>
+        <div className="rs-plan-part">
+          <h3>Other questions</h3>
+          <ol className="rs-plan-rows">{orphaned.map(row)}</ol>
         </div>
       )}
-      {questions.length === 0 && <p className="rs-plan-warn">Add at least one question to research.</p>}
+      {questions.length === 0 && <p className="rs-warn">Add at least one question to research.</p>}
 
       <div className="rs-plan-add">
         <input
@@ -1166,7 +1244,7 @@ function PlanEditor({ plan, caps, depthLabel, onChange, onReset }) {
         <select value={priority} aria-label="How much it matters" onChange={(event) => setPriority(event.target.value)}>
           {PRIORITY.map(([tier, label]) => <option key={tier} value={tier}>{label}</option>)}
         </select>
-        <button type="button" className="rs-btn" disabled={!text.trim()} onClick={add}>Add</button>
+        <button type="button" className="neo-button" disabled={!text.trim()} onClick={add}>Add</button>
       </div>
     </section>
   );
@@ -1176,7 +1254,7 @@ function PlanView({ plan, trace, completion, stopDetail }) {
   const understanding = plan?.understanding;
   const decomposition = plan?.decomposition;
   if (!understanding || !decomposition) {
-    return <Placeholder icon="layers">This run predates structured research plans.</Placeholder>;
+    return <Placeholder>This one is from before Neo kept its plans.</Placeholder>;
   }
   const entities = new Map(understanding.entities.map((entity) => [entity.id, entity.name]));
   const targets = plan.targets || [];
@@ -1193,32 +1271,23 @@ function PlanView({ plan, trace, completion, stopDetail }) {
 
   return (
     <section className="rs-plan">
-      <div className="rs-plan-objective">
-        <h2>Task</h2>
+      <div>
+        <h2>What Neo set out to do</h2>
         <p>
-          {words(understanding.task_type)}
-          {understanding.answer_shape ? ` · ${understanding.answer_shape}` : ""}
+          {understanding.answer_shape || words(understanding.task_type)}
         </p>
         {completion && <p>{completion[0]}{stopDetail ? ` (${stopDetail})` : ""}</p>}
+        {understanding.entities.length > 0 && (
+          <p>About: {understanding.entities.map((entity) => entity.name).join(", ")}</p>
+        )}
       </div>
 
-      {understanding.entities.length > 0 && (
-        <div className="rs-plan-block">
-          <h2>Subjects</h2>
-          <div className="rs-chiprow">
-            {understanding.entities.map((entity) => (
-              <span className="rs-chip" key={entity.id}>{entity.name}{entity.type ? ` · ${entity.type}` : ""}</span>
-            ))}
-          </div>
-        </div>
-      )}
-
       {(understanding.constraints.length > 0 || understanding.decision_criteria.length > 0) && (
-        <div className="rs-plan-block">
-          <h2>Constraints and criteria</h2>
-          <ul className="rs-plan-list">
+        <div>
+          <h2>What it kept in mind</h2>
+          <ul className="rs-list">
             {understanding.constraints.map((item) => <li key={item.id}>{item.text}</li>)}
-            {understanding.decision_criteria.map((item) => <li key={item.id}>Decide on: {item.text}</li>)}
+            {understanding.decision_criteria.map((item) => <li key={item.id}>Decide on {item.text}</li>)}
           </ul>
         </div>
       )}
@@ -1227,36 +1296,33 @@ function PlanView({ plan, trace, completion, stopDetail }) {
         const own = targets.filter((target) => target.dimension_id === dimension.id && !target.parent_id);
         if (!own.length) return null;
         return (
-          <div className="rs-plan-block" key={dimension.id}>
-            <h2>{dimension.name}</h2>
-            <ol className="rs-plan-list">
+          <div key={dimension.id}>
+            <h2>{capital(words(dimension.name))}</h2>
+            <ul className="rs-list">
               {own.map((target) => {
                 const standing = standingOf(target);
                 const children = targets.filter((item) => item.parent_id === target.id);
                 return (
                   <li key={target.id}>
                     {target.text}
-                    <span className="rs-chiprow">
-                      <span className="rs-chip">{target.tier}</span>
-                      <span className="rs-chip">{words(target.profile?.authority_kind)} evidence</span>
-                      {target.profile?.recency?.kind && target.profile.recency.kind !== "timeless" && (
-                        <span className="rs-chip">{words(target.profile.recency.kind)}</span>
-                      )}
+                    <span className="rs-facts">
                       {standing && (
-                        <span className={`rs-chip ${standing[0][1]}`.trim()}>
+                        <span className={standing[0][1]}>
                           {standing[0][0]}
                           {BASIS[standing[1].basis] ? ` ${BASIS[standing[1].basis]}` : ""}
                         </span>
+                      )}
+                      <span>{PRIORITY.find(([tier]) => tier === target.tier)?.[1] || target.tier}</span>
+                      {SETTLED_BY[target.profile?.authority_kind] && <span>{SETTLED_BY[target.profile.authority_kind]}</span>}
+                      {target.profile?.recency?.kind && target.profile.recency.kind !== "timeless" && (
+                        <span>{words(target.profile.recency.kind)}</span>
                       )}
                       {children.map((child) => {
                         const childStanding = standingOf(child);
                         const name = entities.get(child.subject_ids?.[0]) || child.subject_ids?.[0];
                         if (!childStanding) return null;
                         return (
-                          <span
-                            key={child.id}
-                            className={`rs-chip ${childStanding[0][1]}`.trim()}
-                          >
+                          <span key={child.id} className={childStanding[0][1]}>
                             {name}: {childStanding[0][0].toLowerCase()}
                           </span>
                         );
@@ -1265,26 +1331,26 @@ function PlanView({ plan, trace, completion, stopDetail }) {
                   </li>
                 );
               })}
-            </ol>
+            </ul>
           </div>
         );
       })}
 
       {actions.length > 0 && (
-        <div className="rs-plan-block">
-          <h2>What research did</h2>
-          {steps.map((step) => (
-            <div className="rs-plan-queries" key={step}>
-              {steps.length > 1 && <span className="rs-chip">step {step}</span>}
-              {actions.filter((action) => action.step === step).map((action) => (
-                <code key={action.id}>
-                  {action.query || "read a record the evidence cited"}
-                  {` · ${words(action.intent)}`}
-                  {action.vertical && action.vertical !== "web" ? ` · ${action.vertical}` : ""}
-                </code>
-              ))}
-            </div>
-          ))}
+        <div>
+          <h2>What Neo searched for</h2>
+          <ol className="rs-list">
+            {steps.flatMap((step) => actions.filter((action) => action.step === step)).map((action) => (
+              <li key={action.id}>
+                {action.query || "Opened a page that another source pointed to"}
+                <span className="rs-facts">
+                  {steps.length > 1 && <span>step {action.step}</span>}
+                  <span>{words(action.intent)}</span>
+                  {action.vertical && action.vertical !== "web" && <span>{action.vertical}</span>}
+                </span>
+              </li>
+            ))}
+          </ol>
         </div>
       )}
     </section>

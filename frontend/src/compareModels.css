@@ -1,0 +1,132 @@
+/* Compare models (.cmp). Loaded with that page. First one object to set the comparison up,
+   then one table: a column for each model, its figures above and its answers below them.
+   No figure is ever picked out by colour; which one matters is the reader's to say. */
+
+.cmp-inner { width: 100%; max-width: 720px; margin: 0 auto; padding: 24px 0 48px; }
+.cmp-inner.wide { max-width: 920px; }
+.cmp h1 { margin: 0; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); }
+.cmp-lead { margin: 6px 0 0; max-width: 62ch; color: var(--neo-fg-6); font-size: 14px; line-height: 1.6; text-wrap: pretty; }
+.cmp .neo-error, .cmp-quiet { margin: 18px 0 0; }
+.cmp-quiet { color: var(--neo-fg-6); font-size: 14px; }
+.cmp-hint { margin: 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.cmp-warn { margin: 0; color: var(--neo-warn-text); font-size: 13px; line-height: 1.5; }
+.cmp-facts { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--neo-fg-9); font-size: 13px; font-variant-numeric: tabular-nums; line-height: 1.5; }
+
+/* -- setting it up --------------------------------------------------------------------------- */
+.cmp-setup { display: grid; gap: 22px; margin-top: 24px; border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 18px 20px 16px; }
+.cmp-field { display: grid; min-width: 0; align-content: start; gap: 8px; margin: 0; border: 0; padding: 0; }
+.cmp-field > :is(legend, label:not(.cmp-choice)), .cmp-judge > label { padding: 0; color: var(--neo-fg-1); font-size: 14px; font-weight: 600; line-height: 1.5; }
+.cmp-field > legend { float: left; width: 100%; }
+.cmp-field > legend + * { clear: both; }
+.cmp-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 22px 24px; }
+.cmp :is(select, textarea, input[type="number"]) { width: 100%; min-height: 36px; padding: 7px 12px; font-size: 14px; }
+.cmp-slots, .cmp-questions { display: grid; min-width: 0; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cmp-slots { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 24px; }
+:is(.cmp-slots, .cmp-questions) li { display: flex; min-width: 0; align-items: center; gap: 4px; }
+.cmp-slots select { min-width: 0; flex: 1; text-overflow: ellipsis; }
+.cmp-questions textarea { min-height: 58px; flex: 1; font-size: 14px; line-height: 1.5; resize: vertical; }
+.cmp-icon { display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 0; border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-9); }
+.cmp-icon:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.cmp-icon .ws-icon { width: 14px; height: 14px; }
+.cmp-add { display: inline-flex; min-height: 32px; justify-self: start; align-items: center; gap: 7px; margin-left: -8px; border: 0; border-radius: 6px; background: transparent; padding: 0 8px; color: var(--neo-fg-3); font: 13px var(--neo-font-text); }
+.cmp-add:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.cmp-add .ws-icon { width: 13px; height: 13px; }
+
+.cmp-stepper { display: flex; gap: 6px; }
+.cmp-stepper button { width: 36px; flex: none; border: 1px solid var(--neo-control); border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-2); font-size: 16px; }
+.cmp-stepper button:hover:not(:disabled) { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.cmp-stepper button:disabled { opacity: .5; }
+.cmp .cmp-stepper input { width: 72px; flex: none; text-align: center; font-variant-numeric: tabular-nums; appearance: textfield; }
+.cmp-stepper input::-webkit-inner-spin-button { appearance: none; margin: 0; }
+
+.cmp-choice { display: flex; align-items: flex-start; gap: 12px; padding: 4px 0; color: var(--neo-fg-2); font-size: 14px; line-height: 1.5; cursor: pointer; }
+.cmp-choice input { margin: 3px 0 0; }
+.cmp-choice small { display: block; color: var(--neo-fg-9); font-size: 13px; }
+.cmp-choice.disabled { color: var(--neo-fg-9); cursor: default; }
+.cmp-judge { display: grid; gap: 8px; margin-left: 28px; }
+.cmp .cmp-judge select { max-width: 330px; }
+
+.cmp-fold > summary { display: flex; min-height: 34px; flex-wrap: wrap; align-items: center; gap: 0 14px; color: var(--neo-fg-3); font-size: 13px; list-style: none; cursor: pointer; }
+.cmp-fold > summary::-webkit-details-marker { display: none; }
+.cmp-fold > summary::before { content: ""; width: 6px; height: 6px; margin: 0 -4px 0 2px; border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+.cmp-fold[open] > summary::before { transform: rotate(135deg); }
+.cmp-fold > summary:hover { color: var(--neo-fg-1); }
+.cmp-fold > summary span { color: var(--neo-fg-9); }
+.cmp-advanced { margin: -6px 0; }
+.cmp-advanced[open] > .cmp-pair { margin: 14px 0 6px; }
+.cmp-fold textarea { width: 100%; margin-top: 6px; font-size: 13px; line-height: 1.55; resize: vertical; }
+
+.cmp-setup > footer { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cmp-progress { margin-left: 8px; color: var(--neo-fg-6); font-size: 13px; font-variant-numeric: tabular-nums; }
+.cmp-bar { height: 6px; min-width: 120px; flex: 1; overflow: hidden; margin-left: 8px; border-radius: 6px; background: var(--neo-lift-a10); }
+.cmp-bar > div { height: 100%; border-radius: inherit; background: var(--neo-accent); }
+/* Once it has run, the answers are the page and this is one line above them. */
+.cmp-setup.folded { grid-template-columns: auto minmax(0, 1fr); align-items: center; border-color: var(--neo-line-bright); background: var(--neo-panel); padding: 12px 14px 12px 20px; }
+.cmp-setup.folded > footer { min-width: 0; justify-content: flex-end; }
+.cmp-summary strong { display: block; color: var(--neo-fg-1); font-size: 14px; font-weight: 600; line-height: 1.5; }
+
+/* -- what came back ------------------------------------------------------------------------------ */
+.cmp-results { display: grid; gap: 8px; margin-top: 28px; }
+.cmp-results > * { max-width: 62ch; }
+.cmp-tradeoff { margin: 0; color: var(--neo-fg-1); font-size: 16px; line-height: 1.6; }
+.cmp-scroll { overflow-x: auto; margin-top: 24px; }
+.cmp-table { width: 100%; border-collapse: collapse; table-layout: fixed; color: var(--neo-fg-2); font-size: 14px; line-height: 1.5; }
+.cmp-table :is(th, td) { border-bottom: 1px solid var(--neo-line-bright); padding: 10px 16px 10px 0; font-weight: 400; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.cmp-table thead :is(th, td) { border-bottom-color: var(--neo-control); color: var(--neo-fg-1); font-weight: 600; }
+.cmp-table small { display: block; color: var(--neo-fg-9); font-size: 12px; font-weight: 400; }
+.cmp-figures th { color: var(--neo-fg-9); font-size: 13px; }
+.cmp-figures td { color: var(--neo-fg-1); font-size: 16px; font-variant-numeric: tabular-nums; }
+.cmp-figures small { display: inline; margin-left: 10px; font-size: 13px; }
+.cmp-figures tr:last-child > * { border-bottom-color: var(--neo-control); }
+.cmp-answers th { padding-top: 16px; color: var(--neo-fg-1); font-weight: 600; }
+.cmp-answers th p { margin: 4px 0 0; color: var(--neo-fg-9); font-size: 13px; font-weight: 400; }
+.cmp-answers .cmp-judge-note { color: var(--neo-fg-6); }
+.cmp-answers .cmp-cell { padding: 6px 8px 6px 0; }
+.cmp-state { display: block; padding: 10px 0; color: var(--neo-fg-9); font-size: 13px; }
+.cmp-cell-generating .cmp-state { color: var(--neo-fg-1); }
+.cmp-cell-generating .cmp-state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: var(--neo-accent); }
+.cmp-cell-button { display: grid; width: calc(100% + 10px); gap: 6px; margin-left: -10px; border: 0; border-radius: 6px; background: transparent; padding: 10px; color: var(--neo-fg-2); font-size: 14px; line-height: 1.5; text-align: left; }
+.cmp-cell-button:hover { background: var(--neo-lift-a06); color: var(--neo-fg-1); }
+.cmp-cell-open > .cmp-cell-button { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.cmp-said { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 5; white-space: pre-line; }
+.cmp-detail-row > td { padding: 0 0 16px; }
+
+.cmp-detail { display: grid; gap: 12px; border: 1px solid var(--neo-line-bright); border-radius: 10px; background: var(--neo-panel); padding: 12px 18px 18px; }
+.cmp-detail > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-right: -8px; }
+.cmp-detail h3 { margin: 0; color: var(--neo-fg-1); font: 600 14px/1.5 var(--neo-font-display); }
+.cmp-detail h4 { margin: 0 0 6px; color: var(--neo-fg-1); font-size: 13px; font-weight: 600; }
+.cmp-detail p { margin: 0 0 8px; color: var(--neo-fg-4); font-size: 13px; line-height: 1.55; }
+.cmp-detail pre { margin: 0; max-height: 420px; max-width: 72ch; overflow: auto; border: 0; background: transparent; padding: 0; color: var(--neo-fg-2); font: 14px/1.65 var(--neo-font-text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmp-detail .cmp-fold > pre { padding: 4px 0 8px; font-size: 13px; }
+.cmp-detail-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px 32px; border-top: 1px solid var(--neo-line-bright); padding-top: 14px; }
+.cmp-checks { display: grid; gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; }
+.cmp-checks li { position: relative; display: flex; gap: 10px; color: var(--neo-fg-3); font-size: 13px; line-height: 1.5; }
+.cmp-check-passed > :first-child { color: var(--neo-success); }
+.cmp-check-failed > :first-child { color: var(--neo-warn-text); }
+.cmp-detail dl { display: grid; gap: 4px; margin: 0; font-size: 13px; line-height: 1.5; }
+.cmp-detail dl > div { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; }
+.cmp-detail dt { color: var(--neo-fg-9); }
+.cmp-detail dd { margin: 0; color: var(--neo-fg-3); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+@media (pointer: coarse) {
+  .cmp :is(.cmp-icon, .cmp-add, .cmp-stepper button, .cmp-fold > summary, .cmp-choice) { min-width: 44px; min-height: 44px; }
+  .cmp :is(select, input[type="number"], textarea) { min-height: 44px; font-size: 16px; }
+}
+/* A question takes the whole width, and its answers stand next to each other below it. */
+@media (max-width: 640px) {
+  .cmp.ws-panel { padding: 20px 16px 48px; }
+  .cmp .cmp-inner { padding: 0; }
+  .cmp-setup { padding: 16px 16px 14px; }
+  .cmp-setup.folded { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px 16px; }
+  .cmp-setup.folded > footer { justify-content: flex-start; }
+  .cmp-judge { margin-left: 0; }
+  .cmp-table, .cmp-table :is(thead, tbody) { display: block; }
+  .cmp-table tr { display: grid; min-width: calc(var(--cmp-models) * 140px); grid-template-columns: repeat(var(--cmp-models), minmax(0, 1fr)); border-bottom: 1px solid var(--neo-line-bright); }
+  .cmp-table :is(th, td), .cmp-figures tr:last-child > * { border: 0; }
+  .cmp-table :is(thead tr, .cmp-figures tr:last-child) { border-bottom-color: var(--neo-control); }
+  .cmp-table thead td { display: none; }
+  .cmp-table tbody th, .cmp-detail-row > td { grid-column: 1 / -1; padding-bottom: 0; }
+  .cmp-table .cmp-detail-row { border: 0; }
+  .cmp-table .cmp-detail-row > td { padding: 0 0 16px; }
+  .cmp-figures td { padding-top: 2px; }
+}

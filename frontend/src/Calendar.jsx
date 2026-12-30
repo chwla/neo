@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Modal } from "./App.jsx";
 import { api } from "./api.js";
+import Icon from "./WorkspaceIcon.jsx";
+import "./calendar.css";
 
 const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const REMINDER_PRESETS = [
@@ -12,6 +14,9 @@ const REMINDER_PRESETS = [
   [60, "1 hour before"],
   [1440, "1 day before"],
 ];
+
+/** What "every 2" counts, for each way an event can repeat. */
+const REPEAT_UNIT = { daily: "days", weekly: "weeks", monthly: "months" };
 
 function pad(value) {
   return String(value).padStart(2, "0");
@@ -100,7 +105,7 @@ function toDraft(event) {
 function buildPayload(draft) {
   const start_at = fromLocalInputValue(draft.start_at);
   if (!start_at) {
-    throw new Error("Start date/time is required.");
+    throw new Error("Choose when it starts.");
   }
   let recurrence = null;
   if (draft.repeats !== "none") {
@@ -138,6 +143,43 @@ function formatEventTime(occurrence) {
     : date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
+function dayAt(key) {
+  return new Date(`${key}T00:00:00`);
+}
+
+function formatDay(key) {
+  return dayAt(key).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+}
+
+/** A day in the list of what comes next: "Tomorrow" is easier than a date. */
+function formatComingDay(key) {
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (key === dateKey(new Date())) return "Today";
+  if (key === dateKey(tomorrow)) return "Tomorrow";
+  return dayAt(key).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+}
+
+function EventRow({ occurrence, when, time = "", onOpen }) {
+  const facts = [
+    time,
+    occurrence.location,
+    occurrence.is_recurring_instance ? "Repeats" : "",
+    occurrence.source === "neo" ? "Added by Neo" : "",
+  ].filter(Boolean);
+  return (
+    <li>
+      <button type="button" className="cal-event" onClick={() => onOpen(occurrence)}>
+        <span className="cal-event-when">{when}</span>
+        <span className="cal-event-what">
+          <strong>{occurrence.title}</strong>
+          {facts.length ? <small>{facts.map((fact) => <span key={fact}>{fact}</span>)}</small> : null}
+        </span>
+      </button>
+    </li>
+  );
+}
+
 export default function Calendar({ initialEventId = null }) {
   const [monthCursor, setMonthCursor] = useState(() => startOfMonth(new Date()));
   const [occurrences, setOccurrences] = useState([]);
@@ -147,6 +189,8 @@ export default function Calendar({ initialEventId = null }) {
   const [draft, setDraft] = useState(() => emptyDraft());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Until the first answer nothing is known, so no day is called empty.
+  const [loaded, setLoaded] = useState(false);
 
   const grid = useMemo(() => buildMonthGrid(monthCursor), [monthCursor]);
 
@@ -157,8 +201,9 @@ export default function Calendar({ initialEventId = null }) {
     try {
       const data = await api.calendarEventsList(start.toISOString(), rangeEnd.toISOString());
       setOccurrences(data.events || []);
+      setLoaded(true);
     } catch (err) {
-      setError(err.message || "Failed to load calendar events.");
+      setError(err.message || "Could not load your events.");
     }
   }, [grid]);
 
@@ -188,9 +233,17 @@ export default function Calendar({ initialEventId = null }) {
   }, [occurrences]);
 
   const dayOccurrences = occurrencesByDay[selectedDay] || [];
+  // From the weeks on screen: the ones after the chosen day, soonest first.
+  const coming = useMemo(
+    () => occurrences
+      .filter((occurrence) => dateKey(new Date(occurrence.occurrence_start)) > selectedDay)
+      .sort((a, b) => new Date(a.occurrence_start) - new Date(b.occurrence_start))
+      .slice(0, 5),
+    [occurrences, selectedDay],
+  );
 
   function openNewEvent(day) {
-    const start = new Date(day || selectedDay);
+    const start = new Date(day || dayAt(selectedDay));
     start.setHours(9, 0, 0, 0);
     setSelectedEvent(null);
     setDraft(emptyDraft(start));
@@ -207,7 +260,7 @@ export default function Calendar({ initialEventId = null }) {
       setDraft(toDraft(data.event));
       setEditing(true);
     } catch (err) {
-      setError(err.message || "Failed to load event.");
+      setError(err.message || "Could not open that event.");
     } finally {
       setBusy(false);
     }
@@ -252,7 +305,7 @@ export default function Calendar({ initialEventId = null }) {
       setSelectedEvent(null);
       await load();
     } catch (err) {
-      setError(err.message || "Failed to save event.");
+      setError(err.message || "Could not save the event.");
     } finally {
       setBusy(false);
     }
@@ -269,7 +322,7 @@ export default function Calendar({ initialEventId = null }) {
       setSelectedEvent(null);
       await load();
     } catch (err) {
-      setError(err.message || "Failed to delete event.");
+      setError(err.message || "Could not delete the event.");
     } finally {
       setBusy(false);
     }
@@ -278,177 +331,173 @@ export default function Calendar({ initialEventId = null }) {
   const today = dateKey(new Date());
 
   return (
-    <main className="calendar-layout">
-      <section className="calendar-grid-pane">
-        <div className="tasks-pane-header">
-          <h2>Calendar</h2>
-          <button className="neo-button" type="button" onClick={() => openNewEvent()}>
-            New Event
+    <main className="ws-panel cal">
+      <div className="cal-inner">
+        <header className="cal-head">
+          <h1>Calendar</h1>
+          <button className="neo-button primary" type="button" onClick={() => openNewEvent()}>
+            <Icon name="plus" />
+            New event
           </button>
-        </div>
+        </header>
 
-        <div className="calendar-toolbar">
-          <button
-            className="neo-button secondary"
-            type="button"
-            onClick={() => setMonthCursor((current) => addMonths(current, -1))}
-          >
-            ‹
-          </button>
-          <strong className="calendar-month-label">{formatMonthLabel(monthCursor)}</strong>
-          <button
-            className="neo-button secondary"
-            type="button"
-            onClick={() => setMonthCursor((current) => addMonths(current, 1))}
-          >
-            ›
-          </button>
-        </div>
+        {error && !editing ? <div className="neo-error" role="alert">{error}</div> : null}
 
-        {error && !editing ? <div className="task-error">{error}</div> : null}
-
-        <div className="calendar-weekday-row">
-          {WEEKDAY_LABELS.map((label) => (
-            <div key={label} className="calendar-weekday-cell">
-              {label}
-            </div>
-          ))}
-        </div>
-        <div className="calendar-month-grid">
-          {grid.map((day) => {
-            const key = dateKey(day);
-            const inMonth = day.getMonth() === monthCursor.getMonth();
-            const items = occurrencesByDay[key] || [];
-            return (
-              <button
-                type="button"
-                key={key}
-                className={`calendar-day-cell${inMonth ? "" : " outside-month"}${key === selectedDay ? " selected" : ""}${key === today ? " is-today" : ""}`}
-                onClick={() => setSelectedDay(key)}
-                onDoubleClick={() => openNewEvent(day)}
-              >
-                <span className="calendar-day-number">{day.getDate()}</span>
-                <div className="calendar-day-events">
-                  {items.slice(0, 2).map((occurrence) => (
-                    <span
-                      key={`${occurrence.id}-${occurrence.occurrence_start}`}
-                      className={`calendar-event-pill ${occurrence.source === "neo" ? "neo" : "user"}`}
-                    >
-                      {occurrence.title}
-                    </span>
-                  ))}
-                  {items.length > 2 ? (
-                    <span className="calendar-event-overflow">+{items.length - 2} more</span>
-                  ) : null}
-                </div>
+        <div className="cal-columns">
+          <section aria-labelledby="cal-month">
+            {/* The arrows come first, so they stay put when the name of the month gets longer. */}
+            <div className="cal-month-head">
+              <button className="cal-step" type="button" aria-label="Previous month" title="Previous month"
+                onClick={() => setMonthCursor((current) => addMonths(current, -1))}>
+                <Icon name="back" />
               </button>
-            );
-          })}
-        </div>
-      </section>
-
-      <section className="calendar-detail-pane">
-        <div className="calendar-agenda">
-          <div className="tasks-pane-header">
-            <h3>{new Date(`${selectedDay}T00:00:00`).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}</h3>
-            <button className="neo-button" type="button" onClick={() => openNewEvent(new Date(`${selectedDay}T00:00:00`))}>
-              Add
-            </button>
-          </div>
-          {dayOccurrences.length === 0 ? (
-            <p className="tasks-empty editor">Nothing on the calendar this day.</p>
-          ) : (
-            <div className="calendar-agenda-list">
-              {dayOccurrences.map((occurrence) => (
-                <button
-                  type="button"
-                  key={`${occurrence.id}-${occurrence.occurrence_start}`}
-                  className="calendar-agenda-row"
-                  onClick={() => openOccurrence(occurrence)}
-                >
-                  <span className="calendar-agenda-time">{formatEventTime(occurrence)}</span>
-                  <span className="calendar-agenda-title">{occurrence.title}</span>
-                  {occurrence.is_recurring_instance ? (
-                    <span className="calendar-agenda-badge">repeats</span>
-                  ) : null}
-                  {occurrence.source === "neo" ? (
-                    <span className="calendar-agenda-badge neo">added by Neo</span>
-                  ) : null}
-                </button>
-              ))}
+              <button className="cal-step" type="button" aria-label="Next month" title="Next month"
+                onClick={() => setMonthCursor((current) => addMonths(current, 1))}>
+                <Icon name="next" />
+              </button>
+              <h2 id="cal-month" aria-live="polite">{formatMonthLabel(monthCursor)}</h2>
             </div>
-          )}
-        </div>
-      </section>
 
-      {/* The editor is a dialog now: opening it no longer replaces the day's
-          agenda, so the list you were reading is still there behind it. */}
+            <div className="cal-month">
+              {WEEKDAY_LABELS.map((label) => (
+                <div key={label} className="cal-weekday" aria-hidden="true">{label}</div>
+              ))}
+              {grid.map((day) => {
+                const key = dateKey(day);
+                const inMonth = day.getMonth() === monthCursor.getMonth();
+                const items = occurrencesByDay[key] || [];
+                return (
+                  <button
+                    type="button"
+                    key={key}
+                    className={`cal-cell${inMonth ? "" : " is-outside"}${key === selectedDay ? " is-selected" : ""}`}
+                    aria-label={`${formatDay(key)}${items.length ? `: ${items.map((item) => item.title).join(", ")}` : ""}`}
+                    aria-pressed={key === selectedDay}
+                    aria-current={key === today ? "date" : undefined}
+                    onClick={() => setSelectedDay(key)}
+                    onDoubleClick={() => openNewEvent(day)}
+                  >
+                    <span className="cal-cell-top">
+                      <span className="cal-date">{day.getDate()}</span>
+                      {items.length > 2 ? <span className="cal-more">+{items.length - 2} more</span> : null}
+                    </span>
+                    {items.slice(0, 2).map((occurrence) => (
+                      <span
+                        key={`${occurrence.id}-${occurrence.occurrence_start}`}
+                        className={`cal-mark${occurrence.source === "neo" ? " by-neo" : ""}`}
+                      >
+                        {occurrence.title}
+                      </span>
+                    ))}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="cal-day" aria-labelledby="cal-day">
+            <h2 id="cal-day">{formatDay(selectedDay)}</h2>
+            {dayOccurrences.length ? (
+              <ul className="cal-events">
+                {dayOccurrences.map((occurrence) => (
+                  <EventRow
+                    key={`${occurrence.id}-${occurrence.occurrence_start}`}
+                    occurrence={occurrence}
+                    when={formatEventTime(occurrence)}
+                    onOpen={openOccurrence}
+                  />
+                ))}
+              </ul>
+            ) : loaded ? <p>Nothing on this day.</p> : null}
+            <button className="cal-add" type="button" onClick={() => openNewEvent(dayAt(selectedDay))}>
+              <Icon name="plus" />
+              Add to this day
+            </button>
+
+            {coming.length ? (
+              <>
+                <h3>Coming up</h3>
+                <ul className="cal-events">
+                  {coming.map((occurrence) => (
+                    <EventRow
+                      key={`${occurrence.id}-${occurrence.occurrence_start}`}
+                      occurrence={occurrence}
+                      when={formatComingDay(dateKey(new Date(occurrence.occurrence_start)))}
+                      time={formatEventTime(occurrence)}
+                      onOpen={openOccurrence}
+                    />
+                  ))}
+                </ul>
+              </>
+            ) : loaded && !dayOccurrences.length ? (
+              <p className="cal-hint">
+                You can also tell Neo in a chat, for example “Dentist on Friday at ten”. It shows
+                you the event before it adds it.
+              </p>
+            ) : null}
+          </section>
+        </div>
+      </div>
+
+      {/* The editor is a dialog: the day you were reading is still there behind it. */}
       {editing ? (
         <Modal title={selectedEvent ? "Edit event" : "New event"} onClose={closeEditor}>
-          <form className="calendar-editor" onSubmit={saveEvent}>
-          <input
-            className="task-title-input"
-            value={draft.title}
-            maxLength={200}
-            onChange={(e) => setDraft({ ...draft, title: e.target.value })}
-            placeholder="Event title"
-            autoFocus
-          />
-          <textarea
-            value={draft.description}
-            onChange={(e) => setDraft({ ...draft, description: e.target.value })}
-            placeholder="Description"
-          />
-          <input
-            value={draft.location}
-            onChange={(e) => setDraft({ ...draft, location: e.target.value })}
-            placeholder="Location"
-          />
-          <div className="task-field-grid">
+          <form className="cal-form" onSubmit={saveEvent}>
             <label>
-              Starts
+              Title
               <input
-                type="datetime-local"
-                value={draft.start_at}
-                onChange={(e) => setDraft({ ...draft, start_at: e.target.value })}
-                required
+                className="cal-title"
+                value={draft.title}
+                maxLength={200}
+                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                placeholder="Lunch with Asha"
+                autoFocus
               />
             </label>
+            <div className="cal-pair">
+              <label>
+                Starts
+                <input
+                  type="datetime-local"
+                  value={draft.start_at}
+                  onChange={(e) => setDraft({ ...draft, start_at: e.target.value })}
+                  required
+                />
+              </label>
+              <label>
+                Ends
+                <input
+                  type="datetime-local"
+                  value={draft.end_at}
+                  onChange={(e) => setDraft({ ...draft, end_at: e.target.value })}
+                />
+              </label>
+            </div>
             <label>
-              Ends
               <input
-                type="datetime-local"
-                value={draft.end_at}
-                onChange={(e) => setDraft({ ...draft, end_at: e.target.value })}
+                type="checkbox"
+                checked={draft.all_day}
+                onChange={(e) => setDraft({ ...draft, all_day: e.target.checked })}
               />
+              All day
             </label>
-          </div>
-          <label className="tasks-check">
-            <input
-              type="checkbox"
-              checked={draft.all_day}
-              onChange={(e) => setDraft({ ...draft, all_day: e.target.checked })}
-            />{" "}
-            All day
-          </label>
 
-          <div className="calendar-recurrence">
-            <label>
-              Repeats
-              <select
-                value={draft.repeats}
-                onChange={(e) => setDraft({ ...draft, repeats: e.target.value })}
-              >
-                <option value="none">Does not repeat</option>
-                <option value="daily">Daily</option>
-                <option value="weekly">Weekly</option>
-                <option value="monthly">Monthly</option>
-              </select>
-            </label>
-            {draft.repeats !== "none" ? (
-              <>
+            <div className="cal-pair">
+              <label>
+                Repeats
+                <select
+                  value={draft.repeats}
+                  onChange={(e) => setDraft({ ...draft, repeats: e.target.value })}
+                >
+                  <option value="none">Does not repeat</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                </select>
+              </label>
+              {draft.repeats !== "none" ? (
                 <label>
-                  Every
+                  Every how many {REPEAT_UNIT[draft.repeats]}
                   <input
                     type="number"
                     min={1}
@@ -457,72 +506,97 @@ export default function Calendar({ initialEventId = null }) {
                     onChange={(e) => setDraft({ ...draft, interval: e.target.value })}
                   />
                 </label>
-                {draft.repeats === "weekly" ? (
-                  <div className="calendar-weekday-picker">
-                    {WEEKDAY_LABELS.map((label, index) => (
-                      <label key={label} className="calendar-weekday-toggle">
-                        <input
-                          type="checkbox"
-                          checked={draft.by_weekday.includes(index)}
-                          onChange={() => toggleWeekday(index)}
-                        />
-                        {label}
-                      </label>
-                    ))}
-                  </div>
-                ) : null}
+              ) : null}
+            </div>
+            {draft.repeats === "weekly" ? (
+              <div className="cal-days" role="group" aria-label="On these days">
+                {WEEKDAY_LABELS.map((label, index) => (
+                  <button
+                    key={label}
+                    className="cal-weekday-pick"
+                    type="button"
+                    aria-pressed={draft.by_weekday.includes(index)}
+                    onClick={() => toggleWeekday(index)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {draft.repeats !== "none" ? (
+              <div className="cal-pair">
                 <label>
-                  Ends
+                  Stops
                   <select
                     value={draft.ends}
                     onChange={(e) => setDraft({ ...draft, ends: e.target.value })}
                   >
                     <option value="never">Never</option>
-                    <option value="on">On date</option>
-                    <option value="after">After N times</option>
+                    <option value="on">On a date</option>
+                    <option value="after">After a number of times</option>
                   </select>
                 </label>
                 {draft.ends === "on" ? (
-                  <input
-                    type="date"
-                    value={draft.until}
-                    onChange={(e) => setDraft({ ...draft, until: e.target.value })}
-                  />
+                  <label>
+                    Last day
+                    <input
+                      type="date"
+                      value={draft.until}
+                      onChange={(e) => setDraft({ ...draft, until: e.target.value })}
+                    />
+                  </label>
                 ) : null}
                 {draft.ends === "after" ? (
-                  <input
-                    type="number"
-                    min={1}
-                    max={730}
-                    value={draft.count}
-                    onChange={(e) => setDraft({ ...draft, count: e.target.value })}
-                  />
+                  <label>
+                    How many times
+                    <input
+                      type="number"
+                      min={1}
+                      max={730}
+                      value={draft.count}
+                      onChange={(e) => setDraft({ ...draft, count: e.target.value })}
+                    />
+                  </label>
                 ) : null}
-              </>
+              </div>
             ) : null}
-          </div>
 
-          <div className="calendar-reminders">
-            <div className="task-section-title">Reminders</div>
-            {REMINDER_PRESETS.map(([minutes, label]) => (
-              <label key={minutes} className="tasks-check">
-                <input
-                  type="checkbox"
-                  checked={draft.reminders.includes(minutes)}
-                  onChange={() => toggleReminder(minutes)}
-                />{" "}
-                {label}
-              </label>
-            ))}
-          </div>
+            <fieldset>
+              <legend>Remind me</legend>
+              {REMINDER_PRESETS.map(([minutes, label]) => (
+                <label key={minutes}>
+                  <input
+                    type="checkbox"
+                    checked={draft.reminders.includes(minutes)}
+                    onChange={() => toggleReminder(minutes)}
+                  />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
 
-            {error ? <div className="task-error">{error}</div> : null}
-            <div className="task-actions">
-              <button className="neo-button" type="submit" disabled={busy || !draft.title.trim()}>
+            <label>
+              Place
+              <input
+                value={draft.location}
+                onChange={(e) => setDraft({ ...draft, location: e.target.value })}
+              />
+            </label>
+            <label>
+              Notes
+              <textarea
+                value={draft.description}
+                onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+              />
+            </label>
+
+            {error ? <div className="neo-error" role="alert">{error}</div> : null}
+            <div className="dialog-actions">
+              <button className="neo-button primary" type="submit" disabled={busy || !draft.title.trim()}>
                 Save
               </button>
               {selectedEvent ? (
-                <button className="neo-button danger" type="button" onClick={removeEvent}>
+                <button className="neo-button danger" type="button" onClick={removeEvent} disabled={busy}>
                   Delete
                 </button>
               ) : null}

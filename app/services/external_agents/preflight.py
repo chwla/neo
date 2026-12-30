@@ -40,6 +40,7 @@ def preflight(
     *,
     handoff: str | None = None,
     repo_id: str | None = None,
+    mode: str = "normal",
 ) -> None:
     """Raise :class:`ExternalAgentError` if this run cannot legitimately start.
 
@@ -86,6 +87,10 @@ def preflight(
     # changed from git. Without a repository there is nowhere to run; without a
     # commit there is no honest "before" for the diff or the undo.
     if not repo_id:
+        from app.services.computer import lend
+
+        if not handoff and lend.possible(executor, mode):
+            return  # it works in the person's apps, from an empty folder of its own
         raise ExternalAgentError(
             "Attach a folder to this chat first -- an external agent works in a repository."
         )

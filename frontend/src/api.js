@@ -5,8 +5,16 @@ export function csrfHeaders(method) {
   if (typeof document === "undefined") return {};
   const entry = document.cookie.split("; ").find((item) => item.startsWith("neo_csrf="));
   const token = entry?.slice("neo_csrf=".length);
-  return token ? { "X-Neo-Csrf": decodeURIComponent(token) } : {};
+  return {
+    ...(token && { "X-Neo-Csrf": decodeURIComponent(token) }),
+    ...(whose && { "X-Neo-Profile": whose }),
+  };
 }
+
+// The profile this page shows. All tabs share one session, so after a switch in another tab
+// what is changed here would be changed in the other profile: the server refuses it.
+let whose = "";
+export const pageOf = (profile) => { whose = String(profile?.id ?? ""); };
 
 function errorDetail(value, fallback) {
   if (typeof value === "string" && value.trim()) return value;
@@ -25,6 +33,15 @@ function errorDetail(value, fallback) {
     return value.message || value.error || JSON.stringify(value);
   }
   return fallback;
+}
+
+/** What the server said, out of its JSON if it is that. */
+function inWords(text) {
+  try {
+    return errorDetail(JSON.parse(text).detail, text);
+  } catch {
+    return text;
+  }
 }
 
 async function request(path, options = {}) {
@@ -95,7 +112,7 @@ async function streamRequest(path, payload, onEvent, signal) {
 
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(detail || `Request failed with ${response.status}`);
+    throw new Error(inWords(detail) || `Request failed with ${response.status}`);
   }
   if (!response.body) {
     throw new Error("Streaming response is not available in this browser.");
@@ -326,10 +343,6 @@ export const api = {
       method: "DELETE", headers: { "X-Neo-Disclosure-Csrf": csrfToken },
     }),
   externalAgentLogin: (executor) => request(`/external-agents/${executor}/login`),
-  submitExternalAgentLoginCode: (executor, code) =>
-    request(`/external-agents/${executor}/login/code`, {
-      method: "POST", body: JSON.stringify({ code }),
-    }),
   cancelExternalAgentLogin: (executor) =>
     request(`/external-agents/${executor}/login`, { method: "DELETE" }),
   agentDefinitions: (includeDisabled = true) =>
@@ -985,6 +998,21 @@ export const api = {
   updateMemory: (id, payload) =>
     request(`/memory/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   deleteMemory: (id) => request(`/memory/${id}`, { method: "DELETE" }),
+  memoryHistory: (id) => request(`/memory/${id}/history`),
+  memoryChoices: () => request("/memory/choices"),
+  chooseMemory: (payload) =>
+    request("/memory/choices", { method: "PATCH", body: JSON.stringify(payload) }),
+  memoryCategories: () => request("/memory/categories"),
+  createMemoryCategory: (payload) =>
+    request("/memory/categories", { method: "POST", body: JSON.stringify(payload) }),
+  updateMemoryCategory: (key, payload) =>
+    request(`/memory/categories/${key}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  deleteMemoryCategory: (key) => request(`/memory/categories/${key}`, { method: "DELETE" }),
+  exportMemory: () => request("/memory/export"),
+  importMemory: (payload) =>
+    request("/memory/import", { method: "POST", body: JSON.stringify(payload) }),
+  forgetMemories: (payload) =>
+    request("/memory/forget", { method: "POST", body: JSON.stringify(payload) }),
   memoryCandidates: () => request("/memory/candidates"),
   acceptMemoryCandidate: (id, payload = {}) =>
     request(`/memory/candidates/${id}/accept`, { method: "POST", body: JSON.stringify(payload) }),
@@ -1252,6 +1280,21 @@ export const api = {
   createProjectTask: (projectId, payload) =>
     request(`/projects/${projectId}/tasks`, { method: "POST", body: JSON.stringify(payload) }),
 
+  computer: () => request("/computer"),
+  computerEnable: (enabled) =>
+    request("/computer/enable", { method: "POST", body: JSON.stringify({ enabled }) }),
+  computerAsk: (what) => request("/computer/ask", { method: "POST", body: JSON.stringify({ what }) }),
+  workflows: () => request("/workflows"),
+  workflowDraft: (text, timezone, signal) =>
+    request("/workflows/draft", { method: "POST", body: JSON.stringify({ text, timezone }), signal }),
+  workflowCreate: (payload) => request("/workflows", { method: "POST", body: JSON.stringify(payload) }),
+  workflowChange: (id, payload) => request(`/workflows/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
+  workflowDelete: (id) => request(`/workflows/${id}`, { method: "DELETE" }),
+  workflowRun: (id, timezone) =>
+    request(`/workflows/${id}/run`, { method: "POST", body: JSON.stringify({ timezone }) }),
+  workflowContinue: (runId, step, status) =>
+    request(`/workflows/runs/${runId}/continue`, { method: "POST", body: JSON.stringify({ step, status }) }),
+  workflowStop: (runId) => request(`/workflows/runs/${runId}/stop`, { method: "POST" }),
   calendarEventsList: (start, end) =>
     request(`/calendar/events?${new URLSearchParams({ start, end }).toString()}`),
   calendarEvent: (eventId) => request(`/calendar/events/${eventId}`),

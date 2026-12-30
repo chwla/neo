@@ -14,11 +14,13 @@ import contextvars
 import logging
 import threading
 import uuid
+from collections.abc import Callable
 
 from app.services.agent_core import events, store
 from app.services.agent_core.completion import CompletionAdjudicator
 from app.services.agent_core.loop import AgentLoop, resume_after_approval
 from app.services.agent_core.types import EXTERNAL_EXECUTORS, TERMINAL_STATUSES
+from app.services.computer.service import COMPUTER
 from app.services.provider_runtime import streaming
 
 _LOG = logging.getLogger(__name__)
@@ -42,6 +44,9 @@ _RELEASED: set[str] = set()
 #: Session id -> the stop scope its model calls run in, so cancelling a run ends the call
 #: it is waiting on instead of leaving a local engine to finish it.
 _STOPS: dict[str, streaming.StopScope] = {}
+#: Answers that came while the worker that asked was still putting its things away. It is
+#: started again with them as soon as it has.
+_ANSWERED: dict[str, Callable[[], None]] = {}
 _LOCK = threading.Lock()
 
 
@@ -51,9 +56,26 @@ def _profile_key() -> str:
     return active_profile_storage_dir.get() or ""
 
 
+def _let_go(session_id: str) -> None:
+    """This worker is done with the run. An answer that came in the meantime sets it going."""
+
+    with _LOCK:
+        _ACTIVE.pop(session_id, None)
+        _RELEASED.discard(session_id)
+        _STOPS.pop(session_id, None)
+        go_on = _ANSWERED.pop(session_id, None)
+    if go_on is not None:
+        go_on()
+
+
 def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None:
     lease_token = str(uuid.uuid4())
-    claimed = store.claim_session(session_id, PROCESS_WORKER_ID, lease_token)
+    claimed = None
+    try:
+        claimed = store.claim_session(session_id, PROCESS_WORKER_ID, lease_token)
+    finally:
+        if claimed is None:  # nothing to do here, and nothing to hold a turn slot for
+            _let_go(session_id)
     if claimed is None:
         _LOG.info("agent_session_already_leased session=%s", session_id)
         return
@@ -106,8 +128,11 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
             # CLI exposes a per-call approval channel in non-interactive mode
             # (see docs/external-agents/cli-surface.md), so a session of this
             # kind never reaches waiting_approval in the first place.
-            external_agents.run(session_id)
-        else:
+            if not external_agents.run(session_id):
+                # Every plan of the person's is used up, and they asked for the automatic
+                # choice: Neo's own loop finishes it.
+                executor = "neo"
+        if executor not in EXTERNAL_EXECUTORS:
             loop = loop_factory()
             stops = streaming.StopScope()
             with _LOCK:
@@ -120,6 +145,12 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
                     loop.run(session_id)
             finally:
                 streaming.exit_scope(token)
+                # Nothing is on the screen in Neo's name while it waits or once it is done.
+                row = store.get_session(session_id)
+                COMPUTER.release(
+                    session_id,
+                    finished=row is None or row["status"] in TERMINAL_STATUSES,
+                )
     except streaming.StreamStopped:
         # ``release_slot``: the row already says cancelled, as it does when the loop
         # itself notices between steps.
@@ -147,10 +178,7 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
             # Even when the release cannot be written -- a run that outlived its
             # deleted profile has no database left -- or the id would hold one of
             # the process's turn slots until restart.
-            with _LOCK:
-                _ACTIVE.pop(session_id, None)
-                _RELEASED.discard(session_id)
-                _STOPS.pop(session_id, None)
+            _let_go(session_id)
 
 
 def start(session_id: str, *, approval_id: str | None = None, loop_factory=None) -> None:
@@ -162,13 +190,17 @@ def start(session_id: str, *, approval_id: str | None = None, loop_factory=None)
     queued forever with nothing logged -- the exact failure the old runner hit.
     """
 
+    context = contextvars.copy_context()
     with _LOCK:
         if session_id in _ACTIVE:
+            if approval_id is not None:
+                _ANSWERED[session_id] = lambda: context.run(
+                    start, session_id, approval_id=approval_id, loop_factory=loop_factory
+                )
             return
         _ACTIVE[session_id] = _profile_key()
 
     factory = loop_factory or default_loop_factory
-    context = contextvars.copy_context()
     thread = threading.Thread(
         target=lambda: context.run(_run_guarded, session_id, approval_id, factory),
         name=f"neo-agent-{session_id[:8]}",
@@ -232,6 +264,13 @@ def default_loop_factory() -> AgentLoop:
         # memory-limited engine gets a smaller ceiling per step (AgentLoop._think).
         return get_llm_client(num_predict=MAX_STEP_OUTPUT, timeout=900, route_name="agent")
 
+    def in_apps() -> object:
+        # Reasoning before every small step in a window took 3 to 15 seconds each time with
+        # gemma4, and the step itself less than one (``loop._way_is_clear``).
+        return get_llm_client(
+            num_predict=MAX_STEP_OUTPUT, timeout=900, route_name="agent", disable_thinking=True
+        )
+
     def completion_client() -> object:
         # Without reasoning, like every other short structured call: a model that thinks
         # first used up the limit, and a finished run ended as one Neo could not check.
@@ -242,6 +281,7 @@ def default_loop_factory() -> AgentLoop:
     window, memory_limited = _context_window()
     return AgentLoop(
         llm_factory=llm,
+        app_llm_factory=in_apps,
         adjudicator=CompletionAdjudicator(completion_client),
         context_window=window,
         memory_limited=memory_limited,

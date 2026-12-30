@@ -9,9 +9,8 @@
  * benchmark page calls it.
  *
  * What the bag is for: a frame of this background is several separable pieces of
- * work -- the effect's own drawing, the diffusion pass that reduces it, a CSS
- * wash beneath, and three `backdrop-filter` surfaces above that re-run because
- * the canvas under them changed. "The background is slow" does not say which,
+ * work -- the effect's own drawing, the diffusion pass that reduces it, and a
+ * CSS wash beneath. "The background is slow" does not say which,
  * and the only way to find out is to switch them off one at a time.
  *
  * Only one effect is mounted at a time, so isolating jellyfish from rain is a

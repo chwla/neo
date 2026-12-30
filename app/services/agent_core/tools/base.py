@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from app.services.agent_core.types import Evidence, ToolResult
+from app.services.computer.policy import Ruling
 from app.services.disclosure import Label
 
 # How dangerous an action is, independent of which service implements it. The
@@ -23,6 +24,10 @@ RiskClass = Literal[
     "command",
     "external_write",
     "delivery",
+    # The person's own apps. "careful" is a step that may send, delete, buy, install or
+    # change a setting; ``computer/policy.py`` tells the two apart for each call.
+    "computer",
+    "computer_careful",
     "forbidden",
 ]
 
@@ -34,6 +39,8 @@ CATEGORY_FOR_RISK: dict[str, str] = {
     "command": "workspace_write_approval_required",
     "external_write": "external_write_approval_required",
     "delivery": "external_write_approval_required",
+    "computer": "external_write_approval_required",
+    "computer_careful": "external_write_approval_required",
     "forbidden": "dangerous_disabled",
 }
 
@@ -79,6 +86,12 @@ class AgentTool:
     origin_id: str | None = None
     #: Directory creation is outside the file snapshot journal.
     supports_undo: bool = True
+    #: For a tool whose calls differ in how much they can do: what this one amounts to.
+    rule: Callable[[dict[str, Any]], Ruling] | None = None
+    #: Where a call acts, when a permission is given for a place instead of a path.
+    place: Callable[[dict[str, Any]], str] | None = None
+    #: Where a call would carry what the run has read, or nothing.
+    sends_to: Callable[[dict[str, Any], frozenset[str]], str] | None = None
 
     @property
     def category(self) -> str:

@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     print("Starting Neo...", flush=True)
     threading.Thread(target=_open_when_ready, args=(port, show), daemon=True).start()
 
+    # The port may be another than the one asked for, and Neo needs to know its own.
+    os.environ["NEO_PORT"] = str(port)
+
     import uvicorn
 
     uvicorn.run("app.main:app", host=HOST, port=port, log_level="warning")

@@ -45,8 +45,7 @@ export default function GitHub({ onClose }) {
     } catch (e) { setMessage(e.message); }
   }
   return <section className="settings-section">
-    <h2>GitHub</h2>
-    <p className="dialog-caption">Import issues and pull requests from a connection you choose.</p>
+    <p className="dialog-caption">Bring in issues and pull requests from a repository you choose.</p>
     <p className="task-help">Your access token is encrypted for this profile and is never displayed after saving. Choose a token with read access to the repository you want to import.</p>
     <form onSubmit={create}>
       <label>Name<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required /></label>
@@ -70,12 +69,13 @@ export default function GitHub({ onClose }) {
       </div>
     </div>)}
     <h3>Imported items</h3>
+    {items.length ? null : <p>Nothing imported yet.</p>}
     {items.map(i => <div key={i.id}><strong>{i.item_type} #{i.github_number}</strong> · {i.title}
       {i.item_type === "issue" && !i.imported_task_id ? <button onClick={() => action(() => api.githubCreateTask(i.id))}>Create task</button> : null}
     </div>)}
-    <h3>Operation history</h3>
+    <h3>History</h3>
+    {operations.length ? null : <p>Nothing done yet.</p>}
     {operations.map(o => <div key={o.id}>{o.operation_type} · {o.status}{o.error ? ` · ${o.error}` : ""}</div>)}
     {message ? <p className="settings-status">{message}</p> : null}
-    <button onClick={onClose}>Close</button>
   </section>;
 }

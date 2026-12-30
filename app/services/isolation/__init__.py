@@ -533,6 +533,13 @@ def run(
     return result
 
 
+def follow(argv: list[str], *, stop_tree, **options) -> RunResult:
+    """Follow a program that brings its own sandbox: started, streamed, timed and stopped
+    like any other run. ``stop_tree`` ends a process and all it started."""
+
+    return _spawn(argv, stop_tree=stop_tree, **options)
+
+
 def _spawn(
     argv: list[str],
     *,
@@ -546,6 +553,8 @@ def _spawn(
     raw_stdout: bool = False,
     max_stdout_bytes: int | None = None,
     terminate_members=None,
+    stop_tree=None,
+    is_waiting=None,
 ) -> RunResult:
     result = RunResult()
     try:
@@ -557,6 +566,8 @@ def _spawn(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=not raw_stdout,
+            encoding=None if raw_stdout else "utf-8",
+            errors=None if raw_stdout else "replace",
             bufsize=0 if raw_stdout else 1,
             start_new_session=True,
         )
@@ -605,6 +616,8 @@ def _spawn(
         # The program and everything it started. Killing only the program left its
         # descendants running and holding the output pipe, so the read below waited
         # for them to exit on their own, however long that took.
+        if stop_tree is not None:
+            stop_tree(process.pid)
         process.kill()
         if terminate_members is not None:
             try:
@@ -613,10 +626,19 @@ def _spawn(
                 _LOG.warning("isolation_stop_cleanup_failed", exc_info=True)
 
     def watch() -> None:
-        deadline = time.monotonic() + timeout
+        looked = time.monotonic()
+        deadline = looked + timeout
         # Until the output has been read, not just until the program exits: what it
         # started can hold the pipe open after it is gone, and the limit covers that.
         while not stopping.wait(1.0):
+            before, looked = looked, time.monotonic()
+            if is_waiting is not None:
+                try:
+                    if is_waiting():
+                        # The limit is for the program's work, not for a person who is out.
+                        deadline += looked - before
+                except Exception:
+                    _LOG.warning("isolation_waiting_probe_failed", exc_info=True)
             if on_members is not None:
                 try:
                     on_members()

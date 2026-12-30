@@ -21,8 +21,8 @@
 export const DEFAULT_BACKGROUND_ID = "jellyfish";
 
 //: `bright` marks a background that fills the window with light instead of
-//: scattering marks over it. The glass panes over one of those need a firmer
-//: tint for their small text to stay readable, see `[data-chat-field]`.
+//: scattering marks over it. The picker draws those from further away
+//: (preview.js), and `[data-chat-field]` tells the stylesheet.
 export const BACKGROUNDS = [
   {
     id: "none",
@@ -95,12 +95,15 @@ export const BACKGROUNDS = [
 
 //: Multipliers the effects apply to their own tuned values, not absolute
 //: numbers. What reads as a whisper on Ice is a smear on Paper, so the strength
-//: has to be the reader's choice rather than one constant per effect.
+//: has to be the reader's choice rather than one constant per effect. `alpha` is
+//: the strength on an empty chat, where the scene is what there is to look at;
+//: a chat with something to read dims the whole layer (`.is-calm`), which costs
+//: nothing to draw. `density` is what costs, and is as it was.
 export const DEFAULT_INTENSITY_ID = "subtle";
 
 export const INTENSITIES = [
-  { id: "subtle", name: "Subtle", alpha: 0.55, density: 0.6 },
-  { id: "medium", name: "Medium", alpha: 1, density: 1 },
+  { id: "subtle", name: "Subtle", alpha: 0.85, density: 0.6 },
+  { id: "medium", name: "Medium", alpha: 1.2, density: 1 },
   { id: "vivid", name: "Vivid", alpha: 1.6, density: 1.4 },
 ];
 

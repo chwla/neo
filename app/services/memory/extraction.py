@@ -24,6 +24,7 @@ from app.services.memory.model_schema import (
 )
 from app.services.memory.statements import (
     about_answers,
+    close_one,
     instructs,
     own_words,
     refusal,
@@ -31,6 +32,7 @@ from app.services.memory.statements import (
     shown,
 )
 from app.services.memory.taxonomy import ANSWER_STYLE, CORE_IDENTITY_SLOT_KEYS, MemoryType
+from app.services.provider_runtime.memory_budget import is_local_engine
 
 MAX_PROVIDER_RESPONSE_BYTES = 128_000
 MAX_SANITIZED_ERROR_CHARS = 240
@@ -221,6 +223,8 @@ class ExtractionProviderKind(StrEnum):
     DIRECT_JSON = "direct_json"
     OLLAMA = "ollama"
     NATIVE = "native"
+    CHAT_MODEL = "chat_model"
+    CODING_APP = "coding_app"
     FIXTURE = "fixture"
 
 
@@ -1268,9 +1272,20 @@ class TwoStageExtraction:
             lasts=item.get("lasts") != "only_now",
             others=item.get("about") == "someone_else",
         )
-        if reason is not None:
+        asks = None
+        # The rule about others reads English. Elsewhere a model that takes "my sister lives in
+        # Quito" for something about the user would have it saved, even as their own home.
+        if item.get("lasts") != "only_now" and reason in {None, "about_someone_else"}:
+            asks = close_one(message, start, start + len(quote))
+        if asks is not None:
+            whole = message[asks : start + len(quote)]
+            value, quote, start = whole if value == quote else value, whole, asks
+        elif reason is not None:
             return {"proposal_id": f"fact-{index}", "reason": reason}
-        memory_type, identity_key = self._classify(fact)
+        # What someone is to the user is no detail of the user's own.
+        memory_type, identity_key = (
+            self._classify(fact) if asks is None else (MemoryType.KNOWLEDGE.value, None)
+        )
         sentence = sentence_at(message, start, start + len(quote)).text
         called = _CALLED.search(sentence)
         if called and not _NOT_CALLED.search(sentence) and called[1] in message:
@@ -1308,6 +1323,8 @@ class TwoStageExtraction:
         }
         if identity_key is not None:
             proposal["slot_hint"] = identity_key
+        if asks is not None:
+            proposal["ask_first"] = True
         return proposal
 
     def _classify(self, fact: str) -> tuple[str, str | None]:
@@ -1375,6 +1392,11 @@ def _line(text: str) -> str:
 
 class TwoStageOllamaChatExtractionProvider(TwoStageExtraction, OllamaChatExtractionProvider):
     envelope_shape = "ollama_two_stage_v1"
+
+    def __init__(self, endpoint: str, **more: Any) -> None:
+        super().__init__(endpoint, **more)
+        if not is_local_engine(endpoint):
+            self.compare = None  # it would have to be shown a saved memory
 
     def _chat_json(
         self,

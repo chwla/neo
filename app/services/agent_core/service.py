@@ -22,6 +22,7 @@ from app.services.agent_core.types import (
     PermissionMode,
     ToolCall,
 )
+from app.services.computer.service import COMPUTER
 from app.services.disclosure import Label, public, to_json
 from app.services.isolation import safe_fs
 from app.services.repos import store as repos_store
@@ -119,7 +120,9 @@ def _budgets_for(executor: str, handoff: dict | None) -> Budgets:
     if executor not in EXTERNAL_EXECUTORS and not handoff:
         return _own_loop_budgets()
     per_step = int(get_settings().external_agent_timeout_seconds)
-    steps = max(1, len((handoff or {}).get("steps") or []))
+    # The automatic choice may move on twice before Neo itself takes over.
+    automatic = 3 if (handoff or {}).get("auto") else 1
+    steps = max(automatic, len((handoff or {}).get("steps") or []))
     # Slack for the orchestration around each step (snapshotting, context
     # building) so the ceiling is never the thing that ends a healthy chain.
     total = min(86_400, int(per_step * steps * 1.2) + 300)
@@ -209,8 +212,9 @@ def _task_objective(task_id: str) -> tuple[str, Label]:
     task = TasksService().get_task(task_id) if task_id else None
     if task is None:
         raise AgentCoreValidationError("That task no longer exists.")
-    text = (task.description or "").strip() or (task.title or "").strip()
-    return text, task_label(task.id)
+    # Both: "Book the ferry" alone lacks the details, "Two adults, two bikes" alone the task.
+    parts = [(part or "").strip() for part in (task.title, task.description)]
+    return "\n\n".join(filter(None, parts)), task_label(task.id)
 
 
 def _egress_tags_for(label: Label) -> list[str]:
@@ -346,6 +350,9 @@ class AgentCoreService:
 
     def detail(self, session_id: str) -> dict:
         session = self.get(session_id)
+        approval = store.pending_approval(session_id)
+        if approval is not None:
+            approval = {**approval, "summary": self._describe(approval)}
         return {
             "session": session.model_dump(),
             "messages": [
@@ -354,10 +361,17 @@ class AgentCoreService:
                 if message["role"] != "system"
             ],
             "tool_calls": store.list_tool_calls(session_id),
-            "pending_approval": store.pending_approval(session_id),
+            "pending_approval": approval,
             "grants": store.list_grants(session_id),
             "delivery": self._delivery_summary(session),
         }
+
+    @staticmethod
+    def _describe(approval: dict) -> str:
+        from app.services.agent_core.tools.registry import ToolRegistry
+
+        tool = ToolRegistry().get(approval["tool_name"])
+        return tool.describe(approval["arguments"]) if tool else approval["tool_name"]
 
     @staticmethod
     def _delivery_summary(session: AgentSession) -> dict | None:
@@ -443,6 +457,7 @@ class AgentCoreService:
     def cancel(self, session_id: str) -> AgentSession:
         self.get(session_id)
         store.cancel_session(session_id)
+        COMPUTER.stop(session_id)
         # The worker notices at its next check, which may be a model call away.
         # Its turn slot is given back now, so stopping a run frees room at once.
         worker.release_slot(session_id)
@@ -499,7 +514,13 @@ class AgentCoreService:
         if decided is None:
             raise AgentCoreValidationError("That approval has already been decided.")
 
-        worker.start(session_id, approval_id=approval_id)
+        from app.services.agent_core.types import EXTERNAL_EXECUTORS
+
+        if session.executor in EXTERNAL_EXECUTORS:
+            # The run is still going: its step is waiting for this (``computer/lend.py``).
+            store.update_session(session_id, {"status": "running"})
+        else:
+            worker.start(session_id, approval_id=approval_id)
         return self.get(session_id)
 
     @staticmethod
@@ -517,6 +538,8 @@ class AgentCoreService:
         if tool is None:
             raise AgentCoreValidationError("Unknown tool.")
         chosen = predicate or {"kind": "exact_arguments", "value": approval["arguments"]}
+        if tool.place is not None:
+            chosen = {"kind": "place", "value": tool.place(approval["arguments"])}
         grant = Grant(
             id=store.new_id(),
             session_id=session_id,

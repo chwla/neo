@@ -45,6 +45,7 @@ VALID_SYSTEM_ITEMS = (
     "research",
     "notes",
     "calendar",
+    "workflows",
     "gallery",
     "localModels",
     "compareModels",

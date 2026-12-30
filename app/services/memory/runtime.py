@@ -13,6 +13,7 @@ from sqlalchemy.engine import Engine
 from app.core.config import Settings
 from app.db.session import build_engine
 from app.services.embeddings import memory_embedder
+from app.services.memory import leftovers, strangers
 from app.services.memory.index_contracts import RetryPolicy
 from app.services.memory.indexes import SqliteMemoryFtsIndex, SqliteMemoryVectorIndex
 from app.services.memory.metrics import MemoryDerivedMetrics
@@ -218,6 +219,7 @@ def drain_memory_outbox(
             batch_size=settings.memory_worker_batch_size,
         ),
     )
+    leftovers.sweep(engine)
     completed = 0
     for _ in range(max(1, maximum_batches)):
         batch = processor.lease_batch(worker_id=worker_id)
@@ -231,4 +233,6 @@ def drain_memory_outbox(
         completed += refreshed
         if refreshed < _REFRESH_BATCH:
             break
+    if embeds and not should_stop():
+        strangers.learn(engine, provider, should_stop)
     return completed

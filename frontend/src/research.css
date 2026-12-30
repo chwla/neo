@@ -1,0 +1,220 @@
+/* Research (.rs). Loaded with that page, not with the app. Two states: asking, with the
+   earlier reports under the question, and reading one. A report is read like a page of a
+   book: words keep a measure, tables take the whole column, and a source is a small number
+   in the text, so nothing interrupts a sentence. Nothing here moves. */
+
+.rs-inner { width: 100%; max-width: 720px; margin: 0 auto; }
+.rs.ws-panel .rs-inner { padding: 24px 0 48px; }
+.rs h1 { margin: 0; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); outline: none; text-wrap: balance; }
+.rs-lead { margin: 6px 0 0; max-width: 62ch; color: var(--neo-fg-6); font-size: 14px; line-height: 1.6; }
+.rs-quiet { margin: 14px 0 0; max-width: 62ch; color: var(--neo-fg-9); font-size: 14px; line-height: 1.6; }
+.rs-warn { margin: 0; color: var(--neo-warn-text); font-size: 13px; line-height: 1.5; }
+.rs-message { display: flex; align-items: center; gap: 12px; margin: 16px 0 0; }
+.rs-message > span { flex: 1; }
+.rs-notice { border-radius: 6px; background: var(--neo-lift-a06); padding: 10px 14px; color: var(--neo-fg-3); font-size: 14px; }
+
+/* Small facts about something, side by side: what sets them apart is the space. */
+.rs-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin: 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.rs-facts .warn { color: var(--neo-warn-text); }
+.rs-facts .live { color: var(--neo-fg-1); }
+.rs-facts .live::before, .rs-now i { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: var(--neo-accent); }
+
+.rs-link { border: 0; background: transparent; padding: 4px 0; color: var(--neo-fg-3); font: 13px var(--neo-font-text); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.rs-link:hover { color: var(--neo-fg-1); text-decoration-color: currentColor; }
+.rs-icon { display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 0; border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-9); }
+.rs-icon:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.rs-icon .ws-icon { width: 15px; height: 15px; }
+.rs-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--neo-fg-6); font-size: 13px; }
+
+/* -- asking: the message box again, standing on this page ------------------------------- */
+.rs-ask { display: grid; gap: 10px; margin-top: 24px; border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 18px 20px 16px; }
+.rs-ask:has(> textarea:focus) { border-color: var(--neo-fg-9); }
+.rs-ask > label { color: var(--neo-fg-1); font-size: 14px; font-weight: 600; }
+.rs .rs-ask > textarea { width: 100%; outline: 0; min-height: 76px; border: 0; background: transparent; padding: 0; color: var(--neo-fg-1); font-size: 16px; line-height: 1.55; resize: vertical; }
+.rs .rs-ask > textarea::placeholder { color: var(--neo-fg-8); }
+.rs-examples { display: grid; margin: 0 -10px; }
+.rs-examples button { min-height: 34px; border: 0; border-radius: 6px; background: transparent; padding: 7px 10px; color: var(--neo-fg-6); font-size: 14px; line-height: 1.45; text-align: left; }
+.rs-examples button:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+
+.rs-depths { display: grid; gap: 2px; margin: 4px -10px 0; border-top: 1px solid var(--neo-line-bright); padding-top: 14px; }
+.rs-depths p { margin: 0 0 6px; padding: 0 10px; color: var(--neo-fg-9); font-size: 13px; }
+.rs-depth { display: grid; grid-template-columns: 16px 74px minmax(0, 1fr) auto; align-items: baseline; gap: 0 12px; border-radius: 6px; padding: 8px 10px; color: var(--neo-fg-9); font-size: 13px; line-height: 1.45; cursor: pointer; }
+.rs-depth input { align-self: center; margin: 0; }
+.rs-depth strong { color: var(--neo-fg-4); font-size: 14px; font-weight: 500; }
+.rs-depth em { font-style: normal; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rs-depth:hover { background: var(--neo-lift-a04); }
+.rs-depth.on { background: var(--neo-lift-a08); color: var(--neo-fg-4); }
+.rs-depth.on strong { color: var(--neo-fg-1); font-weight: 600; }
+
+.rs-ask-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.rs-model { display: flex; min-width: 0; align-items: center; gap: 10px; margin-left: auto; color: var(--neo-fg-9); font-size: 13px; }
+.rs .rs-model select { min-width: 0; max-width: 200px; min-height: 34px; padding: 0 12px; font-size: 13px; text-overflow: ellipsis; }
+.rs-planning { margin: 0; color: var(--neo-fg-6); font-size: 13px; }
+
+/* -- the plan, before it runs ------------------------------------------------------------ */
+.rs-plan-edit { display: grid; gap: 16px; border-top: 1px solid var(--neo-line-bright); margin-top: 6px; padding-top: 14px; }
+.rs-plan-edit-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 12px; }
+.rs-plan-edit-head h2 { margin: 0; color: var(--neo-fg-1); font-size: 14px; font-weight: 600; }
+.rs-plan-edit-head p { flex-basis: 100%; margin: 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.rs-plan-part h3 { margin: 0 0 6px; color: var(--neo-fg-6); font-size: 13px; font-weight: 500; }
+.rs-plan-rows { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.rs-plan-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px 32px; align-items: start; gap: 6px; }
+.rs-plan-add { display: flex; flex-wrap: wrap; gap: 6px; }
+.rs-plan-add input { flex: 1 1 200px; }
+.rs :is(.rs-plan-row, .rs-plan-add) :is(textarea, input, select) { min-width: 0; min-height: 34px; padding: 6px 10px; font-size: 13px; line-height: 1.5; }
+.rs .rs-plan-row textarea { width: 100%; resize: vertical; }
+
+/* -- what was asked before ------------------------------------------------------------------ */
+.rs-past { margin-top: 36px; }
+.rs-past header { display: flex; min-height: 34px; align-items: center; justify-content: space-between; gap: 12px; }
+.rs-past h2 { margin: 0; color: var(--neo-fg-1); font: 600 16px var(--neo-font-display); }
+.rs-past ul { margin: 8px 0 0; padding: 0; list-style: none; }
+.rs-past li { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--neo-line-bright); }
+.rs-past-open { display: grid; min-width: 0; flex: 1; gap: 2px; border: 0; background: transparent; padding: 13px 0; text-align: left; }
+.rs-past-open strong { color: var(--neo-fg-2); font-size: 14px; font-weight: 500; line-height: 1.45; overflow-wrap: anywhere; }
+.rs-past-open:hover strong { color: var(--neo-fg-1); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.rs-past li > .rs-icon { opacity: 0; }
+.rs-past li:hover > .rs-icon, .rs-past li > .rs-icon:focus-visible { opacity: 1; }
+@media (hover: none) { .rs-past li > .rs-icon { opacity: 1; } }
+
+/* -- one of them ------------------------------------------------------------------------------ */
+.rs-reading { display: flex; min-width: 0; flex: 1; flex-direction: column; background: var(--neo-bg); }
+.rs-bar { display: flex; min-height: 56px; flex: none; align-items: center; gap: 8px; border-bottom: 1px solid var(--neo-line-bright); padding: 0 24px 0 14px; }
+.rs-back { display: flex; min-height: 34px; align-items: center; gap: 6px; margin-right: auto; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-6); font: 13px var(--neo-font-text); }
+.rs-back:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.rs-back .ws-icon { width: 14px; height: 14px; }
+.rs-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: 32px 40px 72px; }
+.rs-reading h1 { margin-bottom: 10px; font-size: 28px; line-height: 1.25; }
+.rs-reading .rs-message { margin: 0 0 20px; }
+.rs-standing { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 8px 0 0; color: var(--neo-fg-3); font-size: 13px; line-height: 1.5; }
+.rs-conf { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.rs-conf:hover { color: var(--neo-fg-1); text-decoration-color: currentColor; }
+.rs-conf::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: var(--neo-success); }
+.rs-conf.medium::before { background: var(--neo-warn); }
+.rs-conf.low::before { background: var(--neo-danger); }
+
+.rs-now { margin-top: 24px; border: 1px solid var(--neo-line-bright); border-radius: 10px; background: var(--neo-panel); padding: 18px 20px; }
+.rs-now ol { display: grid; gap: 8px; margin: 0 0 16px; padding: 0; list-style: none; }
+.rs-now li { display: flex; align-items: center; gap: 12px; color: var(--neo-fg-9); font-size: 14px; line-height: 1.5; }
+.rs-now li .ws-icon { width: 14px; height: 14px; flex: none; color: var(--neo-success); }
+.rs-now li.now { color: var(--neo-fg-1); font-size: 16px; font-weight: 600; }
+.rs-now li.now i { flex: none; margin: 0 3px; }
+.rs-now .rs-facts { border-top: 1px solid var(--neo-line-bright); padding-top: 12px; font-variant-numeric: tabular-nums; }
+.rs-stopped p { margin: 0 0 14px; max-width: 62ch; color: var(--neo-danger-text); font-size: 14px; line-height: 1.55; }
+
+.rs-tabs { display: flex; gap: 24px; margin: 24px 0 28px; border-bottom: 1px solid var(--neo-line-bright); }
+.rs-tab { display: flex; min-height: 38px; align-items: center; gap: 7px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 0; color: var(--neo-fg-9); font: 500 13px var(--neo-font-text); }
+.rs-tab:hover { color: var(--neo-fg-1); }
+.rs-tab.on { border-bottom-color: var(--neo-fg-2); color: var(--neo-fg-1); }
+.rs-tab em { color: var(--neo-fg-12); font-style: normal; font-weight: 400; font-variant-numeric: tabular-nums; }
+
+/* -- the report ---------------------------------------------------------------------------------- */
+.rs-report { color: var(--neo-chat-ink); font-size: 16px; line-height: 1.7; }
+.rs-lede > *, .rs-prose > :not(.rs-table) { max-width: 38em; }
+.rs-lede { color: var(--neo-fg-1); font-size: 18px; line-height: 1.6; }
+.rs-lede > * { max-width: 34em; }
+.rs-report .rs-callout { max-width: 43.5em; }
+.rs-report :is(p, ul, ol) { margin: 0 0 16px; }
+.rs-report :is(.rs-lede, .rs-prose) > :last-child { margin-bottom: 0; }
+.rs-sec { margin-top: 48px; }
+.rs-sec > h2 { margin: 0 0 12px; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); }
+.rs-prose h3, .rs-prose h4 { margin: 32px 0 8px; color: var(--neo-fg-1); font-size: 16px; font-weight: 600; line-height: 1.4; }
+.rs-prose > :is(h3, h4):first-child { margin-top: 0; }
+.rs-prose :is(ul, ol) { padding-left: 22px; }
+.rs-prose ul { list-style: disc; }
+.rs-prose ol { list-style: decimal; }
+.rs-prose li { margin-bottom: 10px; padding-left: 4px; }
+.rs-prose li::marker { color: var(--neo-fg-11); }
+.rs-report strong { color: var(--neo-fg-1); font-weight: 600; }
+.rs-report .rs-prose a { color: var(--neo-fg-1); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.rs-prose pre { margin: 0 0 18px; }
+.rs-prose pre code { background: none; padding: 0; color: inherit; font: inherit; }
+.rs-prose hr { margin: 32px 0; border: 0; border-top: 1px solid var(--neo-line-bright); }
+/* A caveat on the answer: set apart, never shouted. */
+.rs-callout { margin: 0 0 16px; border-radius: 6px; background: var(--neo-lift-a06); padding: 12px 16px; color: var(--neo-fg-3); font-size: 14px; line-height: 1.6; }
+.rs-callout strong { color: var(--neo-warn-text); }
+.rs-callout p { margin: 0; }
+
+/* Ruled between rows, with no boxes; a wide one scrolls inside its own frame. */
+.rs-table { overflow-x: auto; margin: 0 0 20px; }
+.rs-table table { min-width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; line-height: 1.5; }
+.rs-table :is(th, td) { border-bottom: 1px solid var(--neo-line-bright); padding: 10px 24px 10px 0; text-align: left; vertical-align: top; }
+.rs-table :is(th, td):last-child { padding-right: 0; }
+.rs-table th { border-bottom-color: var(--neo-control); color: var(--neo-fg-1); font-weight: 600; }
+.rs-table td:first-child { color: var(--neo-fg-1); }
+.rs-table tr:last-child td { border-bottom: 0; }
+
+/* Two things next to each other, each under its name. */
+.rs-sec-comparison .rs-prose > ul { display: grid; max-width: none; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 24px 32px; padding: 0; list-style: none; }
+.rs-sec-comparison .rs-prose > ul > li { margin: 0; border-top: 1px solid var(--neo-control); padding: 12px 0 0; font-size: 14px; line-height: 1.65; }
+.rs-cmp-name { display: block; margin-bottom: 4px; font-size: 16px; }
+.rs-takeaway strong { display: block; }
+
+/* The numbers of the sources, after what they say. The touch area is larger than the mark. */
+.rs-cite { position: relative; display: inline-block; margin: 0 0 0 4px; border: 0; border-radius: 6px; background: var(--neo-lift-a08); padding: 0 5px; color: var(--neo-fg-6); font: 500 12px/18px var(--neo-font-text); font-variant-numeric: tabular-nums; vertical-align: 2px; }
+.rs-cite::after { content: ""; position: absolute; inset: -5px -3px; }
+.rs-cite:hover, .rs-cite[aria-expanded="true"] { background: var(--neo-fg-3); color: var(--neo-bg); }
+.rs-cite.weak::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; background: var(--neo-warn); vertical-align: 1px; }
+.rs-cite-group { white-space: nowrap; }
+.rs-flag { color: var(--neo-warn-text); font-size: 13px; }
+
+/* Carried by the body, in front of everything, like the menus. */
+.rs-cite-pop { position: fixed; z-index: 400; width: min(380px, calc(100vw - 16px)); max-height: min(340px, calc(100vh - 16px)); overflow-y: auto; border: 1px solid transparent; border-radius: 10px; background: linear-gradient(var(--neo-object), var(--neo-object)) padding-box, var(--neo-lit); padding: 6px; box-shadow: var(--neo-cast); }
+.rs-cite-note { margin: 0; padding: 8px 10px; color: var(--neo-warn-text); font-size: 13px; line-height: 1.5; }
+.rs-cite-src { display: flex; align-items: baseline; gap: 10px; border-radius: 6px; padding: 8px 10px; color: var(--neo-fg-2); text-decoration: none; }
+a.rs-cite-src:hover { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+.rs-cite-src > .ws-icon { width: 13px; height: 13px; flex: none; align-self: center; color: var(--neo-fg-11); }
+.rs-cite-body { min-width: 0; flex: 1; }
+.rs-cite-body strong { display: block; font-size: 13px; font-weight: 500; line-height: 1.45; }
+.rs-cite-n, .rs-src-n { min-width: 18px; flex: none; color: var(--neo-fg-9); font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; }
+
+.rs-report .rs-srclist { margin: 0; padding: 0; list-style: none; line-height: 1.5; }
+.rs-srclist li { display: flex; align-items: baseline; gap: 14px; border-top: 1px solid var(--neo-line-bright); padding: 10px 0; }
+.rs-src-body { min-width: 0; flex: 1; font-size: 14px; overflow-wrap: anywhere; }
+.rs-out { color: var(--neo-fg-2); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.rs-out:hover { color: var(--neo-fg-1); text-decoration-color: currentColor; }
+
+/* How it came about, folded until wanted. */
+.rs-about { margin-top: 48px; border-top: 1px solid var(--neo-line-bright); border-bottom: 1px solid var(--neo-line-bright); }
+.rs-about > summary { display: flex; min-height: 52px; flex-wrap: wrap; align-items: center; gap: 0 14px; padding: 8px 0; color: var(--neo-fg-2); font-size: 14px; font-weight: 600; line-height: 1.5; list-style: none; cursor: pointer; }
+.rs-about > summary::-webkit-details-marker { display: none; }
+.rs-about > summary small { flex: 1; color: var(--neo-fg-9); font-size: 13px; font-weight: 400; }
+.rs-about > summary .ws-icon { width: 14px; height: 14px; color: var(--neo-fg-9); }
+.rs-about[open] > summary .ws-icon { transform: rotate(90deg); }
+.rs-about > summary:hover { color: var(--neo-fg-1); }
+.rs-about-body { padding: 4px 0 20px; color: var(--neo-fg-3); font-size: 14px; line-height: 1.65; }
+.rs-about-body :is(h3, h4) { margin-top: 20px; font-size: 14px; }
+
+/* -- evidence, sources and plan --------------------------------------------------------------------- */
+.rs-groups, .rs-plan { display: grid; gap: 36px; }
+.rs-groups > .rs-link { justify-self: start; }
+:is(.rs-group, .rs-plan) h2 { margin: 0 0 4px; color: var(--neo-fg-1); font: 600 16px/1.4 var(--neo-font-display); }
+.rs-plan p { margin: 0 0 6px; max-width: 62ch; color: var(--neo-fg-4); font-size: 14px; line-height: 1.6; }
+.rs-evidence { margin: 12px 0 0; border-top: 1px solid var(--neo-line-bright); padding: 14px 0 0; }
+.rs-evidence blockquote { margin: 0 0 8px; max-width: 42em; color: var(--neo-fg-2); font-size: 14px; line-height: 1.65; }
+.rs-evidence p { margin: 0 0 6px; max-width: 48em; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.rs-list { margin: 8px 0 0; padding: 0; list-style: none; }
+.rs-list li { border-top: 1px solid var(--neo-line-bright); padding: 11px 0; color: var(--neo-fg-2); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+
+@media (pointer: coarse) {
+  .rs :is(.rs-icon, .rs-link, .rs-back, .rs-tab, .rs-depth, .rs-examples button, .rs-conf) { min-height: 44px; }
+  .rs .rs-icon { width: 44px; }
+  .rs :is(select, .rs-plan-row textarea, .rs-plan-add input) { min-height: 44px; font-size: 16px; }
+}
+@media (max-width: 640px) {
+  .rs.ws-panel, .rs-scroll { padding: 20px 16px 48px; }
+  .rs.ws-panel .rs-inner { padding: 0; }
+  .rs-reading h1 { font-size: 22px; }
+  .rs-bar { padding: 0 12px 0 4px; }
+  .rs-ask { padding: 16px 16px 14px; }
+  .rs-depth { grid-template-columns: 16px minmax(0, 1fr) auto; }
+  .rs-depth span { grid-column: 2 / -1; grid-row: 2; }
+  .rs-ask-foot > .neo-button { flex: 1; }
+  .rs-model { flex-basis: 100%; margin: 4px 0 0; }
+  .rs .rs-model select { max-width: none; flex: 1; }
+  .rs-plan-row { grid-template-columns: minmax(0, 1fr) 44px; }
+  .rs-plan-row textarea { grid-column: 1 / -1; }
+  .rs-sec { margin-top: 38px; }
+  .rs-sec > h2 { font-size: 18px; }
+  .rs-tabs { gap: 20px; }
+}

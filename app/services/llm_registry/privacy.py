@@ -42,6 +42,25 @@ def destination(provider: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def model_elsewhere(route_name: str) -> str:
+    """Who gets what this feature's model reads, or nothing when it runs on this computer."""
+
+    from app.services.provider_runtime.router import select
+
+    chosen = select(route_name, route_name)
+    provider, model = chosen["provider_record"], chosen["model_record"]
+    if runs_on_this_machine(provider, model) or provider_type(provider) in ("mock", "disabled"):
+        # It takes over with all that was read so far.
+        other = LLMRegistryService(initialize=False).hosted_fallback(chosen["route_record"]) if (
+            chosen.get("route_record")
+        ) else None
+        if other and other["allowed"]:
+            return f"{other['provider'] or other['address']} if the AI on this computer fails"
+        return ""
+    place = destination(provider)
+    return place["provider"] or place["address"]
+
+
 def to_ask_about(provider: dict[str, Any], model: dict[str, Any]) -> dict[str, Any] | None:
     """What to tell someone before this model answers them, or None.
 
@@ -165,6 +184,35 @@ def _commands() -> str:
     return "They can use the internet. Neo asks you before it runs one."
 
 
+def _memory() -> str:
+    from app.services.memory import choices
+
+    if not choices.on():
+        return "Off. Neo remembers nothing new and uses nothing it knew."
+    seen_by = " and ".join(filter(None, (
+        choices.with_online_models() and "online models",
+        choices.with_coding_apps() and "coding apps",
+    )))
+    kept = "What you write in a chat still goes to the model you chose for it."
+    if not seen_by:
+        return f"It stays on this computer. Online models and coding apps do not see it. {kept}"
+    return (
+        f"You let {seen_by} see what fits your question. Memories you keep on this computer "
+        f"never go along. {kept}"
+    )
+
+
+def _apps() -> str:
+    from app.services.computer import service
+
+    if not service.enabled():
+        return "Neo does not use them."
+    return (
+        "What Neo reads in them goes to the model or coding app that does the task. With a model "
+        "on this computer it stays here."
+    )
+
+
 def _leaves(features: list[dict], cloud: list[dict]) -> list[dict[str, str]]:
     """What can leave this computer: (what, what happens, where to change it)."""
 
@@ -180,9 +228,11 @@ def _leaves(features: list[dict], cloud: list[dict]) -> list[dict[str, str]]:
     for row_id, name, say, change in (
         ("web", "Web answers and Research", _web, "general"),
         ("cloud", "Cloud models", lambda: models, "models"),
+        ("memory", "What Neo remembers", _memory, "memory"),
         ("accounts", "Connected accounts", _accounts, "accounts"),
-        ("engines", "Coding engines", _coding_engines, "engines"),
-        ("commands", "Commands Agent Mode runs", _commands, ""),
+        ("engines", "Coding apps", _coding_engines, "engines"),
+        ("apps", "Your apps", _apps, "computer"),
+        ("commands", "Commands in tasks", _commands, ""),
         ("downloads", "Downloads", lambda: (
             "Hugging Face, GitHub or Ollama see which model or engine you download, and GitHub "
             "which repository you import. Nothing you write is sent with it."

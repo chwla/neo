@@ -1,0 +1,53 @@
+/* Settings, Coding apps (.ca) and the sign-in dialog it opens (.ca-connect), and Connected
+   accounts, which has the same rows. One row for each app or account: its name, how far it has
+   got, and the one thing that is missing. */
+
+.settings-dialog .ca-lead { margin: 0 0 6px; max-width: 66ch; color: var(--neo-fg-9); font-size: 14px; line-height: 1.55; }
+.ca-said, .ca-foot { margin: 14px 0 0; max-width: 66ch; color: var(--neo-fg-2); font-size: 13px; line-height: 1.55; }
+.ca .ca-foot { color: var(--neo-fg-9); }
+.ca .neo-error { margin-top: 14px; }
+.integrations-panel > :is(.neo-error, .settings-status) { margin: 0 0 14px; }
+.ca-list { margin: 0; padding: 0; list-style: none; }
+.ca-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; border-bottom: 1px solid var(--neo-line-bright); padding: 16px 0; }
+.ca-main { min-width: 0; flex: 1; }
+.ca-main > strong { color: var(--neo-fg-1); font-size: 14px; font-weight: 600; }
+.ca-state { margin-left: 12px; color: var(--neo-fg-9); font-size: 13px; }
+.ca-state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--neo-control); }
+.ca-state.connected::before { box-shadow: none; background: var(--neo-success); }
+.ca-state:is(.off, .unvalidated, .needs_reauth)::before { box-shadow: none; background: var(--neo-warn); }
+.ca-state.connected { color: var(--neo-fg-2); }
+.settings-dialog .ca-main p { margin: 4px 0 0; max-width: 62ch; color: var(--neo-fg-6); font-size: 13px; line-height: 1.55; }
+.ca-main small { display: block; margin-top: 6px; color: var(--neo-fg-9); font-size: 12px; }
+.ca-main code, .ca-connect code { border-radius: 6px; background: var(--neo-well); padding: 2px 6px; color: var(--neo-fg-3); font: 12px/1.6 var(--neo-font-data); overflow-wrap: anywhere; }
+.ca-main > code { display: block; margin-top: 8px; padding: 8px 10px; user-select: all; }
+.ca details { margin-top: 6px; color: var(--neo-fg-9); font-size: 13px; }
+.ca details > summary { display: inline-flex; min-height: 24px; align-items: center; gap: 7px; list-style: none; cursor: pointer; }
+.ca details > summary::-webkit-details-marker { display: none; }
+.ca details > summary:hover { color: var(--neo-fg-1); }
+.ca details > summary .ws-icon { width: 11px; height: 11px; }
+.ca details[open] > summary .ws-icon { transform: rotate(90deg); }
+.ca details > ul, .ca-connect ul { margin: 4px 0 0; padding: 0 0 0 18px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.55; }
+
+.ca-connect p { margin: 0 0 10px; line-height: 1.6; }
+.ca-connect .ca-waiting { color: var(--neo-fg-1); }
+.ca-waiting::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 9px; border-radius: 50%; background: var(--neo-accent); }
+.ca-connect .dialog-actions { margin: 16px 0 10px; }
+
+/* -- Connected accounts ------------------------------------------------------------------------- */
+.settings-dialog .ca-main label.ca-check { display: flex; align-items: center; gap: 10px; margin-top: 10px; color: var(--neo-fg-2); font: 14px/1.5 var(--neo-font-text); cursor: pointer; }
+.settings-dialog .ca-main .ca-check-note { margin: 1px 0 0 26px; color: var(--neo-fg-9); }
+/* Each permission is a decision of its own, so each has its own line and its own words. */
+.ca-mays { display: grid; gap: 4px; margin: 0 0 16px; padding: 0; list-style: none; }
+.ca-link { border: 0; background: none; padding: 0; color: var(--neo-fg-2); font: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.ca-link:hover { color: var(--neo-fg-1); }
+.integration-setup { display: grid; gap: 14px; margin-top: 12px; max-width: 62ch; }
+.integration-setup-steps { display: grid; gap: 8px; margin: 0; padding-left: 20px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.55; list-style: decimal; }
+.integration-setup-steps strong { color: var(--neo-fg-2); font-weight: 600; }
+/* It has to be copied to the letter, so one click takes the whole of it. */
+.ca-main .integration-redirect { display: block; margin-top: 6px; padding: 8px 10px; user-select: all; }
+.integration-field { display: grid; gap: 5px; }
+.integration-field input { padding: 6px 12px; }
+.integration-setup .dialog-actions { margin: 0; }
+
+@media (pointer: coarse) { .ca .neo-button, .ca details > summary, .ca-connect .neo-button { min-height: 44px; } }
+@media (max-width: 640px) { .ca-list > li { flex-direction: column; gap: 12px; } }

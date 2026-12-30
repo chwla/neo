@@ -8,10 +8,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { api } from "./api.js";
-import { GoalChips, TIER_LABEL, readRememberedGoals, rememberGoals, specLine, toggleGoal } from "./LocalModels.jsx";
+import { GoalChips, Progress, Specs, TIER_LABEL, readRememberedGoals, rememberGoals, specLine, toggleGoal } from "./LocalModels.jsx";
 import { localAi, placed, progressOf, size, timeLeft } from "./localAi.js";
-import { Bar, ImportDialog, LicenceDialog, RemoveDialog, SwitchDialog, Uses, Warnings, asksFirst, movedText } from "./localAiParts.jsx";
+import { ImportDialog, LicenceDialog, RemoveDialog, SwitchDialog, Uses, Warnings, asksFirst, movedText } from "./localAiParts.jsx";
 import { CHOICES } from "./LocalSetup.jsx";
+import Icon from "./WorkspaceIcon.jsx";
 import "./localAi.css";
 
 const DOWNLOAD_STATE = {
@@ -33,17 +34,17 @@ function Download({ item, name, run, onAgain }) {
       <div className="la-item-main">
         <strong>{name}</strong>
         <span>{text}</span>
-        <Bar percent={percent} label={`Downloading ${name}`} />
+        <Progress percent={percent} label={`Downloading ${name}`} />
       </div>
       <div className="la-item-actions">
         {waiting && item.state !== "verifying" ? (
           <button type="button" className="neo-button" aria-label={`Pause ${name}`} onClick={() => run(() => localAi.act(item.id, "pause"))}>Pause</button>
         ) : null}
         {item.state === "paused" ? (
-          <button type="button" className="neo-button primary" aria-label={`Resume ${name}`} onClick={() => run(() => localAi.act(item.id, "resume"))}>Resume</button>
+          <button type="button" className="neo-button" aria-label={`Resume ${name}`} onClick={() => run(() => localAi.act(item.id, "resume"))}>Resume</button>
         ) : null}
         {item.state === "failed" ? (
-          <button type="button" className="neo-button primary" aria-label={`Try ${name} again`} onClick={onAgain}>Try again</button>
+          <button type="button" className="neo-button" aria-label={`Try ${name} again`} onClick={onAgain}>Try again</button>
         ) : null}
         <button type="button" className="neo-button" aria-label={`Cancel ${name}`} title="Stop and delete what was downloaded"
           onClick={() => run(() => localAi.act(item.id, "cancel"))}>Cancel</button>
@@ -55,21 +56,20 @@ function Download({ item, name, run, onAgain }) {
 function Installed({ model, active, failed, onUse, onRemove }) {
   const helper = model.kind === "embedding";
   const about = !model.available ? "Its files cannot be found. If they are on an external drive, connect it."
-    : helper ? "Finds memories by meaning."
+    : helper ? "A small helper that finds memories by meaning."
       : model.used_for.length ? `${model.used_for.join(", ")}.`
         : active ? ""
           : model.source === "catalogue" ? "Not in use." : "Added by you. Neo has not tested it.";
   return (
     <li className="la-item">
       <div className="la-item-main">
-        <strong>{helper ? "Memory search" : model.name}
-          {active ? <span className="lm-badge">In use</span> : helper ? <span className="lm-badge la-plain">Helper</span> : null}
-        </strong>
+        <strong>{helper ? "Memory search" : model.name}</strong>
+        {active ? <em className="on">In use</em> : null}
         <span>{about} {failed ? "It failed Neo's everyday test. " : ""}{size(model.total_bytes)} on disk.</span>
       </div>
       <div className="la-item-actions">
         {!helper && !active && model.available ? (
-          <button type="button" className="neo-button primary" aria-label={`Use ${model.name}`} onClick={onUse}>Use</button>
+          <button type="button" className="neo-button" aria-label={`Use ${model.name}`} onClick={onUse}>Use</button>
         ) : null}
         <button type="button" className="neo-button" aria-label={`Remove ${helper ? "memory search" : model.name}`} onClick={onRemove}>Remove</button>
       </div>
@@ -81,19 +81,20 @@ function Available({ model, label, open, busy, onToggle, onGet }) {
   const short = model.fit.tier === "too_big" ? TIER_LABEL.too_big
     : `${size(model.setup.download)} download. ${model.fits_now ? "Fits in memory now." : "Close some apps before using it."}`;
   return (
-    <li className={`lm-row${open ? " open" : ""}`}>
-      <div className="la-row">
-        <button type="button" className="lm-row-main" aria-expanded={open} onClick={onToggle}>
-          <span className="lm-row-name">{model.name}</span>
-          {label ? <span className="lm-badge">{label}</span> : model.tested && !model.passed ? <span className="lm-badge la-plain">Failed Neo's test</span> : null}
-          <span className="lm-row-short">{placed(short)}</span>
-          <span className="lm-row-chevron" aria-hidden="true" />
+    <li className="la-item">
+      <div className="la-item-main">
+        <button type="button" className="la-more" aria-expanded={open} onClick={onToggle}>
+          <Icon name="next" />{model.name}
         </button>
+        {label ? <em>{label}</em> : model.tested && !model.passed ? <em className="warn">Failed Neo&apos;s test</em> : null}
+        <span>{placed(short)}</span>
+      </div>
+      <div className="la-item-actions">
         <button type="button" className="neo-button" aria-label={`Download ${model.name}`} disabled={busy || !model.setup.enough} onClick={onGet}>Download</button>
       </div>
       {open ? (
-        <div className="lm-row-detail">
-          <p className="lm-row-fit">{placed(model.plain.fit)}</p>
+        <div className="la-details">
+          <p>{placed(model.plain.fit)}</p>
           <Warnings model={model} />
           <Uses model={model} />
           <dl className="la-facts">
@@ -221,30 +222,37 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
 
   return (
     <main className="ws-panel la">
-      <div className="lm-inner">
-        <header className="lm-head">
-          <div className="lm-head-text">
-            <h1 className="lm-title">Local Models</h1>
-            <p className="lm-verdict">{catalogue ? placed(catalogue.machine.summary) : placed("Checking this computer…")}</p>
-            {catalogue ? (
-              <p className="lm-specline">
-                {specLine(catalogue.machine)} · {catalogue.memory.available_gb} GB free now
-                {stored ? ` · Models use ${size(stored.disk.models_bytes + stored.disk.unfinished_bytes)} · ${size(stored.disk.free_bytes)} of disk free` : ""}
-              </p>
-            ) : null}
-          </div>
+      <div className="la-inner">
+        <header className="la-head">
+          <h1>Local models</h1>
           <div className="la-head-actions">
-            <button type="button" className="lm-rescan" onClick={() => setDialog({ kind: "import" })}>Add a model file</button>
-            <button type="button" className="lm-rescan" onClick={() => run(() => load(true))} disabled={busy}>Check again</button>
+            <button type="button" className="neo-button" onClick={() => setDialog({ kind: "import" })}>Add a model file</button>
+            <button type="button" className="neo-button" onClick={() => run(() => load(true))} disabled={busy}>Check again</button>
           </div>
+          <p className="la-lead">
+            {placed("A model is the AI that writes Neo's answers. The ones you download here run on this computer.")}{" "}
+            {catalogue ? placed(catalogue.machine.summary) : placed("Checking this computer.")}
+          </p>
+          {catalogue ? (
+            <Specs parts={[
+              ...specLine(catalogue.machine).split(" · "),
+              `${catalogue.memory.available_gb} GB free now`,
+              stored ? `Models use ${size(stored.disk.models_bytes + stored.disk.unfinished_bytes)}` : "",
+              stored ? `${size(stored.disk.free_bytes)} of disk free` : "",
+            ]} />
+          ) : null}
         </header>
 
         {catalogue?.memory.note ? <p className="la-note">{placed(catalogue.memory.note)}</p> : null}
         {status?.problem ? <p className="la-problem">{status.problem}</p> : null}
-        {(error && !dialog) || unread ? <div className="neo-error lm-error" role="alert">{(!dialog && error) || unread}</div> : null}
+        {(error && !dialog) || unread ? <div className="neo-error" role="alert">{(!dialog && error) || unread}</div> : null}
         <p className="la-notice" role="status">{notice}</p>
         {status && !status.chat.ready && !["working", "finish"].includes(setupState) ? (
-          <p className="la-note">Neo has no working model for chat yet. <button type="button" className="la-link" onClick={onSetup}>Set it up for me</button></p>
+          <section className="la-pick">
+            <h2>Neo has no working model for chat yet</h2>
+            <p>{placed("Neo can pick one that suits this computer, download it and try it.")}</p>
+            <div className="la-buttons"><button type="button" className="neo-button primary" onClick={onSetup}>Set it up for me</button></div>
+          </section>
         ) : null}
 
         {downloads.length ? (
@@ -271,7 +279,7 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
                   onRemove={() => setDialog({ kind: "remove", id: model.id })} />
               ))}
             </ul>
-          ) : <p className="la-small">{stored ? "No models yet." : "Loading…"}</p>}
+          ) : <p className="la-small">{stored ? "Nothing yet. What you download is listed here." : "Loading"}</p>}
         </section>
 
         {fromOllama.length ? (
@@ -281,12 +289,13 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
               {fromOllama.map((entry) => (
                 <li className="la-item" key={entry.id}>
                   <div className="la-item-main">
-                    <strong>{entry.model}{entry.id === activeLlmId ? <span className="lm-badge">In use</span> : null}</strong>
+                    <strong>{entry.model}</strong>
+                    {entry.id === activeLlmId ? <em className="on">In use</em> : null}
                     <span>Managed in Ollama. Neo never removes it.</span>
                   </div>
                   {entry.id === activeLlmId ? null : (
                     <div className="la-item-actions">
-                      <button type="button" className="neo-button primary" aria-label={`Use ${entry.model}`} onClick={() => use(entry.model, async () => entry)}>Use</button>
+                      <button type="button" className="neo-button" aria-label={`Use ${entry.model}`} onClick={() => use(entry.model, async () => entry)}>Use</button>
                     </div>
                   )}
                 </li>
@@ -296,7 +305,7 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
         ) : null}
 
         <section className="la-section">
-          <h2>Available to download</h2>
+          <h2>More you can download</h2>
           {goals.length ? (
             <GoalChips goals={goals} selected={chosen} onToggle={(id) => setChosen((current) => {
               const next = toggleGoal(current, id);
@@ -308,17 +317,15 @@ export default function LocalLibrary({ llms = [], activeLlmId = "", onSetup, onM
             <p className="la-note"><strong>{placed(catalogue.nothing_to_suggest.title)}.</strong> {placed(catalogue.nothing_to_suggest.detail)}</p>
           ) : null}
           {shown.length ? (
-            <div className="lm-listbox">
-              <ul className="lm-list">
-                {shown.map((model) => (
-                  <Available key={model.id} model={model} label={labels.get(model.id)} open={openId === model.id} busy={busy || Boolean(status?.problem)}
-                    onToggle={() => setOpenId(openId === model.id ? null : model.id)} onGet={() => get(model)} />
-                ))}
-              </ul>
-            </div>
+            <ul className="la-items">
+              {shown.map((model) => (
+                <Available key={model.id} model={model} label={labels.get(model.id)} open={openId === model.id} busy={busy || Boolean(status?.problem)}
+                  onToggle={() => setOpenId(openId === model.id ? null : model.id)} onGet={() => get(model)} />
+              ))}
+            </ul>
           ) : catalogue ? <p className="la-small">{offered.length ? placed("Nothing else fits on this computer.") : "You have them all."}</p> : null}
           {offered.length > fitting.slice(0, 6).length ? (
-            <button type="button" className="lm-disclosure" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+            <button type="button" className="la-link" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
               {showAll ? "Show fewer" : `Show all ${offered.length} models`}
             </button>
           ) : null}

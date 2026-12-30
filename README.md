@@ -57,6 +57,9 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   refreshes, and process restarts.
 - Typed personal memory for profile facts, education, preferences, goals, projects, events,
   current activities, general memories, provenance, supersession, archiving, and deletion.
+  It is saved by itself, only after a yes, or only when asked; any memory can be reworded, moved
+  to a category of your own, always kept in mind, kept on this computer, exported or deleted.
+  Models that don't run on your computer and coding apps see none of it until you allow it.
   Source replacement is reversible during an edit; deleting the final supporting source or
   explicitly deleting a memory leaves a durable tombstone and is not silently undone by
   later extraction.
@@ -75,6 +78,17 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   Code with PKCE and atomic token rotation, with tokens sealed per profile with AES-GCM and
   never returned by read APIs. External or workspace writes need explicit approval, and
   connecting an account requires a signed-in profile; guest sessions cannot.
+- **Your computer** (macOS, a preview on Linux and Windows; off until you switch it on in
+  Settings): ask in any chat for something in one of your apps, and Neo opens the app, reads
+  what it shows, presses buttons and types. It asks before the first step in each app, and
+  every single time before it sends, deletes, buys, installs or changes a setting. It never
+  fills in passwords or payment details, stays out of banking and password apps, and stops
+  when you press Stop, press Esc twice (not on Linux) or lock the screen.
+- **Workflows**: say in plain words what should happen, look at the steps Neo makes of it, and
+  run them when you like or on a schedule. Each run is a chat you can read and answer.
+- **Your own Claude Code, Codex and other coding plans**: pick one, or choose Automatic and Neo
+  gives each task to the plan with the most room left, moves on when one runs out, and falls
+  back to its own model. You sign in with each program itself; Neo never sees the sign-in.
 - An optional built-in engine (llama.cpp's `llama-server`, off by default; validated on Apple
   Silicon, a preview elsewhere) that runs local models without Ollama. Neo downloads one
   pinned, fingerprint-checked build, suggests models that fit the computer, and runs each in
@@ -109,12 +123,13 @@ opt-in alternative, and keeps the older guarantee that the user's own files are 
 written: Neo copies the supported text files, the agent edits the copy, and the user
 applies the result themselves.
 
-External coding CLIs have a separate boundary. On a validated macOS installation,
-Neo launches them with a per-run Seatbelt policy and gives them the current task,
-their scoped workspace, and any earlier message or note the user explicitly
-previews and approves. A private disclosure runs in a separate full copy and its
-changes require exact-diff review before delivery. External CLIs refuse to run on
-Linux, Windows and Docker, or when macOS isolation and CLI validation are missing.
+External coding CLIs have a separate boundary. Claude Code and Codex run as you installed
+them, with your own sign-in and inside their own sandbox, which Neo sets for each run: the
+project and nothing else of yours, no network for the commands they run, and no start if the
+sandbox cannot. Neo reads no token and passes none on. Other CLIs run under Neo's per-run
+Seatbelt policy, on macOS only. Each gets the current task, its scoped workspace, and any
+earlier message or note the user explicitly previews and approves. A private disclosure runs
+in a separate full copy and its changes require exact-diff review before delivery.
 
 Neo's own commands and test runs are sandboxed only where a sandbox exists (macOS).
 Everywhere else -- Windows, Linux, Docker, or a Mac whose sandbox check fails -- a
@@ -281,7 +296,8 @@ directly. Nothing binds an extra port, and `docker-compose.yml` maps
 and `docker compose up` are equivalent. To use a SearXNG you run yourself, set
 `NEO_SEARCH_PROVIDER=external_searxng` and `NEO_SEARXNG_URL` to its address.
 On Docker Desktop, `host.docker.internal` is normally available without the explicit
-`--add-host` option.
+`--add-host` option. With Docker Engine on Linux, Ollama also has to listen on Docker's address:
+see [Reaching Ollama from the container](docs/setup.md#reaching-ollama-from-the-container).
 
 Ollama on the host is optional once the built-in engine is on (`-e NEO_NATIVE_RUNTIME_ENABLED=true`,
 or the same line in `.env` for Compose). It runs models inside the container on the processor,
@@ -368,13 +384,14 @@ row that says "supported" has that capability working the same way on every plat
 | Agent undo, patch apply, delivery, Git init and checkpoints (anchored writes) | supported | supported | supported | supported |
 | AUTO mode edits files unattended (managed copy and live folder) | supported | supported | supported | supported |
 | Commands and test runs sandboxed | Seatbelt | **no**: each run needs your approval | **no**: each run needs your approval | **no**: each run needs your approval |
-| External coding CLIs (Claude Code, Codex, …) | supported | **refused** (no validated sandbox) | **refused** (no validated sandbox) | **refused** |
-| External CLI sign-in through a terminal | supported | supported | **no** (no pseudo-terminal) | n/a |
+| Claude Code and Codex, in their own sandbox | supported | preview | preview; Claude Code edits files but runs no commands | **no** (not in the image) |
+| Other coding CLIs, in Neo's sandbox | supported | **refused** (no validated sandbox) | **refused** (no validated sandbox) | **refused** |
+| Using the apps on your computer | supported (macOS asks you to allow "Neo Helper") | preview; under Wayland no keys in other apps | preview; not programs that run as administrator | **no** (a container cannot reach them) |
 | Built-in engine (opt-in) | Apple Silicon: Metal or processor (validated, below); Intel: processor (preview) | preview: x86-64 processor or Vulkan; arm64 processor | preview: x86-64 processor or Vulkan | preview: processor only |
 | Built-in engine protection | Seatbelt: full | Landlock: full on Linux 6.7+, partial on 5.13 to 6.6, basic without it | low integrity: partial (it can read your files) | Landlock where Docker allows it |
 | Browsers | Chrome, Edge 111+ / Firefox 121+ / Safari 16.2+ (iOS 16.2+): the floor in `browserslist` (`frontend/package.json`) |
 
-A Linux or Windows sandbox for commands, tests and external CLIs is not in this release; the
+A Linux or Windows sandbox for Neo's own commands and tests is not in this release; the
 per-run approval, with the exposure spelled out on the card, is the rule until it is.
 
 The built-in engine is off unless `NEO_NATIVE_RUNTIME_ENABLED` is on. It is validated on the
@@ -449,5 +466,6 @@ Neo is licensed under the [Apache License 2.0](LICENSE). Copyright 2026 Soham Ch
 This license applies to the entire codebase, including every version and commit of Neo
 published in this repository before this notice was added.
 
-The built-in engine Neo downloads (llama.cpp) is third-party software under its own
-licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The search engine (SearXNG, AGPL-3.0) and the built-in engine (llama.cpp) that Neo downloads
+are third-party software under their own licences: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

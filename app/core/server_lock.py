@@ -17,6 +17,7 @@ process takes that directory's lock too.
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -58,3 +59,10 @@ def hold(data_dir: Path) -> None:
                 "process: do not start it with more than one worker."
             ) from None
         _held[path] = fd
+
+
+if __name__ == "__main__":  # for the installers: ends with 1 while a Neo uses this directory
+    try:
+        hold(Path(sys.argv[1]))
+    except AlreadyServing:
+        sys.exit(1)

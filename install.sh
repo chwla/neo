@@ -14,7 +14,7 @@ fail() { printf 'Neo was not installed: %s\n' "$*" >&2; exit 1; }
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 fetch() {
   case "$1" in
-    http*) curl --proto '=https' --tlsv1.2 -fL --retry 3 --progress-bar -o "$2" "$1" || fail "could not download $1" ;;
+    http*) curl --proto '=https' --tlsv1.2 -fL --retry 3 --connect-timeout 30 --speed-time 60 --progress-bar -o "$2" "$1" || fail "could not download $1" ;;
     *) cp "$1" "$2" || fail "could not read $1" ;;
   esac
 }
@@ -90,13 +90,18 @@ cd "$APP" && exec .venv/bin/python -m app.cli.launch "\$@"
 END
   chmod 755 "$TMP/neo"; mv "$TMP/neo" "$ROOT/neo"
   KEEP="$APP"; APP=
-  # The version before this one stays: a Neo that is still running loads files from it.
-  LAST=
-  for OLD in "$ROOT"/app-*; do
-    [ "$OLD" != "$KEEP" ] || continue
-    [ -z "$LAST" ] || rm -rf "$LAST"
-    LAST="$OLD"
-  done
+  # A Neo that is still running loads files from its own version, so none is removed then.
+  # The version before this one stays in any case.
+  if (cd "$KEEP" && .venv/bin/python -m app.core.server_lock "${NEO_DATA_DIR:-$ROOT/data}"); then
+    LAST=
+    for OLD in "$ROOT"/app-*; do
+      [ "$OLD" != "$KEEP" ] || continue
+      [ -z "$LAST" ] || rm -rf "$LAST"
+      LAST="$OLD"
+    done
+  else
+    say "Neo is still running. Close it and start it again to use the new version."
+  fi
 
   if [ -z "${NEO_INSTALL_ROOT:-}" ]; then
     mkdir -p "$HOME/.local/bin"; ln -sf "$ROOT/neo" "$HOME/.local/bin/neo"

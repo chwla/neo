@@ -8,13 +8,12 @@
  *
  * Where it is mounted and how far it reaches are two different questions: the
  * layer is fixed to the viewport (`.chat-bg-layer`), so it paints the full
- * window from here -- behind the sidebar and the composer, which are glass over
- * it -- while still mounting and unmounting with the chat view alone.
+ * window from here -- behind the sidebar and the composer, which stand in it as
+ * solid objects -- while still mounting and unmounting with the chat view alone.
  *
  * Two canvases where the effect needs two. The marks canvas is the effect; the
- * diffusion canvas beneath it is the same frame reduced and spread, and it is
- * what makes the glass above a material rather than a tinted box for the sparse
- * fields. Gradient paints a broad field on its own and gets one canvas -- and
+ * diffusion canvas beneath it is the same frame reduced and spread: the glow
+ * around the marks of a sparse field. Gradient paints a broad field on its own and gets one canvas -- and
  * no `has-wash`, so the stylesheet's continuous wash stays off for it too. The
  * engine owns whichever canvases are there.
  *
@@ -94,9 +93,8 @@ function ChatBackground({ background, intensity, calm = false }) {
     >
       {/* Under the marks, and first in the DOM for that reason: the low
           resolution buffer the engine reduces each frame into, stretched back
-          over the field by the compositor. It is the layer the glass above has
-          something to diffuse -- see the note on the diffusion pass in
-          `engine.js` for the measurements that make it necessary.
+          over the field by the compositor. See the note on the diffusion pass
+          in `engine.js` for the measurements that make it necessary.
 
           Mounted only for an effect that asked for a gain. Waves covers enough
           of the field to be a backdrop on its own, so it gets no second canvas

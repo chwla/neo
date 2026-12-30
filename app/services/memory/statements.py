@@ -327,6 +327,97 @@ RELATIVE = (
     r"professor|tutor|coach|doctor|dentist|therapist|nurse|lawyer|clients?|customers?|students?|"
     r"patients?|classmates?|nanny|babysitter|cleaner|guests?|date|crush|buddy|pal)"
 )
+#: The people of someone's own life. Not whom they work with, live next to or are treated by.
+_CLOSE = (
+    r"(?:partner|wife|husband|spouse|girlfriend|boyfriend|fianc[eé]e?|friends?|buddy|"
+    r"sisters?|brothers?|siblings?|twins?|mother|mum|mom|mama|father|dad|papa|parents?|"
+    r"stepmother|stepfather|son|sons|daughters?|kids?|child(?:ren)?|baby|toddler|teenagers?|"
+    r"cousins?|aunt(?:ie)?|uncle|nieces?|nephews?|grand(?:mother|father|ma|pa|parents?|son|"
+    r"daughter|kids?|child(?:ren)?)|gran(?:ny|dad)?|in-laws?|\w+-in-law|godmother|godfather|"
+    r"flatmates?|room-?mates?|housemates?)"
+)
+_CLOSE_FIRST = re.compile(
+    rf"^\s*{_LEAD}(?P<who>(?:my|our)\s+(?:[\w-]+\s+){{0,2}}?{_CLOSE}\b)", re.IGNORECASE
+)
+#: What someone close is doing, wants or feels just now, or what happened to them: news, and no
+#: reason to ask. "Is learning Greek" and "moved to Canada" last.
+_PASSES = re.compile(
+    r"\b(?:today|yesterday|now|again|currently|already|still|soon|"
+    r"(?:this|last|next) (?:morning|afternoon|evening|night|week|weekend|month|time)|"
+    r"on (?:mon|tues|wednes|thurs|fri|satur|sun)day(?!s)|"
+    r"(?:is|are|was|were|['’](?:s|re))(?: \w+)? (?!(?:learn|study|train|liv|work|teach)ing\b)"
+    r"\w{2,}ing\b(?! (?:teacher|coach|instructor|partner))|"
+    r"(?:needs?|wants?|asks?|asked|thinks?|feels?|seems?|looks?|hopes?|wonders?|says?|said)\b|"
+    r"(?:is|are|was|were|['’](?:s|re))(?: \w+)? (?:mad|angry|upset|annoyed|cross|tired|ill|sick|"
+    r"asleep|busy|late|sad|happy|bored|here|home|away|out|gone))\b",
+    re.IGNORECASE,
+)
+_HAPPENED = re.compile(
+    r"[\s,]*(?:[A-Z][\w'’-]*[\s,]*){0,2}(?:(?:just|has|have|had|finally)\s+)*"
+    r"(?!(?:moved|retired|graduated|studied|married|used)\b)"
+    r"(?:\w{2,}ed|got|broke|left|lost|went|came|took|did|made|ate|bought|sold|fell|hit|won|gave|"
+    r"threw|ran|sent|met|saw|found|quit)\b"
+)
+#: One of the person's own people, named first, in the languages people most often write to Neo
+#: in. What it misses is kept or left out as before; nothing is kept because of it.
+_FAMILY_ELSEWHERE = re.compile(
+    r"\s*(?P<who>(?:"
+    # German, Dutch
+    r"(?:mein|unser|uns)\w*\s+(?:\w+\s+)?(?:schwester|bruder|mutter|vater|mama|papa|mann|frau|"
+    r"ehemann|ehefrau|sohn|tochter|kinder|eltern|freund(?:in)?|tante|onkel|cousine?|oma|opa)|"
+    r"(?:mijn|onze|ons)\s+(?:\w+\s+)?(?:zus|broer|moeder|vader|man|vrouw|zoon|dochter|kinderen|"
+    r"ouders|vriend(?:in)?|tante|oom|oma|opa)|"
+    # Spanish, Portuguese, Italian, French
+    r"(?:mis?|nuestr[oa]s?)\s+(?:\w+\s+)?(?:herman[oa]s?|madre|padres?|mamá|papá|espos[oa]|marido|"
+    r"mujer|hij[oa]s?|novi[oa]|amig[oa]s?|tí[oa]s?|prim[oa]s?|abuel[oa]s?)|"
+    r"(?:[oa]s?\s+)?(?:meus?|minhas?|noss[oa]s?)\s+(?:\w+\s+)?(?:irmãos?|irmãs?|mãe|pais?|espos[oa]|"
+    r"marido|mulher|filh[oa]s?|namorad[oa]|amig[oa]s?|ti[oa]s?|prim[oa]s?|avós?|avôs?)|"
+    r"(?:(?:il|la|i|le)\s+)?(?:mi[oae]|miei|nostr[oaie])\s+(?:\w+\s+)?(?:sorell[ae]|fratell[oi]|madre|"
+    r"padre|mamma|papà|moglie|marito|figli[oae]?|fidanzat[oa]|amic[oahi]+|zi[oae]|cugin[oaie]|"
+    r"nonn[oaie]|genitori)|"
+    r"(?:mon|ma|mes|notre|nos)\s+(?:\w+\s+)?(?:s(?:œ|oe)urs?|frères?|mère|père|femme|mari|fils|"
+    r"filles?|enfants?|parents|copine|copain|ami(?:e|s|es)?|tante|oncle|cousine?s?|"
+    r"grand[- ](?:mère|père|parents))|"
+    # Danish, Norwegian, Swedish, Polish, Russian, Ukrainian
+    r"(?:min|mit|mitt|mina|mine|vår\w*|vores)\s+(?:\w+\s+)?(?:søster|syster|bror|mor|far|mamma|pappa|"
+    r"kone|mand|mann|man|fru|son|søn|sønn|dotter|datter|barn|ven(?:n|inde)?|vän)|"
+    r"(?:mój|moja|moje|nasz\w*)\s+(?:\w+\s+)?(?:siostra|brat|matka|mama|ojciec|tata|mąż|żona|syn|"
+    r"córka|dzieci|rodzice|przyjaciel|przyjaciółka|babcia|dziadek)|"
+    r"(?:мо[йяиї]|наш[аиі]?)\s+(?:\w+\s+)?(?:сестр[аы]|брат|мать|мама|от[её]ц|папа|муж|жена|сын|дочь|дочка|"
+    r"дети|родители|друг|подруга|бабушка|дедушка|чоловік|дружина|син|донька|діти)|"
+    # Turkish, Indonesian
+    r"(?:(?:kız|erkek)\s+)?(?:kardeşim|annem|babam|eşim|kocam|karım|oğlum|kızım|arkadaşım|ablam|"
+    r"ağabeyim|abim)|"
+    r"(?:adik|kakak|ibu|ayah|suami|istri|anak|teman|saudara)\s+(?:saya|aku)|"
+    # Hindi, Urdu, Arabic
+    r"(?:मेर[ीाे]|हमार[ीाे])\s+(?:\S+\s+)?(?:बहन|भाई|माँ|मां|माता|पिता|पापा|मम्मी|पति|पत्नी|बेटा|बेटी|बेटे|बच्चे|"
+    r"दोस्त|दादी|दादा|नानी|नाना|चाचा|चाची|मौसी|मामा)|"
+    r"(?:میر[یاے]|ہمار[یاے])\s+(?:\S+\s+)?(?:بہن|بھائی|ماں|والد(?:ہ)?|امی|ابو|شوہر|بیوی|بیٹا|بیٹی|بچے|دوست)|"
+    r"(?:أختي|أخي|أمي|أبي|والدي|والدتي|زوجي|زوجتي|ابني|ابنتي|صديقي|صديقتي|جدتي|جدي|أولادي)"
+    r")(?!\w)|"
+    # Chinese, Japanese, Korean
+    r"我(?:们)?的?(?:妹妹|姐姐|哥哥|弟弟|妈妈|爸爸|母亲|父亲|丈夫|老公|妻子|老婆|太太|儿子|女儿|孩子|"
+    r"朋友|男朋友|女朋友|爷爷|奶奶)|"
+    r"(?:私|僕|俺|うち)の(?:妹|姉|兄|弟|母|父|夫|妻|旦那|息子|娘|子供|友達|彼氏|彼女|祖母|祖父)|"
+    r"(?:내|제|우리)\s?(?:여동생|남동생|동생|누나|언니|형|오빠|엄마|어머니|아빠|아버지|남편|아내|아들|딸|친구))",
+    re.IGNORECASE,
+)
+#: "... and I": then it is about the person too.
+_AND_ME_ELSEWHERE = re.compile(
+    r"(?<!\w)(?:und ich|en ik|y yo|e eu|ed? io|et moi|och jag|og jeg|i ja|и я|та я|ve ben|dan saya|"
+    r"और मैं|और में|اور میں|وأنا)(?!\w)|和我|跟我|と私|과 나|와 나",
+    re.IGNORECASE,
+)
+#: "My girlfriend is mad at me", "I'm so annoyed with my brother": over by next week.
+_MOOD = re.compile(
+    r"\b(?:am|is|are|was|were|['’](?:m|s|re))\s+(?:(?:so|really|very|still|kind of|a bit|pretty|"
+    r"super|quite|not)\s+)*(?:mad|angry|upset|annoyed|cross|furious|pissed(?: off)?|irritated|"
+    r"fed up|disappointed)\b",
+    re.IGNORECASE,
+)
+_THEIR_NAME = re.compile(
+    r"[\s,]*(?:[A-Z][\w'’-]*[\s,]*){0,2}(?:(?:is|was|has|works as)\s+(?:an?\s+)?)?"
+)
 _REPORTED = re.compile(
     r"\b(?:i|we)\s+(?:just\s+|also\s+|literally\s+)?(?:hear|heard|noticed|overheard|found\s+out|"
     r"(?:saw|spotted)(?=\s+(?:her|him|them|that|(?!the\b|an?\b|my\b)\w+\s+(?:with|and|"
@@ -365,7 +456,7 @@ class Sentence(NamedTuple):
 
     @property
     def asks(self) -> bool:
-        return self.text.rstrip("\"')”’ ").endswith(("?", "？"))
+        return self.text.rstrip("\"')”’ ").endswith(("?", "？", "؟", "፧"))
 
 
 def _hide(text: str, start: int, end: int) -> str:
@@ -451,8 +542,13 @@ def shown(text: str) -> str:
     return "\n[text from elsewhere, left out]\n".join(told).strip()
 
 
+#: What ends a sentence elsewhere: Chinese, Japanese, Hindi, Arabic, Urdu, Armenian, Burmese and
+#: Ethiopic. Without them "I'm vegetarian. Suggest a dinner." was one sentence in Hindi.
+_STOPS = "。！？｡।॥؟۔։။።፧"
 _SENTENCE = re.compile(
-    r"[^\s.!?。！？\0][\s\S]*?(?:[.!?。！？]+(?=[\s\"')”’\0]|$)|(?=[\n\0])|$)"
+    # Only the Latin full stop needs the space after it: "3.5", "neo.app".
+    rf"[^\s.!?{_STOPS}\0][\s\S]*?"
+    rf"(?:[.!?]+(?=[\s\"')”’\0]|$)|[{_STOPS}][.!?{_STOPS}]*|(?=[\n\0])|$)"
 )
 
 
@@ -616,6 +712,8 @@ def may_state_something(text: str) -> bool:
             continue
         if _TASK.match(bare):
             continue
+        if of_someone_close(item) is not None:
+            return True
         if _ONLY_NOW.search(bare) and not re.search(r"\b(?:i|i['’]m|my|we|our)\b", bare, re.I):
             continue
         if _ME.search(bare) or _ELIDED.match(bare) or _CORRECTS.search(bare) or (
@@ -635,6 +733,16 @@ _ELIDED = re.compile(
 )
 
 
+#: "Soy vegetariano.", "Vivo en Madrid.": the verb alone says who. Spanish, Portuguese, Italian,
+#: Polish, Romanian and Turkish-like languages leave the word for "I" out.
+_I_GOES_WITHOUT_SAYING = re.compile(
+    r"^(?:no\s+|n[aã]o\s+|non\s+|nie\s+)?(?:soy|vivo|tengo|trabajo|estudio|prefiero|odio|"
+    r"sou|tenho|moro|trabalho|estudo|prefiro|sono|abito|lavoro|studio|preferisco|"
+    r"jestem|mieszkam|mam|pracuj[eę]|wol[eę]|sunt|locuiesc|lucrez)\b",
+    re.IGNORECASE,
+)
+
+
 def _foreign(sentence: str) -> bool:
     """A statement in another language, where the rules above say nothing."""
 
@@ -646,6 +754,8 @@ def _foreign(sentence: str) -> bool:
         return True
     if _ENGLISH.search(sentence) or len(_SHARED.findall(sentence)) * 3 > words:
         return False
+    if _I_GOES_WITHOUT_SAYING.match(sentence):
+        return True
     # "cheap red garden chairs" is a search, in any language.
     return words > 3 and (sentence[0].isupper() or sentence[-1] in ".!")
 
@@ -683,6 +793,12 @@ def is_own(text: str, start: int, end: int) -> bool:
     """Whether at least part of ``start:end`` is the user's own words."""
 
     return bool(own_words(text)[start:end].strip(f" \n{_HIDDEN}"))
+
+
+def asked_to_forget(text: str) -> bool:
+    """Whether the user tells Neo to let go of something, whatever it may be."""
+
+    return any(_FORGET.match(item.text) for item in sentences(own_words(text)))
 
 
 def told_to_forget(text: str, start: int, end: int) -> bool:
@@ -997,6 +1113,61 @@ def names_someone_else(sentence: str) -> bool:
         rf"\b(?:my|our)\s+(?:[\w-]+\s+){{0,2}}?{RELATIVE}\b", sentence, re.IGNORECASE))
 
 
+def close_one(text: str, start: int, end: int) -> int | None:
+    """Where the words begin that say something lasting about one of the person's own people,
+    or None. ``start:end`` is what was quoted of it.
+
+    "My sister is allergic to peanuts" is worth knowing and hers to share, so Neo may ask
+    whether to keep it (never does so by itself). Not what was heard from or about her, not
+    what is over next week, and nothing about a neighbour, a client or a boss.
+    """
+
+    sentence = sentence_at(text, start, end)
+    if sentence.asks or _SOON_OVER.search(text[start:end]):
+        return None
+    if (named := _FAMILY_ELSEWHERE.match(sentence.text)) is not None:
+        # Only what follows at once is about them: "My sister lives in Quito and I in Lima."
+        near = start <= sentence.start + named.end("who") + 1
+        both = _AND_ME_ELSEWHERE.search(text[sentence.start : end])
+        return sentence.start + named.start("who") if near and not both else None
+    who = of_someone_close(sentence)
+    if who is None:
+        return None
+    # "flies planes" quoted from "My brother Arun flies planes", but not from further on, where
+    # it may be somebody else who does.
+    named = sentence.start + who[1]
+    if not _THEIR_NAME.fullmatch(text[named : max(start, named)]):
+        return None
+    said = text[named:end]
+    return None if _PASSES.search(said) or _HAPPENED.match(said) else sentence.start + who[0]
+
+
+def of_someone_close(sentence: Sentence) -> tuple[int, int] | None:
+    """Where a sentence about one of the person's own people names them ("my sister")."""
+
+    said = sentence.text
+    found = _CLOSE_FIRST.match(said)
+    if found is None or sentence.asks or _ONLY_NOW.search(said) or _REPORTED.search(said):
+        return None
+    return found.span("who") if about_someone_else(said) else None
+
+
+#: "..., so I only have the bike now": how a statement hangs on the one before it.
+_HANGS_ON = re.compile(
+    r"^(?:(?:so|and|but|because|plus|then|also),?\s+)+(?=(?:i|i['’]\w+|we|we['’]\w+|my|our)\b)",
+    re.IGNORECASE,
+)
+
+
+def on_its_own(quote: str) -> str:
+    """Part of a sentence as one that stands by itself."""
+
+    quote = _HANGS_ON.sub("", quote)
+    if re.match(r"(?:i|we|my|our)\b", quote):
+        quote = quote[0].upper() + quote[1:]
+    return quote
+
+
 def in_full(quote: str, sentence: str, *, whole: bool = False) -> str:
     """``quote``, or the sentence it is from when it does not say who or what it is about.
 
@@ -1017,7 +1188,7 @@ def in_full(quote: str, sentence: str, *, whole: bool = False) -> str:
         and not names_someone_else(sentence)
         and not re.search(r"\b(?:it|them|there)\b", quote, re.IGNORECASE)  # what "it" is
     ):
-        return quote
+        return on_its_own(quote)
     else:
         asked = _ASKED_AFTER.search(told)
         if asked is not None and quote in told[: asked.start()]:
@@ -1095,6 +1266,6 @@ def refusal(
         _bare(sentence.text))
     ):
         return "only_for_this_conversation"
-    if _SOON_OVER.search(text[start:end]):
+    if _SOON_OVER.search(text[start:end]) or _MOOD.search(text[start:end]):
         return "temporary_candidate_ignored"
     return None if lasts else "temporary_candidate_ignored"

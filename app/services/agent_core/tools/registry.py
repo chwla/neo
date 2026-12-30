@@ -16,6 +16,7 @@ from app.services.agent_core.permissions import PRIVATE_READ_TOOLS, PermissionRe
 from app.services.agent_core.tools import (
     calendar,
     checkpoint,
+    computer,
     deliver,
     files,
     gallery,
@@ -29,6 +30,7 @@ from app.services.agent_core.tools import (
 from app.services.agent_core.tools.base import AgentTool, ToolContext
 from app.services.agent_core.types import PermissionMode, ToolCall, ToolResult
 from app.services.agent_core.workspace import is_live
+from app.services.computer import service as computer_service
 from app.services.disclosure import Label, join, public, to_json
 
 #: Tools that make no sense once the workspace is the user's own folder, mapped
@@ -61,6 +63,7 @@ def default_tools() -> list[AgentTool]:
         *checkpoint.TOOLS,
         *deliver.TOOLS,
         *calendar.TOOLS,
+        *computer.TOOLS,
         *gallery.TOOLS,
         *skills_tool.TOOLS,
     ]
@@ -80,6 +83,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
     "search": ["glob", "grep", "find_symbol", "web_search", "web_fetch"],
     "memory": ["recall_memory"],
     "gallery": ["search_gallery", "view_image"],
+    "computer": list(computer.NAMES),
     "calendar": [
         "list_calendar_events",
         "create_calendar_event",
@@ -138,6 +142,8 @@ class ToolRegistry:
             return "disabled"
         if tool.name == "load_skill" and not skills:
             return "no_skills"
+        if tool.name in computer.NAMES and not computer_service.enabled():
+            return "computer_off"
         if tool.requires_repo and not has_repo:
             return "folder_required"
         if live and tool.name in LIVE_WITHHELD:

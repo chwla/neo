@@ -34,8 +34,10 @@ from app.services.memory.policy import classify_sensitivity
 from app.services.memory.statements import (
     asked_for,
     asked_to_remember,
+    close_one,
     in_full,
     names_someone_else,
+    on_its_own,
     refusal,
     sentence_at,
     wish_subject,
@@ -52,6 +54,9 @@ from app.services.memory.taxonomy import (
     is_named_answer_style,
     resolve_domain,
 )
+
+#: What is to be forgotten is not there, or could be more than one thing.
+NOTHING_FITS = "retraction_target_ambiguous_or_missing"
 
 
 class CorrectionResolutionKind(StrEnum):
@@ -425,6 +430,8 @@ def _display_text_for(
         return proposal.display_hint
     if proposal.memory_type_hint is not MemoryType.IDENTITY and evidence_text.strip():
         quote = " ".join(evidence_text.split())
+        if proposal.ask_first:
+            return on_its_own(quote)  # it starts with whom it is about
         wish = proposal.slot_hint == ANSWER_STYLE
         told = in_full(quote, _sentence(request, proposal), whole=wish)
         # "I used to row, now I sail": the rest of the sentence may tell of something over.
@@ -464,6 +471,9 @@ def build_candidate(
             item.end,
             instruction=True if proposal.slot_hint == ANSWER_STYLE else None,
         )
+        if reason == "about_someone_else" and proposal.ask_first:
+            if close_one(authorized[item.message_id], item.start, item.end) is not None:
+                continue  # it is not kept without a yes
         if reason is not None:
             return CandidateBuildResult(None, reason)
     if (
@@ -548,6 +558,7 @@ def build_candidate(
             explicit_domain_change=proposal.explicit_domain_change,
             explicit_slot_change=proposal.explicit_slot_change,
             expires_at=proposal.expires_at,
+            ask_first=proposal.ask_first,
         ),
         "candidate_normalized",
     )
@@ -800,7 +811,7 @@ class DeterministicCorrectionResolver:
                     )
             return CorrectionResolution(
                 CorrectionResolutionKind.NEEDS_REVIEW,
-                "retraction_target_ambiguous_or_missing",
+                NOTHING_FITS,
             )
         # Every match is a value the user's own sentence spelled out, so all of
         # them were named and all of them go.  "Forget that I use a fineliner pen

@@ -155,38 +155,21 @@ def find_symbol(arguments: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
-def recall_memory(arguments: dict, _context: ToolContext) -> str:
-    from app.services.memory_retrieval.service import MemoryRetrievalService
+def recall_memory(arguments: dict, context: ToolContext) -> str:
+    """The person's own memory, as the chat finds it (see ``memory.lookup``)."""
+
+    from app.services.memory import lookup, outbound
 
     query = str(arguments.get("query") or "").strip()
     if not query:
         raise ValueError("A query is required.")
     try:
-        result = MemoryRetrievalService().retrieve_for_agent(
-            query,
-            scope_type="project" if _context.project_id else None,
-            scope_id=_context.project_id,
-            source="agent_core",
-        )
-    except Exception as exc:
-        return f"Memory recall is unavailable ({exc})."
-    items = (result or {}).get("results") or []
-    if not items:
-        return "(nothing relevant in memory)"
-    from app.services.memory.credentials import find
+        found = lookup.remembered(query, request_id=f"agent:{context.session_id}")
+    except Exception as exc:  # noqa: BLE001 - a task goes on without it
+        return f"Memory recall is unavailable ({type(exc).__name__})."
+    # A code kept before Neo knew to refuse it never reaches a task, whichever model does it.
+    return outbound.filter_text(found, leaves=False)[0] if found else "(nothing relevant in memory)"
 
-    lines = [
-        f"- [{item.get('memory_type', 'memory')}] {item.get('title', '')}:"
-        f" {item.get('snippet', '')}"
-        for item in items
-    ]
-    # A note kept before credentials were refused never reaches the agent's context.
-    kept = [line for line in lines if not find(line)]
-    if len(kept) < len(lines):
-        kept.append("(some remembered details were withheld)")
-    if not kept:
-        return "(nothing relevant in memory)"
-    return "\n".join(kept)[:_LIMIT]
 
 
 TOOLS = [

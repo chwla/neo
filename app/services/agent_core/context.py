@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from app.services.disclosure import public
 from app.services.llm import LLMMessage
+from app.services.memory.outbound import holds_memory
 
 #: Rough characters-per-token. Deliberately conservative: overestimating tokens
 #: compacts a little early, while underestimating overflows the window and the
@@ -37,6 +38,10 @@ def _compact(message: LLMMessage) -> LLMMessage:
     content = message.content or ""
     if len(content) <= COMPACTED_TOOL_LIMIT:
         return message
+    if holds_memory(content):
+        # Half of a memory could not be told from other text, and would go to an online model.
+        note = f"... [{len(content)} characters, compacted: look it up again if needed] ..."
+        return message.model_copy(update={"content": note})
     head = content[: COMPACTED_TOOL_LIMIT // 2]
     tail = content[-COMPACTED_TOOL_LIMIT // 4 :]
     return message.model_copy(

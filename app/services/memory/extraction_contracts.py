@@ -283,6 +283,8 @@ class NormalizedExtractionCandidate(ExtractionContractModel):
     explicit_domain_change: bool = False
     explicit_slot_change: bool = False
     expires_at: datetime | None = None
+    #: About one of the person's own people: kept after a yes, whatever they chose for the rest.
+    ask_first: bool = False
 
 
 class CurrentTurnOverride(ExtractionContractModel):

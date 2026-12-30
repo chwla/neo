@@ -28,6 +28,8 @@ def configure_sqlite(created_engine) -> None:
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA foreign_keys=ON")
+        # What is deleted is overwritten where that costs no extra write.
+        cursor.execute("PRAGMA secure_delete=FAST")
         cursor.close()
 
 
@@ -147,6 +149,13 @@ def ensure_chat_columns(target_engine=engine) -> None:
         for name, column_type in columns.items():
             if name not in existing:
                 connection.execute(text(f"ALTER TABLE chats ADD COLUMN {name} {column_type}"))
+        # Two columns once had a default with quotes around it. A chat opened for a
+        # task took it over, could not be read, and no chat in the profile opened again.
+        for name, empty in (("disabled_tools", "[]"), ("skill_overrides", "{}")):
+            connection.execute(
+                text(f"UPDATE chats SET {name} = :empty WHERE {name} = :quoted"),
+                {"empty": empty, "quoted": f"'{empty}'"},
+            )
 
 
 def ensure_chat_message_metadata_columns(target_engine=engine) -> None:

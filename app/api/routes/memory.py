@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from app.api.routes.accounts import session_for
@@ -13,9 +17,13 @@ from app.db.session import get_db
 from app.models.chat import Chat
 from app.models.memory import MemoryCandidate, MemoryRecord, MemorySource
 from app.models.project import Project
+from app.repositories.memory import MemoryProhibitedContentError
+from app.services.memory import choices, keeping, shelf
 from app.services.memory.adapters import StructuredMemoryInput
 from app.services.memory.contracts import (
     CandidateIntent,
+    MemoryCommandResult,
+    MemoryLifecycleState,
     MemoryOutcome,
     MemoryRejectionCode,
     MemoryUpdatePatch,
@@ -25,6 +33,9 @@ from app.services.memory.contracts import (
     TargetRevision,
 )
 from app.services.memory.factory import MemoryRuntime, build_memory_runtime
+from app.services.memory.mutations import together_with
+from app.services.memory.policy import classify_sensitivity
+from app.services.memory.queries import LONGEST_IN_MIND, MOST_IN_MIND
 from app.services.memory.taxonomy import Cardinality, MemoryType, memory_field_for_type
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -47,6 +58,11 @@ class MemoryCreateRequest(BaseModel):
     importance: int = Field(default=7, ge=1, le=10)
     confidence: float = Field(default=1.0, ge=0, le=1)
     client_mutation_id: str | None = Field(default=None, min_length=1, max_length=200)
+    #: Decided with the memory, so that it never stands anywhere without them.
+    category: str | None = Field(default=None, max_length=60)
+    here_only: bool = False
+    pinned: bool = False
+    until: datetime | None = None
 
 
 class MemoryPatchRequest(BaseModel):
@@ -57,7 +73,48 @@ class MemoryPatchRequest(BaseModel):
     importance: int | None = Field(default=None, ge=1, le=10)
     confidence: float | None = Field(default=None, ge=0, le=1)
     pinned: bool | None = None
+    #: Null: Neo chooses the category. Null for the project: it counts everywhere.
+    category: str | None = Field(default=None, max_length=60)
+    project_id: str | None = Field(default=None, max_length=80)
+    here_only: bool = False
+    #: The memory is used until then; null: for good.
+    until: datetime | None = None
     expected_revision: int | None = Field(default=None, ge=1)
+
+
+class CategoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=200)
+    about: str | None = Field(default=None, max_length=400)
+
+
+class ForgetRequest(BaseModel):
+    """Which memories to forget. ``everything`` is said in so many words."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[UUID] = Field(default_factory=list, max_length=500)
+    everything: bool = False
+
+
+class ImportRequest(BaseModel):
+    """A file Neo wrote (``memories``), or lines the person pasted (``text``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memories: list[dict[str, Any]] = Field(default_factory=list, max_length=keeping.MOST_AT_ONCE)
+    text: str = Field(default="", max_length=200_000)
+
+
+class MemoryChoicesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    on: bool | None = None
+    saving: choices.Saving | None = None
+    share_online: bool | None = None
+    share_coding_apps: bool | None = None
+    read_with_plan: bool | None = None
 
 
 class CandidateDecisionRequest(BaseModel):
@@ -72,8 +129,10 @@ def _profile(request: Request) -> dict:
 
 
 def _runtime(request: Request) -> MemoryRuntime:
+    profile = _profile(request)
     try:
-        return build_memory_runtime(_profile(request))
+        with choices.managed_by_owner():
+            return build_memory_runtime(profile)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="memory_runtime_unavailable") from exc
 
@@ -93,9 +152,15 @@ def _scope(payload: MemoryCreateRequest, db: Session) -> tuple[str, str | None, 
         return "global", None, None
     if not payload.project_id:
         raise HTTPException(status_code=422, detail="project_scope_requires_project")
+    return _project_scope(payload.project_id, db)
+
+
+def _project_scope(project_id: str | None, db: Session) -> tuple[str, str | None, str | None]:
+    if project_id is None:
+        return "global", None, None
     project = (
-        db.scalar(select(Project).where(Project.id == int(payload.project_id)))
-        if payload.project_id.isdigit()
+        db.scalar(select(Project).where(Project.id == int(project_id)))
+        if project_id.isdigit()
         else None
     )
     if project is None:
@@ -182,6 +247,7 @@ def _records(runtime: MemoryRuntime, db: Session) -> list[dict[str, Any]]:
     snapshots = runtime.adapter.list_active_memories(_context(runtime, f"list:{uuid4()}"))
     if not snapshots:
         return []
+    decided = shelf.places(db, [str(item.memory_id) for item in snapshots])
     rows = {
         row.id: row
         for row in db.scalars(
@@ -197,6 +263,14 @@ def _records(runtime: MemoryRuntime, db: Session) -> list[dict[str, Any]]:
     result = []
     for item in snapshots:
         row = rows.get(str(item.memory_id))
+        stands = shelf.stands(
+            decided.get(str(item.memory_id)),
+            memory_type=item.memory_type.value,
+            domain=item.domain_key,
+            slot=item.slot_key or "",
+            said=item.display_text or "",
+        )
+        private = shelf.private(item.sensitivity.value, item.display_text)
         result.append(
             {
                 "id": str(item.memory_id),
@@ -211,9 +285,16 @@ def _records(runtime: MemoryRuntime, db: Session) -> list[dict[str, Any]]:
                 "cardinality": item.cardinality.value,
                 "canonical_value": item.canonical_value,
                 "display_text": item.display_text,
+                "called": shelf.called(item.slot_key, item.display_text),
                 "status": item.status.value,
                 "revision": item.revision,
                 "sensitivity": item.sensitivity.value,
+                "category": stands.category,
+                "category_chosen": stands.chosen,
+                "here_only": stands.here_only or private,
+                "private": private,
+                "pinned": bool(row.pinned) if row else False,
+                "until": row.expires_at if row else None,
                 "created_at": row.created_at if row else None,
                 "updated_at": row.updated_at if row else None,
             }
@@ -228,15 +309,16 @@ def _record_or_404(runtime: MemoryRuntime, db: Session, memory_id: UUID) -> dict
     return record
 
 
+_NOT_DONE = frozenset(
+    {MemoryOutcome.REJECTED, MemoryOutcome.NEEDS_REVIEW, MemoryOutcome.FAILED}
+)
+
+
 def _ensure_applied(result) -> None:
     mutation = result.mutation
     if mutation is None:
         raise HTTPException(status_code=409, detail=result.reason or "memory_not_applied")
-    if mutation.outcome in {
-        MemoryOutcome.REJECTED,
-        MemoryOutcome.NEEDS_REVIEW,
-        MemoryOutcome.FAILED,
-    }:
+    if mutation.outcome in _NOT_DONE:
         raise HTTPException(
             status_code=409,
             detail={
@@ -257,35 +339,245 @@ def list_memories(request: Request, db: Database) -> list[dict[str, Any]]:
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_memory(payload: MemoryCreateRequest, request: Request, db: Database) -> dict[str, Any]:
     runtime = _runtime(request)
+    return _record_or_404(runtime, db, _create(runtime, payload, db))
+
+
+def _kept_as(said: str) -> Sensitivity:
+    """Health, an address, an account number: kept encrypted, as when it is said in a chat."""
+
+    found = classify_sensitivity(said)
+    # What may not be kept at all is refused where every memory is checked.
+    return found if found is Sensitivity.SENSITIVE else Sensitivity.NORMAL
+
+
+def _create(runtime: MemoryRuntime, payload: MemoryCreateRequest, db: Session) -> UUID:
     mutation_id = payload.client_mutation_id or str(uuid4())
     scope_type, project_id, _project_name = _scope(payload, db)
+    # What cannot be had is said before anything is kept.
+    until = _later(payload.until)
+    if payload.pinned:
+        _short_enough_to_keep_in_mind(payload.display_text)
+        _one_more_in_mind(runtime, db)
+    with _said_plainly():
+        shelf.known(db, payload.category)
     # An explicit slot from an API caller keeps the cardinality it was sent with;
     # a server-chosen slot brings the cardinality that slot demands.
     if payload.slot:
         slot, cardinality = payload.slot, payload.cardinality
     else:
         slot, cardinality = _default_slot(payload, mutation_id)
-    result = runtime.adapter.create(
-        _context(runtime, f"create:{mutation_id}"),
-        StructuredMemoryInput(
-            memory_type=payload.memory_type,
-            domain_key=payload.domain,
-            slot_key=slot,
-            cardinality=cardinality,
-            canonical_value=payload.value,
-            display_text=payload.display_text,
-            scope_type=scope_type,
-            scope_project_id=project_id,
-            confidence=payload.confidence,
-            importance=payload.importance,
-            explicit_user_request=True,
-        ),
-        idempotency_key=f"manual:{runtime.execution.owner_id}:{mutation_id}",
-    )
+    category = payload.category
+    if category is None and not payload.slot and scope_type == "global":
+        category = "answers" if shelf.is_a_wish(payload.display_text) else None
+    decided = {"category": category} if category else {}
+    if payload.here_only:
+        decided["here_only"] = True
+    placed: set[UUID] = set()
+
+    def keep_with_it(session: Session, kept: MemoryCommandResult) -> None:
+        if decided and kept.active_memory_ids:
+            shelf.place(session, str(kept.active_memory_ids[-1]), **decided)
+            placed.add(kept.active_memory_ids[-1])
+
+    with _said_plainly(), together_with(keep_with_it):
+        result = runtime.adapter.create(
+            _context(runtime, f"create:{mutation_id}"),
+            StructuredMemoryInput(
+                memory_type=payload.memory_type,
+                domain_key=payload.domain,
+                slot_key=slot,
+                cardinality=cardinality,
+                canonical_value=payload.value,
+                display_text=payload.display_text,
+                scope_type=scope_type,
+                scope_project_id=project_id,
+                sensitivity=_kept_as(payload.display_text),
+                confidence=payload.confidence,
+                importance=payload.importance,
+                explicit_user_request=True,
+            ),
+            idempotency_key=f"manual:{runtime.execution.owner_id}:{mutation_id}",
+        )
     _ensure_applied(result)
     db.expire_all()
-    memory_id = result.mutation.active_memory_ids[-1]
-    return _record_or_404(runtime, db, memory_id)
+    made = result.mutation.active_memory_ids[-1]
+    changes = {"pinned": payload.pinned or None, "expires_at": until}
+    changes = {name: value for name, value in changes.items() if value is not None}
+    try:
+        if decided and made not in placed:  # sent a second time: it was there already
+            with _said_plainly():
+                shelf.place(db, str(made), **decided)
+            db.commit()
+        if changes:
+            row = db.get(MemoryRecord, str(made))
+            context = _context(runtime, f"create-with:{made}")
+            _ensure_applied(_change(runtime, context, made, row.revision, changes))
+    except Exception:
+        # Kept without what was asked for it, it could go where it must not.
+        db.rollback()
+        if result.mutation.outcome is MemoryOutcome.CREATED:
+            row = db.get(MemoryRecord, str(made))
+            _forget(runtime, db.get_bind(), made, row.revision)
+        raise
+    db.expire_all()
+    return made
+
+
+@router.get("/categories")
+def list_categories(request: Request, db: Database) -> list[dict[str, object]]:
+    _profile(request)
+    return shelf.categories(db)
+
+
+@router.post("/categories", status_code=status.HTTP_201_CREATED)
+def make_category(payload: CategoryRequest, request: Request, db: Database) -> dict[str, object]:
+    _profile(request)
+    with _said_plainly():
+        key = shelf.make_category(db, payload.name or "", payload.about or "")
+    db.commit()
+    return next(one for one in shelf.categories(db) if one["key"] == key)
+
+
+@router.patch("/categories/{key}")
+def change_category(
+    key: str, payload: CategoryRequest, request: Request, db: Database
+) -> dict[str, object]:
+    _profile(request)
+    with _said_plainly():
+        shelf.change_category(db, key, name=payload.name, about=payload.about)
+    db.commit()
+    return next(one for one in shelf.categories(db) if one["key"] == key)
+
+
+@router.delete("/categories/{key}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_category(key: str, request: Request, db: Database) -> None:
+    _profile(request)
+    with _said_plainly():
+        shelf.remove_category(db, key)
+    db.commit()
+
+
+@router.get("/export")
+def export_memory(request: Request, db: Database) -> dict[str, Any]:
+    """Everything Neo remembers, as a file that ``/import`` reads again."""
+
+    runtime = _runtime(request)
+    return keeping.written_down(_records(runtime, db), shelf.categories(db))
+
+
+@router.post("/import")
+def import_memory(payload: ImportRequest, request: Request, db: Database) -> dict[str, Any]:
+    """Add memories from a file or a list. Each passes the checks one typed in here does;
+    what Neo has already, or may not keep, is left out and counted."""
+
+    runtime = _runtime(request)
+    known = {keeping.same(item["display_text"]) for item in _records(runtime, db)}
+    own = {str(one["name"]).casefold(): str(one["key"]) for one in shelf.categories(db)}
+    projects = defaultdict(list)
+    for project in db.scalars(select(Project)):
+        projects[project.name.casefold()].append(str(project.id))
+    done = {"added": 0, "known": 0, "refused": [], "not_pinned": 0, "projects": []}
+    for item in keeping.read(payload.memories, payload.text):
+        if keeping.same(item.text) in known:
+            done["known"] += 1
+            continue
+        if item.until is not None and item.until <= datetime.now(UTC):
+            done["refused"].append(item.text[:200])  # its last day has passed
+            continue
+        # One that counts in a project only must not begin to count everywhere.
+        its = projects[item.project.casefold()] if item.project else []
+        if item.project and len(its) != 1:
+            done["refused"].append(item.text[:200])
+            if item.project not in done["projects"]:
+                done["projects"].append(item.project)
+            continue
+        try:
+            category = own.get(item.category.casefold())
+            if category is None and item.category:
+                with _said_plainly():
+                    category = own[item.category.casefold()] = shelf.make_category(
+                        db, item.category
+                    )
+                db.commit()
+            pinned = (
+                item.pinned
+                and len(item.text) <= LONGEST_IN_MIND
+                and _pinned(runtime, db) < MOST_IN_MIND
+            )
+            _create(runtime, _imported(item, category, its[0] if its else None, pinned), db)
+        except (HTTPException, ValidationError):
+            db.rollback()
+            done["refused"].append(item.text[:200])
+            continue
+        done["not_pinned"] += item.pinned and not pinned
+        known.add(keeping.same(item.text))
+        done["added"] += 1
+    return done
+
+
+def _imported(
+    item: keeping.Written, category: str | None, project_id: str | None, pinned: bool
+) -> MemoryCreateRequest:
+    return MemoryCreateRequest(
+        category=category,
+        here_only=item.here_only,
+        pinned=pinned,
+        until=item.until,
+        scope_type="project" if project_id else "global",
+        project_id=project_id,
+        value=item.value if item.value is not None else item.text,
+        display_text=item.text,
+        memory_type=item.kind,
+        domain=item.domain,
+        slot=item.slot,
+        cardinality=item.cardinality,
+    )
+
+
+@router.post("/forget")
+def forget_many(payload: ForgetRequest, request: Request, db: Database) -> dict[str, int]:
+    """Forget several memories, or with ``everything`` all of them and what waits for a yes."""
+
+    runtime = _runtime(request)
+    if payload.everything:
+        return {"forgotten": keeping.forget_everything(db, runtime.execution.owner_id)}
+    kept = {item["id"]: item["revision"] for item in _records(runtime, db)}
+    chosen = [one for one in dict.fromkeys(payload.ids) if str(one) in kept]
+    for memory_id in chosen:
+        _forget(runtime, db.get_bind(), memory_id, kept[str(memory_id)])
+    db.expire_all()
+    shelf.tidy(db)
+    db.commit()
+    return {"forgotten": len(chosen)}
+
+
+@contextmanager
+def _said_plainly() -> Iterator[None]:
+    """What the person asked for and cannot have, in the words they are shown."""
+
+    try:
+        yield
+    except shelf.ShelfError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except MemoryProhibitedContentError:
+        raise HTTPException(
+            status_code=422, detail="Neo does not keep passwords, codes or keys."
+        ) from None
+
+
+@router.get("/choices")
+def memory_choices(request: Request) -> dict[str, Any]:
+    """What the person decided: whether Neo remembers, how it saves and who may read it."""
+
+    _profile(request)
+    return choices.everything()
+
+
+@router.patch("/choices")
+def change_memory_choices(payload: MemoryChoicesRequest, request: Request) -> dict[str, Any]:
+    _profile(request)
+    choices.decide(**payload.model_dump(exclude_unset=True))
+    return choices.everything()
 
 
 @router.get("/candidates")
@@ -310,6 +602,7 @@ def list_candidates(request: Request, db: Database) -> list[dict[str, Any]]:
             "display_text": row.display_text
             if row.sensitivity == "normal"
             else "[sensitive memory]",
+            "called": shelf.called(row.slot_key, row.display_text),
             "state": row.state,
             "intent": row.intent,
             "revision": row.revision,
@@ -422,72 +715,213 @@ def update_memory(
     runtime = _runtime(request)
     current = _record_or_404(runtime, db, memory_id)
     changes = payload.model_dump(exclude={"expected_revision"}, exclude_unset=True)
-    if "value" in changes:
-        changes["canonical_value"] = changes.pop("value")
     if not changes:
         raise HTTPException(status_code=422, detail="memory_update_requires_a_change")
-    expected_revision = payload.expected_revision or current["revision"]
+    # What cannot be had is said before anything is changed, above all before a memory that is
+    # kept on this computer may leave it.
+    revision = payload.expected_revision or current["revision"]
+    if revision != current["revision"]:
+        raise HTTPException(
+            status_code=409,
+            detail="This memory was changed in the meantime. Close it and open it again.",
+        )
+    if changes.get("pinned", current["pinned"]):
+        _short_enough_to_keep_in_mind(changes.get("display_text") or current["display_text"])
+        if not current["pinned"]:
+            _one_more_in_mind(runtime, db)
+    decided = {name: changes.pop(name) for name in ("category", "here_only") if name in changes}
+    with _said_plainly():
+        shelf.known(db, decided.get("category"))
+    if "value" in changes:
+        changes["canonical_value"] = changes.pop("value")
+    if "until" in changes:
+        changes["expires_at"] = _later(changes.pop("until"))
+    moves = "project_id" in changes and changes["project_id"] != current["scope"].get("project_id")
+    scope = _project_scope(changes.pop("project_id"), db) if moves else None
+    changes.pop("project_id", None)
     context = _context(runtime, f"update:{memory_id}:{current['revision']}")
-    target = TargetRevision(memory_id=memory_id, expected_revision=expected_revision)
-    result = runtime.adapter.update(
+    placed: set[UUID] = set()
+
+    def place_with_it(session: Session, kept: MemoryCommandResult) -> None:
+        if decided and kept.outcome not in _NOT_DONE and kept.active_memory_ids:
+            shelf.place(session, str(kept.active_memory_ids[-1]), **decided)
+            placed.add(kept.active_memory_ids[-1])
+
+    with _said_plainly(), together_with(place_with_it):
+        if changes:
+            result = _change(runtime, context, memory_id, revision, changes)
+            if (
+                result.mutation is not None
+                and result.mutation.rejection_code is MemoryRejectionCode.CONFLICT_REQUIRES_REPLACE
+                and "canonical_value" in changes
+            ):
+                # What someone writes on the Memory page is their correction, whatever it said
+                # before.  A text that means something else is not written over in place: use the
+                # same replacement lifecycle as chat corrections so the predecessor is
+                # superseded, indexed for removal, and never becomes recall-eligible.
+                result = _replace(runtime, context, db, current, changes, revision)
+            _ensure_applied(result)
+            db.expire_all()
+            memory_id = result.mutation.active_memory_ids[-1]
+        if scope is not None:
+            current = _record_or_404(runtime, db, memory_id)
+            moved = _replace(
+                runtime,
+                _context(runtime, f"move:{memory_id}:{current['revision']}"),
+                db,
+                current | {"scope": {"type": scope[0], "project_id": scope[1]}},
+                {},
+                current["revision"],
+            )
+            _ensure_applied(moved)
+            db.expire_all()
+            memory_id = moved.mutation.active_memory_ids[-1]
+    if decided and memory_id not in placed:  # nothing else was changed
+        shelf.place(db, str(memory_id), **decided)
+        db.commit()
+    return _record_or_404(runtime, db, memory_id)
+
+
+def _pinned(runtime: MemoryRuntime, db: Session) -> int:
+    found = db.scalar(
+        select(func.count())
+        .select_from(MemoryRecord)
+        .where(
+            MemoryRecord.owner_id == runtime.execution.owner_id,
+            MemoryRecord.status == MemoryLifecycleState.ACTIVE.value,
+            MemoryRecord.pinned.is_(True),
+        )
+    )
+    return int(found or 0)
+
+
+def _short_enough_to_keep_in_mind(text: str) -> None:
+    if len(text) > LONGEST_IN_MIND:
+        raise HTTPException(
+            status_code=422,
+            detail=f"This is too long to keep in mind at all times ({len(text)} characters, at "
+            f"most {LONGEST_IN_MIND}). Make it shorter, or untick that box.",
+        )
+
+
+def _one_more_in_mind(runtime: MemoryRuntime, db: Session) -> None:
+    if _pinned(runtime, db) >= MOST_IN_MIND:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Neo can keep {MOST_IN_MIND} memories in mind at all times. "
+            "Untick another one first.",
+        )
+
+
+def _later(until: datetime | None) -> datetime | None:
+    if until is None:
+        return None
+    until = until if until.tzinfo else until.replace(tzinfo=UTC)
+    if until <= datetime.now(UTC):
+        raise HTTPException(status_code=422, detail="Choose a day that is still to come.")
+    return until
+
+
+def _change(
+    runtime: MemoryRuntime, context, memory_id: UUID, revision: int, changes: dict[str, Any]
+):
+    if _kept_as(changes.get("display_text") or "") is Sensitivity.SENSITIVE:
+        changes = changes | {"sensitivity": Sensitivity.SENSITIVE}
+    return runtime.adapter.update(
         context,
-        target,
+        TargetRevision(memory_id=memory_id, expected_revision=revision),
         MemoryUpdatePatch(**changes),
-        idempotency_key=f"manual-update:{memory_id}:{expected_revision}",
+        idempotency_key=f"manual-update:{memory_id}:{revision}",
     )
-    requires_replacement = (
-        "canonical_value" in changes
-        and current["cardinality"] == Cardinality.EXCLUSIVE.value
-        and result.mutation is not None
-        and result.mutation.rejection_code is MemoryRejectionCode.CONFLICT_REQUIRES_REPLACE
+
+
+def _replace(
+    runtime: MemoryRuntime,
+    context,
+    db: Session,
+    current: dict[str, Any],
+    changes: dict[str, Any],
+    revision: int,
+):
+    """Put a memory in the place of ``current``, which stays as what was true before."""
+
+    record = db.scalar(
+        select(MemoryRecord).where(
+            MemoryRecord.owner_id == runtime.execution.owner_id,
+            MemoryRecord.id == current["id"],
+        )
     )
-    if requires_replacement:
-        # A manual value edit is an explicit user correction.  Exclusive slots
-        # cannot safely overwrite an incompatible assertion in place: use the
-        # same replacement lifecycle as chat corrections so the predecessor is
-        # superseded, indexed for removal, and never becomes recall-eligible.
-        record = db.scalar(
+    if record is None:
+        raise HTTPException(status_code=404, detail="memory_not_found")
+    said = changes.get("display_text", current["display_text"])
+    private = Sensitivity.SENSITIVE in (_kept_as(said), current["sensitivity"])
+    return runtime.adapter.replace(
+        context,
+        StructuredMemoryInput(
+            memory_type=MemoryType(current["memory_type"]),
+            domain_key=current["domain"],
+            slot_key=current["slot"],
+            cardinality=Cardinality(current["cardinality"]),
+            canonical_value=changes.get("canonical_value", current["canonical_value"]),
+            display_text=said,
+            scope_type=current["scope"]["type"],
+            scope_project_id=current["scope"].get("project_id"),
+            sensitivity=Sensitivity.SENSITIVE if private else Sensitivity.NORMAL,
+            confidence=record.confidence,
+            importance=record.importance,
+            explicit_user_request=True,
+        ),
+        (TargetRevision(memory_id=UUID(current["id"]), expected_revision=revision),),
+        authority=ReplacementAuthority.EXPLICIT_CORRECTION,
+        idempotency_key=f"manual-replace:{current['id']}:{revision}",
+    )
+
+
+@router.get("/{memory_id}/history")
+def memory_history(memory_id: UUID, request: Request, db: Database) -> list[dict[str, Any]]:
+    """What Neo knew before in this one's place, the latest first."""
+
+    runtime = _runtime(request)
+    _record_or_404(runtime, db, memory_id)
+    earlier = shelf.before(db, str(memory_id))
+    rows = {
+        row.id: row
+        for row in db.scalars(
             select(MemoryRecord).where(
-                MemoryRecord.owner_id == runtime.execution.owner_id,
-                MemoryRecord.id == str(memory_id),
+                MemoryRecord.owner_id == runtime.execution.owner_id, MemoryRecord.id.in_(earlier)
             )
         )
-        if record is None:
-            raise HTTPException(status_code=404, detail="memory_not_found")
-        result = runtime.adapter.replace(
-            context,
-            StructuredMemoryInput(
-                memory_type=MemoryType(current["memory_type"]),
-                domain_key=current["domain"],
-                slot_key=current["slot"],
-                cardinality=Cardinality(current["cardinality"]),
-                canonical_value=changes["canonical_value"],
-                display_text=changes.get("display_text", current["display_text"]),
-                scope_type=current["scope"]["type"],
-                scope_project_id=current["scope"].get("project_id"),
-                sensitivity=Sensitivity(current["sensitivity"]),
-                confidence=record.confidence,
-                importance=record.importance,
-                explicit_user_request=True,
-            ),
-            (target,),
-            authority=ReplacementAuthority.EXPLICIT_CORRECTION,
-            idempotency_key=f"manual-replace:{memory_id}:{expected_revision}",
-        )
-    _ensure_applied(result)
-    db.expire_all()
-    active_memory_id = result.mutation.active_memory_ids[-1]
-    return _record_or_404(runtime, db, active_memory_id)
+    }
+    return [
+        {
+            "text": rows[one].display_text
+            if rows[one].sensitivity == Sensitivity.NORMAL.value
+            else "[sensitive memory]",
+            "since": rows[one].created_at,
+            "until": rows[one].updated_at,
+        }
+        for one in earlier
+        if one in rows
+    ]
 
 
 @router.delete("/{memory_id}")
 def forget_memory(memory_id: UUID, request: Request, db: Database) -> dict[str, Any]:
     runtime = _runtime(request)
     current = _record_or_404(runtime, db, memory_id)
+    result = _forget(runtime, db.get_bind(), memory_id, current["revision"])
+    db.expire_all()
+    shelf.tidy(db)
+    db.commit()
+    return result.mutation.model_dump(mode="json")
+
+
+def _forget(runtime: MemoryRuntime, engine: Engine, memory_id: UUID, revision: int):
     result = runtime.adapter.forget(
-        _context(runtime, f"forget:{memory_id}:{current['revision']}"),
-        TargetRevision(memory_id=memory_id, expected_revision=current["revision"]),
-        idempotency_key=f"manual-forget:{memory_id}:{current['revision']}",
+        _context(runtime, f"forget:{memory_id}:{revision}"),
+        TargetRevision(memory_id=memory_id, expected_revision=revision),
+        idempotency_key=f"manual-forget:{memory_id}:{revision}",
     )
     _ensure_applied(result)
-    return result.mutation.model_dump(mode="json")
+    keeping.out_of_the_index(engine, runtime.execution.owner_id, str(memory_id))
+    return result

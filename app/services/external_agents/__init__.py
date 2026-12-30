@@ -15,6 +15,7 @@ import logging
 from app.services.agent_core import events, store
 from app.services.agent_core.types import status_for_stop_reason
 from app.services.disclosure import to_json
+from app.services.external_agents.auto import run_auto
 from app.services.external_agents.chain import preset_steps, run_chain
 from app.services.external_agents.provenance import output_label
 from app.services.external_agents.service import STEP_STARTED, run_step
@@ -23,20 +24,23 @@ from app.services.external_agents.types import ExternalAgentError, HandoffStep, 
 _LOG = logging.getLogger(__name__)
 
 
-def run(session_id: str) -> None:
+def run(session_id: str) -> bool:
     """Drive an external session to a terminal state.
 
     Mirrors what ``AgentLoop.run`` does at the end of a run -- set the stop
     reason, write the summary, backfill the anchor, emit the terminal event --
     because the transcript, the sidebar and the next turn all read those and
     know nothing about who did the work.
+
+    ``False`` means the session is not over: every plan is used up and Neo's own loop
+    has to finish it.
     """
 
     row = store.get_session(session_id)
     if row is None:
         raise LookupError("Agent session not found.")
     if row["status"] in {"completed", "failed", "cancelled"}:
-        return
+        return True
 
     store.update_session(session_id, {"status": "running", "started_at": store.now_iso()})
     store.append_event(session_id, events.RUN_STARTED, {"objective": row["objective"]})
@@ -46,7 +50,11 @@ def run(session_id: str) -> None:
     preset = handoff.get("preset")
 
     try:
-        if preset:
+        if handoff.get("auto"):
+            outcome = run_auto(session_id, objective)
+            if outcome is None:
+                return False
+        elif preset:
             outcome = run_chain(session_id, objective, preset_steps(preset))
         else:
             outcome = run_step(session_id, executor=row["executor"], objective=objective)
@@ -55,13 +63,14 @@ def run(session_id: str) -> None:
         # signed out, or the workspace is not a git repository. These are the
         # user's to fix, so the message is the message.
         _finish(session_id, "failed", str(exc), error=str(exc))
-        return
+        return True
     except Exception as exc:  # pragma: no cover - defensive; the worker also traps
         _LOG.warning("external_agent_run_failed session=%s", session_id, exc_info=exc)
         _finish(session_id, "failed", f"The run failed: {exc}", error=str(exc))
-        return
+        return True
 
     _finish_from(session_id, outcome)
+    return True
 
 
 def _finish_from(session_id: str, outcome: RunOutcome) -> None:
@@ -74,7 +83,7 @@ def _finish_from(session_id: str, outcome: RunOutcome) -> None:
         # own loop does. Claiming the stronger status would overstate what is
         # known -- the distinction exists precisely so "it stopped talking" is
         # never recorded as "it succeeded".
-        summary = outcome.final_text or "The run finished."
+        summary = outcome.final_text or "It finished."
         _finish(session_id, "unverified_complete", summary)
         return
     reason = outcome.error or "The run failed."

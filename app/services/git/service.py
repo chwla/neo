@@ -210,7 +210,7 @@ class GitService:
             checkpoints, _ = store.list_checkpoints(repo_id=repo_id, limit=1)
             return existing, checkpoints[0] if checkpoints else None
         root = validate_workspace(repo)
-        title, message = "Initial workspace checkpoint", "Initial Neo-managed repository snapshot."
+        title, message = "The first point", "Initial Neo-managed repository snapshot."
         commit_message, links = "Neo initial workspace checkpoint", {}
         if first is not None:
             self._validate_associations(repo, first)

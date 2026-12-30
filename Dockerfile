@@ -90,7 +90,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # no second service and nothing binds a port. requirements-server.txt is
 # deliberately not installed: it holds granian, and nothing here serves.
 COPY --from=searxng-src /src/searxng/searx /opt/searxng/searx
-COPY --from=searxng-src /src/searxng/requirements.txt /opt/searxng/requirements.txt
+COPY --from=searxng-src /src/searxng/requirements.txt /src/searxng/LICENSE /opt/searxng/
 COPY docker/searxng/settings.yml /opt/searxng/settings.yml
 # Neo's own pins go back on afterwards: SearXNG's file pins packages Neo shares
 # (certifi, at the pinned commit, to a bundle that still trusts a distrusted root),

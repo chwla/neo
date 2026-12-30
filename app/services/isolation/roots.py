@@ -189,6 +189,14 @@ def roots() -> Roots:
     home = _home()
     for name in HOME_PRIVATE:
         private.append(home / name)
+    # Where Claude Code and Codex keep their sign-in, when the person moved it.
+    settings = get_base_settings()
+    for moved in (
+        settings.claude_config_dir, settings.codex_home,
+        os.environ.get("CLAUDE_CONFIG_DIR"), os.environ.get("CODEX_HOME"),
+    ):
+        if moved:
+            private.append(Path(moved).expanduser().resolve())
 
     # The install directory holds .env, the stray databases earlier builds left in
     # the launch folder, and Neo's own source. None of it is a run's business.

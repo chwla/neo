@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -32,18 +33,21 @@ from app.services import chat_prefs
 from app.services.agent_core import events, store
 from app.services.agent_core.types import AgentSession, Budgets
 from app.services.agent_core.workspace import repo_root
+from app.services.computer import lend
 from app.services.disclosure import (
     Destination,
+    GrantStore,
     Label,
     Labeled,
     authorize,
+    content_hash,
     from_json,
     public,
     scoped_copy,
     to_json,
 )
 from app.services.disclosure import approvals as disclosure_approvals
-from app.services.external_agents import credentials, detect, models, snapshot
+from app.services.external_agents import detect, models, own_sandbox, snapshot
 from app.services.external_agents import disclosure as ext_disclosure
 from app.services.external_agents import env as env_module
 from app.services.external_agents.adapters import antigravity as antigravity_adapter
@@ -57,6 +61,7 @@ from app.services.external_agents.types import (
     InvocationContext,
     RunOutcome,
 )
+from app.services.git.executor import run_git
 from app.services.repos import store as repos_store
 from app.services.skills import resolver as skills_resolver
 
@@ -81,6 +86,13 @@ def _session(session_id: str) -> AgentSession:
     if row is None:
         raise LookupError("Agent session not found.")
     return AgentSession(**{**row, "budgets": Budgets(**(row.get("budgets") or {}))})
+
+
+def _is_waiting(session_id: str) -> bool:
+    """Whether the run stands still because Neo asked the person something."""
+
+    session = store.get_session(session_id)
+    return session is not None and session["status"] == "waiting_approval"
 
 
 def _is_cancelled(session_id: str) -> bool:
@@ -155,6 +167,22 @@ def _merge_meta(session_id: str, executor: str, patch: dict[str, Any]) -> None:
     store.update_session(session_id, {"external_meta": meta})
 
 
+def _sandbox_arguments(
+    executor: str, root: Path, folder: Path | None, mode: str
+) -> list[str]:
+    """What puts this engine's own sandbox in charge of one run."""
+
+    if executor == "claude_code" and folder is not None:
+        return own_sandbox.claude_arguments(root, folder, read_only=mode == "plan")
+    if executor == "codex":
+        return own_sandbox.codex_arguments(read_only=mode == "plan")
+    return []
+
+
+def _blocked_tools(executor: str) -> list[str]:
+    return own_sandbox.claude_blocked_tools() if executor == "claude_code" else []
+
+
 def _launch(
     argv: list[str],
     *,
@@ -168,19 +196,31 @@ def _launch(
     stdin_text: str | None,
     exec_paths: tuple[str, ...] = (),
     thread_state: str | None = None,
+    own: bool = False,
 ) -> RunOutcome:
     """Start the CLI under the isolation launcher, and translate its result.
 
     Everything the launcher refuses -- an unsupported platform, a workspace that
     overlaps Neo's own storage, a failed self-check -- becomes an
     :class:`ExternalAgentError`, because from the user's point of view those are all
-    "this run did not start, and here is what to fix". There is no unsandboxed path.
+    "this run did not start, and here is what to fix". There is no unsandboxed path:
+    ``own`` means the engine's own sandbox holds the run instead of Neo's.
     """
 
     from app.services import isolation
 
     try:
-        result = isolation.run(
+        result = own_sandbox.run(
+            argv,
+            workspace=root,
+            env=env,
+            profile_id=profile_id,
+            timeout=timeout,
+            stdin_text=stdin_text,
+            on_line=on_line,
+            is_cancelled=lambda: _is_cancelled(session_id),
+            is_waiting=lambda: _is_waiting(session_id),
+        ) if own else isolation.run(
             argv,
             cwd=str(root),
             env=env,
@@ -264,7 +304,11 @@ def _require_validated(executor: str, package) -> None:
             executor,
             package_hash=package.content_hash,
             source_path=package.source_path,
-            policy_hash=isolation_policy.policy_version(),
+            policy_hash=(
+                f"own-{own_sandbox.RULES_VERSION}"
+                if own_sandbox.supports(executor)
+                else isolation_policy.policy_version()
+            ),
         )
     except compat.NotValidated as exc:
         raise ExternalAgentError(str(exc)) from exc
@@ -280,6 +324,28 @@ def _artifact_labels():
     storage = active_profile_storage_dir.get()
     base = Path(storage) if storage else roots().data_root
     return ArtifactLabels(base / "artifact-labels.json")
+
+
+def _empty_folder(session: AgentSession, executor: str) -> Path:
+    """Where an engine stands that was given no project, only the person's apps to work in.
+
+    One per conversation, because Claude Code finds an earlier one by its folder.
+    """
+
+    from app.core.paths import private_dir_mode
+    from app.services.isolation.roots import data_root
+
+    name = hashlib.sha256(f"{executor}:{_neo_thread_scope(session)}".encode()).hexdigest()[:24]
+    folder = data_root() / "workspaces" / _active_profile_id() / "apps" / name
+    if not (folder / "README.md").is_file():
+        folder.mkdir(parents=True, exist_ok=True, mode=private_dir_mode())
+        run_git(folder, ["init"])
+        run_git(folder, ["config", "--local", "user.name", "Neo"])
+        run_git(folder, ["config", "--local", "user.email", "neo@localhost"])
+        (folder / "README.md").write_text("No project here: the task is in the person's apps.\n")
+        run_git(folder, ["add", "--", "README.md"])
+        run_git(folder, ["commit", "-m", "Start"])
+    return folder
 
 
 def _thread_state_dir(profile_id: str, executor: str, thread_id: str) -> Path:
@@ -392,15 +458,58 @@ def _instructions_segment(
     return Labeled(text, Label.private(*tags))
 
 
-def _granted_segments(session: AgentSession, executor: str) -> list[Labeled]:
-    """Material the user explicitly approved for this engine on this run.
+_MEMORY_TAG = "memory"
 
-    Empty until the approval surface lands; the builder already accepts it, so the
-    path is one list away rather than a redesign.
+
+def _granted_segments(session: AgentSession, objective: str) -> list[Labeled]:
+    """What the user allowed the coding apps to be told besides the task: their memory.
+
+    Only after their lasting yes (``memory.choices``), only what fits this task, and nothing
+    sensitive or secret. It stays private text: what an engine makes of it is no free input
+    for a web search.
     """
 
-    del session, executor
-    return []
+    from app.services.memory import choices, lookup, outbound
+
+    decided = choices.everything()["share_coding_apps"]
+    if decided is False:
+        return []
+    try:
+        found = lookup.fitting(objective, request_id=f"external:{session.id}")
+        told = outbound.filter_text(found.text)[0] if found.text else ""
+        used = [one for one in found.ids if one not in found.here_only]
+        fits = "<memory" in told
+        if fits and getattr(session, "anchor_message_id", None):
+            # Said under the answer; a first time it is also asked there.
+            store.note_on_anchor(
+                session.anchor_message_id,
+                "memory_use",
+                {"used": used, "kept": len(found.here_only)}
+                if decided
+                else {"used": [], "kept": len(used), "ask": "share_coding_apps"},
+            )
+    except Exception:  # noqa: BLE001 - the task goes on without it
+        _LOG.exception("external_agent_memory_failed session=%s", session.id)
+        return []
+    return [Labeled(told, Label.private(_MEMORY_TAG))] if fits and decided else []
+
+
+def _memory_grant(item: Labeled, executor: str, thread_id: str) -> GrantStore:
+    """The user's lasting yes, for one text. It covers every coding app, so a folder in which
+    one of them was told a memory stays open to the next, and to all of them after the user
+    took the yes back: from then on nothing more is told."""
+
+    grants = GrantStore.in_memory()
+    grants.create(
+        profile_id=_active_profile_id(),
+        engines=frozenset({executor}),
+        thread_scope=thread_id,
+        tags=frozenset({_MEMORY_TAG}),
+        content_hash=content_hash(item),
+        sink="external_agent",
+        ttl_seconds=60,
+    )
+    return grants
 
 
 def _objective_label(session) -> Label:
@@ -470,7 +579,10 @@ def run_step(
     _require_validated(executor, package)
     binary = package.entrypoint
 
-    root = repo_root(session.repo_id)  # re-validates the live root on every call
+    if session.repo_id or not lend.possible(executor, mode or session.mode):
+        root = repo_root(session.repo_id)  # re-validates the live root on every call
+    else:
+        root = _empty_folder(session, executor)
     snapshot.ensure_git_worktree(root)
 
     # A live folder can be renamed and attached again under a new repo id. Its
@@ -593,6 +705,7 @@ def run_step(
     # What does not differ: a skill the chat turned off contributes nothing.
     skills_preamble = skills_resolver.prepended_text(session.skills or [])
 
+    granted = _granted_segments(session, objective) if approved is None else []
     payload = approved.payload if approved is not None else ext_disclosure.build_payload(
         objective=Labeled(objective, _objective_label(session)),
         history=[] if resume_id else history,
@@ -612,7 +725,10 @@ def run_step(
             if change_summary
             else None
         ),
-        granted=_granted_segments(session, executor),
+        granted=granted,
+        grants=(
+            _memory_grant(granted[0], executor, resume_id or session.id) if granted else None
+        ),
     )
     if any(item.kind == "objective" for item in payload.withheld):
         # Withholding the objective would launch the engine with nothing to do. The
@@ -640,15 +756,16 @@ def run_step(
             workspace_key, public(f"workspace:{session.repo_id or 'repo'}")
         )
     if not workspace_label.is_public():
+        told = Labeled(payload.text, workspace_label)
         decision = authorize(
             "external_agent",
-            Labeled(payload.text, workspace_label),
+            told,
             Destination(
                 profile_id=_active_profile_id(),
                 engine=executor,
                 thread_id=resume_id or session.id,
             ),
-            grants=None,
+            grants=_memory_grant(told, executor, resume_id or session.id),
         )
         if not decision.allowed:
             raise ExternalAgentError(
@@ -687,6 +804,17 @@ def run_step(
     if adapter is None:  # pragma: no cover - detect.spec would have refused first
         raise ExternalAgentError(f"No adapter for executor '{executor}'.")
 
+    # An engine with a sandbox of its own runs in that, with its own sign-in; the others
+    # run inside Neo's.
+    own = own_sandbox.supports(executor)
+    run_files = _thread_state_dir(
+        _active_profile_id(), executor, f"settings:{session.id}"
+    ) if own else None
+    lending = run_files is not None and lend.possible(executor, resolved_mode)
+    sandbox_args = _sandbox_arguments(executor, root, run_files, resolved_mode)
+    if lending:
+        sandbox_args += lend.arguments(executor, run_files)
+        prompt = f"{prompt}\n\n{lend.GUIDE}"
     plan = adapter.invocation(
         InvocationContext(
             binary=binary,
@@ -695,7 +823,8 @@ def run_step(
             cwd=str(root),
             resume_id=resume_id,
             new_session_id=store.new_id(),
-            disabled_tools=disabled,
+            disabled_tools=[*disabled, *_blocked_tools(executor)],
+            sandbox_args=sandbox_args,
             # None means "leave it alone", and each CLI then uses the model its
             # own configuration names. A value here is the chat's Model chip,
             # which is per engine because the ids are not interchangeable. The
@@ -751,52 +880,36 @@ def run_step(
         labels.raise_label(
             f"thread:{_active_profile_id()}:{executor}:{session.id}", payload.label
         )
-    try:
-        credential = credentials.for_executor(
-            executor, binary=binary, home=str(thread_home)
-        )
-    except credentials.CredentialUnavailable as exc:
-        raise ExternalAgentError(str(exc)) from exc
-    credentials.write_files(credential)
-
-    child_env = {
-        **env_module.build_env(
-            home_env=spec.home_env,
-            home_dir=str(getattr(settings, spec.home_setting, "") or ""),
-        ),
-        "HOME": str(thread_home),
-        **credential.env,
-    }
-    # A run that cannot finish before its credential expires is not started: being
-    # cut off part-way through editing is worse than not starting.
+    child_env = env_module.build_env(
+        home_env=spec.home_env,
+        home_dir=str(getattr(settings, spec.home_setting, "") or ""),
+    )
+    if own:
+        child_env.update(own_sandbox.environment(executor))
+    else:
+        child_env["HOME"] = str(thread_home)
     timeout = float(settings.external_agent_timeout_seconds)
-    remaining = credential.remaining()
-    if remaining is not None:
-        timeout = min(timeout, max(0.0, remaining - 30))
-        if timeout < 60:
-            raise ExternalAgentError(
-                f"{spec.name}'s session expires too soon to start a run. Refresh it "
-                "and try again."
-            )
 
     if approved is not None and not disclosure_approvals.still_active(
         _active_profile_id(), approved.approval_id, session.id
     ):
         raise ExternalAgentError("The private-context approval expired or was revoked.")
 
-    outcome = _launch(
-        argv,
-        root=root,
-        env=child_env,
-        timeout=timeout,
-        thread_state=str(thread_home),
-        on_line=handle,
-        session_id=session_id,
-        profile_id=_active_profile_id(),
-        mode=resolved_mode,
-        stdin_text=plan.stdin_text,
-        exec_paths=(package.root,),
-    )
+    with lend.lent(session_id, executor, run_files) if lending else nullcontext():
+        outcome = _launch(
+            argv,
+            root=root,
+            env=child_env,
+            timeout=timeout,
+            thread_state=str(thread_home),
+            on_line=handle,
+            session_id=session_id,
+            profile_id=_active_profile_id(),
+            mode=resolved_mode,
+            stdin_text=plan.stdin_text,
+            exec_paths=(package.root,),
+            own=own,
+        )
 
     # The stream is more informative than the exit code: a CLI that reported a
     # result and then exited non-zero still did the work, and one that exited 0
@@ -849,7 +962,9 @@ def _apply(
 ) -> None:
     """Persist one translated event and fold its side-channel facts in."""
 
-    if event.type:
+    if event.type and not lend.own_account(
+        event.type, event.payload, collected.setdefault("lent", set())
+    ):
         payload = dict(event.payload)
         payload.setdefault("executor", executor)
         # The CLI is untrusted. Replace, rather than trust, any provenance it

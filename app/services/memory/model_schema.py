@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Literal
 
 from pydantic import Field, JsonValue, ValidationError, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.services.memory.contracts import Sensitivity
 from app.services.memory.extraction_contracts import (
@@ -63,6 +64,8 @@ class ModelAssertionProposal(ExtractionContractModel):
     explicit_slot_change: bool = False
     additive: bool = False
     expires_at: datetime | None = None
+    #: Not to be kept without a yes, because it is about someone close to the person.
+    ask_first: SkipJsonSchema[bool] = False
 
     @model_validator(mode="after")
     def validate_expiry_timezone(self) -> ModelAssertionProposal:

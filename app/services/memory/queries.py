@@ -54,6 +54,12 @@ class RecallReasonCode(StrEnum):
     SEMANTIC_UNAVAILABLE = "semantic_unavailable"
 
 
+#: How many memories the person can have Neo always keep in mind, beside those that fit.
+MOST_IN_MIND = 8
+#: And how long one of them may be: they are read again with every single message.
+LONGEST_IN_MIND = 240
+
+
 class MemoryQueryContext(RecallContractModel):
     contract_version: Literal[RECALL_CONTRACT_VERSION] = RECALL_CONTRACT_VERSION
     owner_id: UUID
@@ -73,6 +79,9 @@ class MemoryQueryContext(RecallContractModel):
     current_turn_override: CurrentTurnOverride | None = None
     explicit_sensitive_lookup: bool = False
     lexical_available: bool = True
+    #: Whether what the person told Neo to always keep in mind comes along when it does not
+    #: fit. Only where an answer is written: what a search of the web is planned with is less.
+    always_in_mind: bool = False
     #: Memories the prompt has elsewhere. An overview of everything still lists them.
     already_shown: frozenset[UUID] = frozenset()
 

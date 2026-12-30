@@ -30,6 +30,8 @@ from app.services.calendar.service import (
 )
 from app.services.chat_intent import resolve_internal_chat_intent
 from app.services.code_index.service import CodeIndexService
+from app.services.computer import plain, wish
+from app.services.computer import service as computer
 from app.services.context import ContextPackage
 from app.services.current_time import today_for_prompt
 from app.services.disclosure.chat_rows import stored_label
@@ -48,7 +50,9 @@ from app.services.gallery.chat_lookup import lookup as gallery_lookup
 from app.services.git.service import GitContextService
 from app.services.llm import ChatTurn, LLMChatResult, LLMClient, LLMMessage, call_label
 from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
+from app.services.memory import choices, shelf
 from app.services.memory.contracts import SourceKind
+from app.services.memory.correction_resolver import NOTHING_FITS
 from app.services.memory.direct_answer import DirectMemoryAnswerService
 from app.services.memory.extraction_contracts import (
     EXTRACTION_WINDOW_MAX_CHARS,
@@ -58,10 +62,12 @@ from app.services.memory.extraction_contracts import (
     ExtractionRequest,
     TrustedConversationMessage,
 )
-from app.services.memory.factory import MemoryRuntime
+from app.services.memory.extraction_coordinator import ASKS_FIRST
+from app.services.memory.factory import MemoryRuntime, reads_elsewhere, who_was_asked
 from app.services.memory.policy import turn_may_contain_memory
 from app.services.memory.runtime import drain_memory_outbox
 from app.services.memory.statements import (
+    asked_to_forget,
     asked_to_remember,
     asks_to_change_memory,
     set_aside,
@@ -102,6 +108,7 @@ from app.services.search.content import (
 )
 from app.services.search.intent import (
     SearchIntentResolver,
+    asks_for_a_text,
     is_bare_search_command,
     resolve_search_intent,
 )
@@ -224,7 +231,11 @@ _PROMPT_GUIDANCE = (
     "identify it with confidence, do not describe it as fact: say what you cannot tell, "
     "and still answer the general part. Never reply with only an offer to search. Never "
     "say or imply that you searched, checked or verified anything unless sources below "
-    "show that a search ran. If the user asks for a list of things, name the things "
+    "show that a search ran. A reply is only text: it cannot open an app, set a timer, make "
+    "a note or a file, send a message or change anything on the user's computer. If the user asks "
+    "you to do such a thing, never say or imply that it is done; say in one sentence that "
+    "you have not done it, then give what helps, such as the text to use. "
+    "If the user asks for a list of things, name the things "
     "and briefly explain each choice. Number ranked lists; do not replace them with "
     "generic categories or advice. Use simple words unless the user asks for detail. "
 )
@@ -372,15 +383,20 @@ _PROMPT_PREFERENCES = (
 _NO_CLAIM = "(Do not say that you noted, saved or will remember this. Neo shows that itself.)"
 
 
-def _saved_preferences(wishes: Sequence[str]) -> str:
+def _saved_preferences(wishes: Sequence[str], private: Sequence[str] = ()) -> str:
     """Said with the message: small models hardly follow a wish in the system prompt.
 
     Said even when there is none to follow, so that no uploaded file can end a message with
-    preferences of its own.
+    preferences of its own. The ``private`` ones stay on this computer: a line of their own,
+    which ``memory.outbound`` takes out.
     """
 
-    listed = "; ".join(wish.rstrip(". ") for wish in wishes) or "none for this message"
-    return f"(Follow my saved preference{'s' if len(wishes) > 1 else ''}: {listed}.)"
+    def line(kind: str, said: Sequence[str]) -> str:
+        listed = "; ".join(wish.rstrip(". ") for wish in said) or "none for this message"
+        return f"(Follow my {kind} preference{'s' if len(said) > 1 else ''}: {listed}.)"
+
+    lines = [line("private saved", private)] if private else []
+    return "\n".join([*lines, line("saved", wishes)] if wishes or not private else lines)
 
 
 def chat_prompt_prefix(
@@ -490,7 +506,9 @@ def history_window(history: list[ChatTurn], settings: Any) -> list[ChatTurn]:
     return list(history[start:])
 
 
-def chat_router_routes(*, web_enabled: bool, memory_enabled: bool) -> tuple[str, ...]:
+def chat_router_routes(
+    *, web_enabled: bool, memory_enabled: bool, apps_enabled: bool = False
+) -> tuple[str, ...]:
     """The capabilities the router may choose between for a turn."""
 
     routes = ["direct", "calendar", "weather"]
@@ -498,6 +516,8 @@ def chat_router_routes(*, web_enabled: bool, memory_enabled: bool) -> tuple[str,
         routes.append("web")
     if memory_enabled:
         routes.append("memory")
+    if apps_enabled:
+        routes.append("computer")
     return tuple(routes)
 
 
@@ -570,7 +590,10 @@ def chat_preparation_items(
                 LLMMessage(
                     role="system",
                     content=route_decision_prompt(
-                        chat_router_routes(web_enabled=web_enabled, memory_enabled=memory_active),
+                        chat_router_routes(
+                            web_enabled=web_enabled, memory_enabled=memory_active,
+                            apps_enabled=not computer.unsupported(),
+                        ),
                         today=today_for_prompt(timezone),
                     ),
                     source_label=public("builtin:route_decision"),
@@ -613,6 +636,12 @@ class NeoChatService:
 
     #: Whether an earlier answer in this conversation had sources.
     _cited_before = False
+
+    #: See ``stay_offline``.
+    offline = False
+
+    #: The route whose model sees the message, or the coding app that does.
+    asked: str | None = None
 
     def __init__(
         self,
@@ -717,6 +746,8 @@ class NeoChatService:
         self.last_web_debug: dict[str, Any] = {}
         self.last_routing_debug: dict[str, Any] = {}
         self.last_search_intent: ResolvedSearchIntent | None = None
+        #: Set by a caller that can hand a message over to the agent (``computer/wish.py``).
+        self.can_use_apps = False
         self.search_intent_resolver = SearchIntentResolver()
         #: The single authoritative record of what this turn did to the
         #: calendar. Written only from the application's own deterministic
@@ -877,8 +908,11 @@ class NeoChatService:
         # wish they can see, small models follow it all the same.
         if preferences:
             aside = set_aside(prompt, preferences.values())
-            wishes = [wish for wish in preferences.values() if wish not in aside]
-            content = f"{content}\n\n{_saved_preferences(wishes)}"
+            wishes = {str(key): wish for key, wish in preferences.items() if wish not in aside}
+            here = shelf.here_only(self.db, wishes)
+            private = [wish for key, wish in wishes.items() if key in here]
+            shared = [wish for key, wish in wishes.items() if key not in here]
+            content = f"{content}\n\n{_saved_preferences(shared, private)}"
             source_label = join(source_label, Label.unknown("saved_preferences"))
         messages.append(
             LLMMessage(
@@ -2053,12 +2087,44 @@ class NeoChatService:
         gallery = self._gallery_matches(prompt, chat_id)
         if gallery is not None:
             search_intent = search_intent.model_copy(update={"route": "gallery"})
-        if gallery is None and search_intent.route is None:
+        an_order = (
+            gallery is None and search_intent.route is None and self.can_use_apps
+            and not self._pending_image_ids and not computer.unsupported()
+            and bool(plain.apps_to_open(prompt)[0])
+        )
+        if gallery is None and search_intent.route is None and not an_order:
             yield {"type": "status", "content": "Understanding request"}
+            provisional = search_intent
             search_intent = self._route_turn(
                 prompt,
                 search_history,
-                search_intent,
+                provisional,
+                timezone=timezone,
+                locale=locale,
+                message_id=routing_message_id,
+                apps=self.can_use_apps and not self._pending_image_ids,
+            )
+        if (
+            gallery is None and not self._pending_image_ids
+            and (an_order or self._wants_an_app(prompt, search_intent))
+        ):
+            if computer.enabled():
+                # The caller starts the agent on this message; no reply is written here.
+                yield {"type": "apps"}
+                return
+            assistant = persist_assistant(wish.OFFER, response_kind="computer_offer")
+            self.db.commit()
+            self.db.refresh(assistant)
+            yield {"type": "chunk", "content": wish.OFFER}
+            yield {"type": "done", "message_id": assistant.id, "reply": wish.OFFER,
+                   "response_kind": "computer_offer"}
+            return
+        if search_intent.route == "computer":
+            # Not an order after all, so what the message needs is decided without that choice.
+            search_intent = self._route_turn(
+                prompt,
+                search_history,
+                provisional,
                 timezone=timezone,
                 locale=locale,
                 message_id=routing_message_id,
@@ -2710,21 +2776,24 @@ class NeoChatService:
         # recorded provenance aligned with what extraction actually saw. The text of
         # uploaded files is not something the user said.
         extraction_message = typed(prompt)[:EXTRACTION_WINDOW_MAX_CHARS]
-        supporting = tuple(
-            TrustedConversationMessage(
-                message_id=str(item.id),
-                role=ConversationRole(item.role),
-                content=item.content,
-            )
-            for item in history[-12:]
-            if item.role in {"user", "assistant"} and item.id != message_id
-        )
         total = len(extraction_message)
         bounded: list[TrustedConversationMessage] = []
-        for item in reversed(supporting):
-            if total + len(item.content) > EXTRACTION_WINDOW_MAX_CHARS:
+        for item in reversed(history[-12:]):
+            if item.role not in {"user", "assistant"} or item.id == message_id:
                 continue
-            bounded.append(item)
+            # Empty (a task that has not ended) or too long to go along: left out.
+            if (
+                not item.content.strip()
+                or total + len(item.content) > EXTRACTION_WINDOW_MAX_CHARS
+            ):
+                continue
+            bounded.append(
+                TrustedConversationMessage(
+                    message_id=str(item.id),
+                    role=ConversationRole(item.role),
+                    content=item.content,
+                )
+            )
             total += len(item.content)
         bounded.reverse()
         project_id, project_name = self.active_project_id, self.active_project_name
@@ -2830,7 +2899,16 @@ class NeoChatService:
 
         if not self.memory_enabled or self.memory_runtime is None:
             return {"status": "disabled"}
-        return {"status": "scheduled", "source_message_id": str(message_id)}
+        return self._scheduled(message_id)
+
+    def _scheduled(self, message_id: int | None) -> dict[str, object]:
+        """With who was asked: nobody else may read the message later (``_may_read_later``)."""
+
+        return {
+            "status": "scheduled",
+            "source_message_id": str(message_id),
+            "asked": who_was_asked(self.asked),
+        }
 
     def _extract_after_response(
         self,
@@ -2847,6 +2925,10 @@ class NeoChatService:
         if not self.memory_enabled or self.memory_runtime is None:
             return self._record_memory_extraction_not_run(
                 assistant_message_id, {"status": "disabled"}
+            )
+        if choices.saving() is choices.Saving.WHEN_ASKED and not asks_to_change_memory(prompt):
+            return self._record_memory_extraction_not_run(
+                assistant_message_id, {"status": "skipped", "reason": "only_when_asked"}
             )
         try:
             self._recover_orphaned_extractions(current=assistant_message_id, transport=transport)
@@ -2892,6 +2974,7 @@ class NeoChatService:
                 database,
                 assistant_message_id=assistant_message_id,
                 error=exc,
+                wants_saving=bool(asked_to_remember(prompt)),
             )
             return {"status": "failed", "source_message_id": str(message_id)}
 
@@ -2904,7 +2987,7 @@ class NeoChatService:
             assistant_message_id=assistant_message_id,
             transport=transport,
         )
-        return {"status": "scheduled", "source_message_id": str(message_id)}
+        return self._scheduled(message_id)
 
     def _start_extraction(
         self,
@@ -2932,6 +3015,7 @@ class NeoChatService:
         flight = (str(database.url), assistant_message_id)
         queued = time.monotonic()
         wants_saving = bool(asked_to_remember(request.user_message))
+        wants_forgetting = asked_to_forget(request.user_message)
         with _EXTRACTIONS_LOCK:
             _EXTRACTIONS_IN_FLIGHT.add(flight)
             _EXTRACTION_LINE.append(flight)
@@ -2978,6 +3062,7 @@ class NeoChatService:
                     assistant_message_id=assistant_message_id,
                     result=result,
                     wants_saving=wants_saving,
+                    wants_forgetting=wants_forgetting,
                 )
             except Exception as exc:
                 _ROUTING_LOG.exception(
@@ -3057,6 +3142,7 @@ class NeoChatService:
         now = datetime.now(UTC)
         factory = sessionmaker(bind=database, autoflush=False, expire_on_commit=False, future=True)
         started = 0
+        elsewhere: bool | None = None
         with factory() as session:
             newest = session.scalar(select(func.max(ChatMessage.id))) or 0
             rows = session.execute(
@@ -3123,6 +3209,13 @@ class NeoChatService:
                     "attempts": attempts + 1,
                     "claimed_at": now.isoformat(),
                 }
+                if "asked" in state:
+                    claimed["asked"] = state["asked"]
+                # Read by an AI that is not on this computer, it waits for the one it was said to.
+                if elsewhere is None:
+                    elsewhere = reads_elsewhere(self.asked)
+                if elsewhere and state.get("asked") != who_was_asked(self.asked):
+                    continue
                 if not _swap_extraction_state(session, message.id, original, claimed):
                     continue  # another turn took it first
                 if not turn_may_contain_memory(source.content):
@@ -3409,6 +3502,7 @@ class NeoChatService:
         assistant_message_id: int,
         result,
         wants_saving: bool = False,
+        wants_forgetting: bool = False,
     ) -> bool:
         """Attach completed extraction status to View Thinking, never to the reply.
 
@@ -3450,6 +3544,17 @@ class NeoChatService:
                 notice = "removed"
             else:
                 notice = "not_saved" if wants_saving else None
+            # Neither saved nor refused: it is on the Memory page and waits for a yes.
+            if notice in (None, "not_saved") and any(
+                decision.review_required and (wants_saving or decision.reason == ASKS_FIRST)
+                for decision in decisions
+            ):
+                notice = "asks"
+            # An answer may well say "forgotten"; it cannot know that nothing was.
+            if notice is None and wants_forgetting and any(
+                decision.reason == NOTHING_FITS for decision in decisions
+            ):
+                notice = "not_forgotten"
             # Honest about what memory left out: a password, code or standing permission is
             # never kept, even when asked; say so rather than "saved" or a bare "not saved".
             if withheld and notice == "not_saved":
@@ -3458,9 +3563,17 @@ class NeoChatService:
                 notice = "saved_withheld"
             elif withheld and notice is None and wants_saving:
                 notice = "not_saved_secret"
+            # Asked about under the answer, also when something else of it was saved.
+            asks = [
+                str(decision.candidate_id)
+                for decision in decisions
+                if decision.review_required and decision.candidate_id
+                and (wants_saving or decision.reason == ASKS_FIRST)
+            ]
             metadata["memory_extraction"] = {
                 "status": "completed",
                 **({"notice": notice} if notice else {}),
+                **({"asks": asks} if asks else {}),
                 "saved_durable_memories": saved,
                 "forgotten_memories": forgotten,
                 **self._extraction_reason_metadata(result),
@@ -3607,7 +3720,16 @@ class NeoChatService:
             "decision_source": "structured",
         }
         intent: ResolvedSearchIntent | None = None
-        if is_bare_search_command(cleaned):
+        if self.offline:
+            intent = ResolvedSearchIntent(
+                kind=SearchIntentKind.NONE,
+                resolved_query=cleaned,
+                reason="Works with what this conversation holds.",
+                confidence=0.99,
+                route="direct",
+                **common,
+            )
+        elif is_bare_search_command(cleaned):
             intent = ResolvedSearchIntent(
                 kind=SearchIntentKind.NONE,
                 resolved_query=cleaned,
@@ -3663,6 +3785,7 @@ class NeoChatService:
         timezone: str | None,
         locale: str | None,
         message_id: int | None,
+        apps: bool = False,
     ) -> ResolvedSearchIntent:
         """Stage B: let the router choose the capability, if Stage A did not.
 
@@ -3698,7 +3821,7 @@ class NeoChatService:
             query_label=from_json(intent.source_label_json),
             timezone=timezone,
             locale=locale,
-            routes=self._enabled_routes(),
+            routes=self._enabled_routes(apps=apps),
         )
         self._timings["router_ms"] = int((time.perf_counter() - started) * 1000)
         self._timings["router"] = dict(self.search_intent_resolver.last_router or {})
@@ -3707,12 +3830,45 @@ class NeoChatService:
         self.last_search_intent = routed
         return routed
 
-    def _enabled_routes(self) -> tuple[str, ...]:
-        """The capabilities the router may choose between for this turn."""
+    def stay_offline(self) -> None:
+        """Answer from the conversation and what the model knows, whatever the words suggest."""
+
+        self.offline = True
+        self.settings = self.settings.model_copy(update={"web_search_enabled": False})
+
+    def _enabled_routes(self, *, apps: bool = False) -> tuple[str, ...]:
+        """The capabilities the router may choose between for this turn.
+
+        The apps are among them where Neo could use them, switched on or not: somebody who
+        asks for one is told that nothing was done and where the switch is.
+        """
 
         return chat_router_routes(
             web_enabled=bool(self.settings.web_search_enabled),
             memory_enabled=bool(self.memory_enabled),
+            apps_enabled=apps and not computer.unsupported(),
+        )
+
+    def _wants_an_app(self, prompt: str, intent: ResolvedSearchIntent) -> bool:
+        """Whether this is for the agent, which can use the person's apps, and not for a reply."""
+
+        if not self.can_use_apps or computer.unsupported():
+            return False
+        # A router that chose a source or Neo's own calendar is believed: "News" and
+        # "Calendar" are apps too, and everyday words.
+        if intent.route != "computer" and not (
+            intent.route in {"direct", "memory"} and wish.names_an_app(prompt)
+        ):
+            return False
+        if intent.route != "computer" and plain.asks_how(prompt):
+            return False  # asking the model would only hold up the first word
+        if (
+            intent.route != "computer" and asks_for_a_text(prompt)
+            and not plain.into_an_app(prompt)
+        ):
+            return False  # "Write a poem about music": no app is meant
+        return wish.is_an_order(
+            prompt, llm=self.helper_llm, label=from_json(intent.source_label_json)
         )
 
     def _router_context(self, prior_messages: list[ChatMessage]) -> str | None:
@@ -3858,6 +4014,23 @@ class NeoChatService:
                 seen.append(client)
         return seen
 
+    def _memory_use(self, request_ids: list[str]) -> dict[str, Any] | None:
+        """Which memories went along with this turn, and how many stayed out of it."""
+
+        selection = self.last_memory_selection
+        if selection is None or selection.serialized is None:
+            return None
+        ids = [str(item) for item in selection.serialized.canonical_ids]
+        if not ids or not request_ids:
+            return None
+        if getattr(self.ollama, "elsewhere", set()).isdisjoint(request_ids):
+            return {"used": ids}
+        might = [item for item in ids if item not in shelf.here_only(self.db, ids)]
+        if choices.with_online_models():
+            return {"used": might, "kept": len(ids) - len(might)}
+        asks = bool(might) and choices.everything()["share_online"] is None
+        return {"used": [], "kept": len(ids), **({"ask": "share_online"} if asks else {})}
+
     def _timings_snapshot(self, intent: ResolvedSearchIntent | None = None) -> dict[str, Any]:
         """What this turn spent, for the message metadata and benchmarks."""
 
@@ -3882,6 +4055,8 @@ class NeoChatService:
             if client is not self.ollama:
                 helper_calls += len(ids)
         data["request_ids"] = request_ids
+        if (memory := self._memory_use(request_ids)) is not None:
+            data["memory"] = memory
         data["model_calls"] = len(request_ids)
         data["helper_calls"] = helper_calls
         cloud = {

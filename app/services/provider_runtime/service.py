@@ -673,7 +673,9 @@ class ProviderRuntimeService:
                 )
             # Memory sent to a model elsewhere is checked once more: no sensitive memory and
             # nothing holding a password, code or standing permission leaves this computer.
-            sent = messages if runs_on_this_machine(provider, model) else for_remote(messages)
+            sent = messages
+            if not runs_on_this_machine(provider, model):
+                sent, served["elsewhere"] = for_remote(messages), True
             # What has already reached the person in this attempt; read in the handler below.
             partial = ""
             num_ctx = needed_ctx = 0
@@ -943,6 +945,8 @@ class ProviderRuntimeService:
             metadata["finish_reason"] = finish_reason
         if route.get("cloud"):
             metadata["cloud"] = route["cloud"]
+        if route.get("elsewhere"):
+            metadata["elsewhere"] = True
         metadata.update(_timing_metadata(usage, latency))
         store.update_request(
             request_id,

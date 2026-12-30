@@ -39,33 +39,28 @@ const MAX_FRAME_MS = 50;
 const FRAME_SLACK_MS = 1.5;
 
 /**
- * The diffusion pass, and why the glass needs one.
+ * The diffusion pass, and why a sparse field needs one.
  *
  * Measured over a 2000x1200 field, the mean alpha these effects paint across
  * the whole canvas is 0.0066% for Rain, 0.0058% for Stars and 0.024% for
  * Jellyfish. The canvas is essentially empty: Rain is ninety gradient hairlines
  * half a pixel wide, Stars is seventy dots of radius one or two.
  *
- * A blur conserves energy, it does not create it. Put `backdrop-filter:
- * blur(18px)` over a 0.85x20px stroke at alpha 0.18 and its peak lands near
- * alpha 0.007 -- under two parts in 255 of accent over the ground, which is
- * below what eight bits can even represent once a surface tint sits on top.
- * That is why lowering a panel's alpha can never make these backgrounds show
- * through it: there is nothing behind the panel to diffuse. Only Waves, whose
- * five banded fills cover 2.8%, has real content.
+ * A blur conserves energy, it does not create it. Spread a 0.85x20px stroke at
+ * alpha 0.18 over eighteen pixels and its peak lands near alpha 0.007 -- under
+ * two parts in 255 of accent over the ground, which nobody sees. Only Waves,
+ * whose five banded fills cover 2.8%, has real content.
  *
  * So the field grows a second layer: the same frame, reduced to a low-resolution
  * buffer and displayed back at full size. Reduction is an energy-conserving
  * average, so a hairline's light is redistributed over the whole block it fell
  * in, and the browser's smooth upscale turns those blocks into soft shapes at a
- * scale a blur cannot erase. Amplified by a per-effect gain, it is what the
- * glass above actually diffuses.
+ * scale the eye reads as light. A per-effect gain makes it bright enough to.
  *
  * This is what a diffuser physically does to a thin bright source -- spreads its
- * light into a glow rather than showing the line -- so the layer is the optics
- * of the material, not decoration. It is generated from the effect's own frame
- * and painted beneath the crisp marks, so Rain still reads as hairlines in the
- * open field and as moving light behind the glass.
+ * light into a glow rather than showing the line. It is generated from the
+ * effect's own frame and painted beneath the crisp marks, so Rain still reads as
+ * hairlines, each in a little light of its own.
  *
  * Only for the effects that need it. Each one declares its own gain and Waves
  * declares none, which turns the whole pipeline off for it: no second canvas, no
@@ -154,8 +149,7 @@ export function createEngine(canvas, host, options) {
 
   //: Declared by the effect, because how much diffusion a field needs is a
   //: property of what it paints. An effect that names no gain wants none: Waves
-  //: covers 2.8% of the field on its own, which is real content for a
-  //: backdrop-filter, and running the pipeline for it would cost a canvas and a
+  //: covers 2.8% of the field on its own, and running the pipeline for it would cost a canvas and a
   //: downscale a frame to soften something already soft. A gain of 1 means the
   //: same thing -- a diffused copy at unit strength is the field again.
   const bloomGain = Math.min(MAX_BLOOM_GAIN, Number(effect.bloom) || 0);
@@ -295,7 +289,7 @@ export function createEngine(canvas, host, options) {
   function paint(dt) {
     if (bloomGain > 1 && host.style) {
       // The wash shares the canvas clock, including its cap and all pauses.
-      // A separate CSS animation would keep invalidating the glass at 120Hz.
+      // A separate CSS animation would keep the window redrawing at 120Hz.
       const cycle = (elapsed / 52) % 2;
       const progress = cycle <= 1 ? cycle : 2 - cycle;
       const eased = (1 - Math.cos(Math.PI * progress)) / 2;

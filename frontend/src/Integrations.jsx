@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api } from "./api.js";
+import "./externalAgents.css";
 
 /**
  * Settings > Connected accounts: linking a real Google account to Neo.
@@ -68,19 +69,19 @@ const GRADE_NOTE = {
  */
 export function CapabilityPicker({ capabilities, chosen, onToggle, disabled }) {
   return (
-    <ul className="integration-capabilities">
+    <ul className="ca-mays">
       {capabilities.map((capability) => (
         <li key={capability.id}>
-          <label>
+          <label className="ca-check">
             <input
               type="checkbox"
               checked={chosen.includes(capability.id)}
               disabled={disabled}
               onChange={() => onToggle(capability.id)}
             />
-            <span className="integration-capability-label">{capability.label}</span>
+            {capability.label}
           </label>
-          <p className="integration-capability-description">
+          <p className="ca-check-note">
             {capability.description}
             {GRADE_NOTE[capability.grade] ? ` ${GRADE_NOTE[capability.grade]}` : ""}
           </p>
@@ -101,41 +102,34 @@ export function CapabilityPicker({ capabilities, chosen, onToggle, disabled }) {
 export function ConnectionRow({ row, busy, onSetSync, onDisconnect }) {
   const state = connectionState(row);
   return (
-    <section className="engine-row">
-      <div className="engine-row-head">
+    <li>
+      <div className="ca-main">
         <strong>{row.account_email}</strong>
-        <span className={`engine-state engine-state-${state}`}>{STATE_LABEL[state]}</span>
-      </div>
-      <p className="engine-connect-muted">
-        {row.capabilities.length
-          ? `Allowed to: ${row.capabilities.join(", ")}`
-          : "No permissions granted."}
-      </p>
-      {state === "needs_reauth" ? (
-        <p className="engine-connect-muted">
-          Google stopped accepting the stored key. Disconnect and connect again.
+        <span className={`ca-state ${state}`}>{STATE_LABEL[state]}</span>
+        <p>
+          {row.capabilities.length
+            ? `Allowed to: ${row.capabilities.join(", ")}`
+            : "No permissions granted."}
         </p>
-      ) : null}
-      <label className="chat-tools-row">
-        <input
-          type="checkbox"
-          className="chat-tools-toggle"
-          checked={row.sync_enabled}
-          disabled={busy}
-          onChange={(event) => onSetSync(row.id, event.target.checked)}
-        />
-        <span>
+        {state === "needs_reauth" ? (
+          <p>Google stopped accepting the stored key. Disconnect and connect again.</p>
+        ) : null}
+        <label className="ca-check">
+          <input
+            type="checkbox"
+            checked={row.sync_enabled}
+            disabled={busy}
+            onChange={(event) => onSetSync(row.id, event.target.checked)}
+          />
           Check this account in the background
-          <small className="engine-connect-muted">
-            {" "}
-            Off by default. With it off, Neo only looks when you ask it to.
-          </small>
-        </span>
-      </label>
-      <button type="button" className="engine-button" onClick={() => onDisconnect(row.id)} disabled={busy}>
+        </label>
+        <p className="ca-check-note">Off by default. With it off, Neo only looks when you ask it to.</p>
+      </div>
+      <button type="button" className="neo-button" aria-label={`Disconnect: ${row.account_email}`}
+        onClick={() => onDisconnect(row.id)} disabled={busy}>
         Disconnect
       </button>
-    </section>
+    </li>
   );
 }
 
@@ -202,15 +196,15 @@ export function ClientSetup({ provider, busy, onSave, onClear }) {
         />
       </label>
 
-      <p className="engine-connect-muted">
-        Stored encrypted in this profile on this machine. A desktop client&apos;s secret is
+      <p>
+        Stored encrypted in this profile on this computer. A desktop client&apos;s secret is
         not confidential, which is why the sign-in is secured by PKCE instead.
       </p>
 
-      <div className="integration-setup-actions">
+      <div className="dialog-actions">
         <button
           type="button"
-          className="engine-button primary"
+          className="neo-button primary"
           disabled={busy || !clientId.trim()}
           onClick={() => onSave(provider.id, clientId.trim(), clientSecret)}
         >
@@ -219,7 +213,7 @@ export function ClientSetup({ provider, busy, onSave, onClear }) {
         {configured ? (
           <button
             type="button"
-            className="engine-button"
+            className="neo-button"
             disabled={busy}
             onClick={() => onClear(provider.id)}
           >
@@ -354,7 +348,7 @@ export default function Integrations({ returned = null }) {
       ) : null}
 
       <p className="dialog-caption">
-        Neo keeps the keys to a connected account on this machine, in this profile, encrypted.
+        Neo keeps the keys to a connected account on this computer, in this profile, encrypted.
         They are never sent anywhere else. Anything other people would see, such as a sent message or a
         moved meeting, is shown to you for approval first, however the account is set up.
       </p>
@@ -365,77 +359,80 @@ export default function Integrations({ returned = null }) {
         </p>
       ) : null}
 
-      {loading ? <p className="engine-connect-muted">Loading…</p> : null}
+      {loading ? <p className="ca-said" role="status">Loading</p> : null}
 
-      {connections.map((row) => (
-        <ConnectionRow
-          key={row.id}
-          row={row}
-          busy={busy}
-          onSetSync={setSync}
-          onDisconnect={disconnect}
-        />
-      ))}
+      <ul className="ca-list">
+        {connections.map((row) => (
+          <ConnectionRow
+            key={row.id}
+            row={row}
+            busy={busy}
+            onSetSync={setSync}
+            onDisconnect={disconnect}
+          />
+        ))}
 
-      {catalog.providers.map((provider) => {
-        const state = providerState(provider, connections);
-        return (
-          <section key={provider.id} className="engine-row">
-            <div className="engine-row-head">
-              <strong>{provider.display_name}</strong>
-              <span className="engine-state">
-                {state === "needs_client" ? "Setup needed" : "Add an account"}
-              </span>
-            </div>
+        {catalog.providers.map((provider) => {
+          const state = providerState(provider, connections);
+          return (
+            <li key={provider.id}>
+              <div className="ca-main">
+                <strong>{provider.display_name}</strong>
+                <span className="ca-state">
+                  {state === "needs_client" ? "Setup needed" : "Add an account"}
+                </span>
 
-            {state === "needs_client" ? (
-              <>
-                <p className="engine-connect-muted">
-                  Neo runs on your machine, so it signs in with an OAuth client that belongs
-                  to you rather than one shipped with the app. This is a one-time setup.
-                </p>
-                <ClientSetup
-                  provider={provider}
-                  busy={busy}
-                  onSave={saveClient}
-                  onClear={clearClient}
-                />
-              </>
-            ) : (
-              <>
-                {provider.client_mode === "byo" ? (
-                  <p className="engine-connect-muted">
-                    Using your own OAuth client ({provider.client_id}).{" "}
+                {state === "needs_client" ? (
+                  <>
+                    <p>
+                      Neo runs on your computer, so it signs in to Google with a key of your own
+                      (an OAuth client), not with one that comes with the app. You make it once,
+                      in four steps.
+                    </p>
+                    <ClientSetup
+                      provider={provider}
+                      busy={busy}
+                      onSave={saveClient}
+                      onClear={clearClient}
+                    />
+                  </>
+                ) : (
+                  <>
+                    {provider.client_mode === "byo" ? (
+                      <p>
+                        Using your own OAuth client ({provider.client_id}).{" "}
+                        <button
+                          type="button"
+                          className="ca-link"
+                          disabled={busy}
+                          onClick={() => clearClient(provider.id)}
+                        >
+                          Remove
+                        </button>
+                      </p>
+                    ) : null}
+                    <p>Choose what Neo may do before you sign in.</p>
+                    <CapabilityPicker
+                      capabilities={provider.capabilities}
+                      chosen={chosen}
+                      onToggle={toggle}
+                      disabled={busy}
+                    />
                     <button
                       type="button"
-                      className="integration-link-button"
-                      disabled={busy}
-                      onClick={() => clearClient(provider.id)}
+                      className="neo-button primary"
+                      onClick={() => connect(provider.id)}
+                      disabled={busy || !chosen.length}
                     >
-                      Remove
+                      Connect {provider.display_name}
                     </button>
-                  </p>
-                ) : null}
-                <p className="engine-connect-muted">Choose what Neo may do before you sign in.</p>
-                <CapabilityPicker
-                  capabilities={provider.capabilities}
-                  chosen={chosen}
-                  onToggle={toggle}
-                  disabled={busy}
-                />
-                <button
-                  type="button"
-                  className="engine-button primary"
-                  onClick={() => connect(provider.id)}
-                  disabled={busy || !chosen.length}
-                >
-                  Connect {provider.display_name}
-                </button>
-              </>
-            )}
-          </section>
-        );
-      })}
+                  </>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }

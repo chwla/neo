@@ -498,6 +498,21 @@ def list_profiles() -> list[dict]:
         conn.close()
 
 
+def every_profile() -> list[dict]:
+    """Every local account as Neo's own background work needs it: without the pictures, because
+    it is read again and again. Never sent anywhere."""
+
+    initialize_profile_registry()
+    conn = _connect_registry()
+    try:
+        rows = conn.execute(
+            "SELECT id, owner_id, username, NULL AS avatar_data FROM account_profiles"
+        ).fetchall()
+        return [public_profile(row) for row in rows]
+    finally:
+        conn.close()
+
+
 def create_profile(username: str, password: str, avatar_data: str | None = None) -> dict:
     initialize_profile_registry()
     username = _normalize_username(username)
@@ -902,6 +917,23 @@ def validate_profile_owner_pair(profile_id: str, owner_id: str, *, guest: bool =
     return supplied
 
 
+def active_profile() -> dict | None:
+    """Whose work this is, for a thread that has a profile's storage but no request."""
+
+    storage = active_profile_storage_dir.get()
+    if not storage:
+        return None
+    directory = Path(storage)
+    for guest in (False, True):
+        if _profile_directory(directory.name, guest=guest) == directory:
+            try:
+                owner = owner_id_for_profile(directory.name, guest=guest)
+            except (RuntimeError, LookupError, ValueError):
+                return None
+            return {"id": directory.name, "owner_id": owner, "is_guest": guest}
+    return None
+
+
 def database_identity_for_profile(profile_id: str, *, guest: bool = False) -> str:
     prefix = "guest-profile" if guest else "account-profile"
     return f"{prefix}:{profile_id}"
@@ -1022,6 +1054,7 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
     from app.services.provider_runtime import store as provider_store
     from app.services.provider_runtime import streaming as provider_streaming
     from app.services.research import jobs as research_jobs
+    from app.services.workflows import store as workflow_store
 
     generations: set[str] = set()
     sessions: set[str] = set()
@@ -1030,6 +1063,8 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
     with profile_database(profile_id, guest=guest):
         gallery_describe.stop_work()
         try:
+            # First, so that no run starts its next step while the current one is stopped.
+            workflow_store.stop_all()
             generations = set(chat_events.cancel_active_generations())
             sessions = set(agent_store.cancel_active_sessions())
             jobs = set(research_jobs.cancel_unfinished_jobs())
@@ -1224,6 +1259,7 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
         from app.services.tasks.store import initialize_task_tables
         from app.services.test_runner.store import initialize_test_runner_tables
         from app.services.web_search import initialize_web_search_tables
+        from app.services.workflows.store import initialize_workflow_tables
         from app.services.workspace_orchestration import initialize_workspace_orchestration_tables
 
         for initializer in (
@@ -1231,6 +1267,7 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
             initialize_project_tables,
             initialize_task_tables,
             initialize_calendar_tables,
+            initialize_workflow_tables,
             initialize_agent_core_tables,
             # Every profile has its own database, so a startup call that reached
             # only the base one left each profile's interrupted runs showing as in

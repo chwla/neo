@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -111,8 +112,24 @@ def _status(root: Path) -> list[tuple[str, str]]:
     return entries
 
 
-def _hash_file(path: Path) -> str | None:
+def _is_link(root: Path, relative: str) -> bool:
+    """Whether the path is a link or lies behind one. What that leads to is not the project's,
+    and can be a file with somebody's sign-in."""
+
+    at = root
+    for part in Path(relative).parts:
+        at = at / part
+        if at.is_symlink() or at.is_junction():
+            return True
+    return False
+
+
+def _hash_file(root: Path, relative: str) -> str | None:
+    path = root / relative
     try:
+        if _is_link(root, relative):  # the link itself, so that a changed one is noticed
+            leads = os.readlink(path) if path.is_symlink() or path.is_junction() else ""
+            return hashlib.sha256(f"link:{leads}".encode("utf-8", "surrogateescape")).hexdigest()
         if not path.is_file():
             return None
         digest = hashlib.sha256()
@@ -124,8 +141,11 @@ def _hash_file(path: Path) -> str | None:
         return None
 
 
-def _read_text(path: Path) -> str | None:
+def _read_text(root: Path, relative: str) -> str | None:
+    path = root / relative
     try:
+        if _is_link(root, relative):
+            return None
         if not path.is_file() or path.stat().st_size > MAX_SNAPSHOT_BYTES:
             return None
         return path.read_text(encoding="utf-8")
@@ -150,10 +170,9 @@ def capture(root: Path) -> RepoState:
         state.head = head.stdout.strip() or None
 
     for index, (_code, relative) in enumerate(_status(root)):
-        absolute = root / relative
-        state.hashes[relative] = _hash_file(absolute)
+        state.hashes[relative] = _hash_file(root, relative)
         if index < MAX_PRE_CAPTURE_FILES:
-            state.contents[relative] = _read_text(absolute)
+            state.contents[relative] = _read_text(root, relative)
     return state
 
 
@@ -170,7 +189,7 @@ def _head_text(root: Path, relative: str) -> str | None:
 def changed_paths(root: Path, before: RepoState) -> list[str]:
     """Paths this run is responsible for, excluding the user's own prior edits."""
 
-    after = {relative: _hash_file(root / relative) for _code, relative in _status(root)}
+    after = {relative: _hash_file(root, relative) for _code, relative in _status(root)}
     changed = {
         relative
         for relative, digest in after.items()
@@ -202,7 +221,6 @@ def record(session_id: str, repo_id: str, root: Path, before: RepoState) -> list
             before_text = _head_text(root, relative)
             existed = before_text is not None
 
-        absolute = root / relative
         try:
             store.insert_file_snapshot(
                 {
@@ -213,7 +231,7 @@ def record(session_id: str, repo_id: str, root: Path, before: RepoState) -> list
                     "existed_before": existed,
                     "before_text": before_text,
                     "before_newline": _newline(before_text),
-                    "after_sha256": _hash_file(absolute),
+                    "after_sha256": _hash_file(root, relative),
                     "created_at": store.now_iso(),
                 }
             )

@@ -11,6 +11,9 @@ so no other one can be working on them. After that a sweep, at the cadence the
 calendar reminder sweep already uses, catches a run whose worker died without the
 process dying (a heartbeat that stopped): its lease expires and it is marked the
 same way, with a ``run.interrupted`` event so an open chat updates.
+
+A reply is different from a run: writing it again changes nothing, so at startup it is let go
+of and written again rather than given up.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import threading
 from pathlib import Path
 
 from app.core.config import get_settings
+from app.services import chat_events
 from app.services.agent_core import events, store
 from app.services.profile_accounts import database_url_for, list_profiles, profile_database
 
@@ -36,6 +40,8 @@ def _settle(*, only_stale: bool) -> int:
 
     from app.services.agent_core import worker
 
+    if not only_stale:
+        chat_events.release_replies()
     interrupted = store.interrupt_abandoned_sessions(
         only_stale=only_stale, keep=worker.active_ids()
     )

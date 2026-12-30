@@ -1,12 +1,28 @@
 # Third-party notices
 
 Neo is licensed under the Apache License 2.0 (see `LICENSE` and `NOTICE`). Its Python
-and JavaScript dependencies are installed by pip and npm, each under its own licence.
+dependencies are installed by pip, each under its own licence. The software and typefaces
+built into the interface are listed, with their licences, in `assets/licenses.txt` of the
+built interface (`/assets/licenses.txt` in a running Neo).
 
-This file covers software Neo installs for you: the built-in engine. The engine is not
-part of this repository. When you turn it on, Neo downloads one llama.cpp package from
-the project's GitHub releases, checks its fingerprint, and keeps only `llama-server`,
-the libraries it loads, and the licence files in the package.
+This file covers software Neo installs for you: the search engine and the built-in engine.
+
+## The search engine (SearXNG)
+
+SearXNG is licensed under the GNU Affero General Public License, version 3 or later. It is
+not part of this repository. For web search, Neo downloads its source from
+<https://github.com/searxng/searxng> at a pinned commit and runs it unchanged, inside Neo's
+own process; the Docker image is built with the same source. Its licence text comes with it,
+as `LICENSE` in its folder. SearXNG keeps its licence, and Neo's own code stays under the
+Apache License 2.0. Whoever passes on both together, such as a built Docker image, has to
+meet the terms of SearXNG's licence too. Neo works without it: choose another search
+provider in Settings.
+
+## The built-in engine (llama.cpp)
+
+The engine is not part of this repository. When you turn it on, Neo downloads one
+llama.cpp package from the project's GitHub releases, checks its fingerprint, and keeps
+only `llama-server`, the libraries it loads, and the licence files in the package.
 
 Pinned release: llama.cpp `v1.1.1`, build `b12977`, commit `1579b02545274244eb159d204218d8dfab37baf0`.
 

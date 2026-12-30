@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Modal } from "./App.jsx";
 import { api } from "./api.js";
+import { Progress } from "./LocalModels.jsx";
 import { placed, size } from "./localAi.js";
 import "./localAi.css";
 
@@ -43,8 +44,8 @@ export function LicenceDialog({ model, busy, onAccept, onClose }) {
       <p>{licence.summary || "Read its licence before you download it."}</p>
       <p><a href={licence.url} target="_blank" rel="noreferrer">Read the {licence.name}</a></p>
       <div className="dialog-actions">
-        <button type="button" onClick={onClose}>Cancel</button>
-        <button type="button" className="la-go" disabled={busy} onClick={onAccept}>Accept and download</button>
+        <button type="button" className="neo-button" onClick={onClose}>Cancel</button>
+        <button type="button" className="neo-button primary" disabled={busy} onClick={onAccept}>Accept and download</button>
       </div>
     </Modal>
   );
@@ -90,8 +91,8 @@ export function SwitchDialog({ name, effects, ask = null, busy, onConfirm, onClo
         ))}
       </ul>
       <div className="dialog-actions">
-        <button type="button" onClick={onClose}>Keep the current model</button>
-        <button type="button" className="la-go" disabled={busy} onClick={onConfirm}>Use {name}</button>
+        <button type="button" className="neo-button" onClick={onClose}>Keep the current model</button>
+        <button type="button" className="neo-button primary" disabled={busy} onClick={onConfirm}>Use {name}</button>
       </div>
     </Modal>
   );
@@ -118,8 +119,8 @@ export function RemoveDialog({ model, busy, error, onConfirm, onClose }) {
         {model.source === "catalogue" ? " You can download it again later." : " Neo only removes its own copy, not your file."}</p>
       {error ? <div className="neo-error" role="alert">{error}</div> : null}
       <div className="dialog-actions">
-        <button type="button" onClick={onClose}>Keep it</button>
-        <button type="button" className="la-danger" disabled={busy} onClick={remove}>{removing ? "Removing…" : "Remove"}</button>
+        <button type="button" className="neo-button" onClick={onClose}>Keep it</button>
+        <button type="button" className="neo-button danger" disabled={busy} onClick={remove}>{removing ? "Removing" : "Remove"}</button>
       </div>
     </Modal>
   );
@@ -192,11 +193,11 @@ export function ImportDialog({ onDone, onClose }) {
     const percent = job.total ? Math.floor((100 * job.done) / job.total) : null;
     return (
       <Modal title="Adding your model" onClose={onClose} className="la-dialog">
-        <p role="status">{IMPORT_STAGE[job.stage] || "Working"}…</p>
-        {percent !== null ? <Bar percent={percent} label="Adding your model" /> : null}
+        <p role="status">{IMPORT_STAGE[job.stage] || "Working"}</p>
+        {percent !== null ? <Progress percent={percent} label="Adding your model" /> : null}
         <p>You can close this window. Neo carries on.</p>
         <div className="dialog-actions">
-          <button type="button" onClick={() => api.localAiImportCancel().catch(() => {})}>Cancel</button>
+          <button type="button" className="neo-button" onClick={() => api.localAiImportCancel().catch(() => {})}>Cancel</button>
         </div>
       </Modal>
     );
@@ -248,19 +249,11 @@ export function ImportDialog({ onDone, onClose }) {
         </label>
         {error ? <div className="neo-error" role="alert">{error}</div> : null}
         <div className="dialog-actions">
-          <button type="button" onClick={onClose}>Cancel</button>
-          <button type="submit" className="la-go" disabled={!path.trim()}>Add this model</button>
+          <button type="button" className="neo-button" onClick={onClose}>Cancel</button>
+          <button type="submit" className="neo-button primary" disabled={!path.trim()}>Add this model</button>
         </div>
       </form>
     </Modal>
-  );
-}
-
-export function Bar({ percent, label }) {
-  return (
-    <div className="la-bar" role="progressbar" aria-label={label} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
-      <span style={{ width: `${percent}%` }} />
-    </div>
   );
 }
 
@@ -291,7 +284,7 @@ export function SpeedCheck() {
   }
 
   if (!job) return <button type="button" className="la-link" onClick={measure}>Measure its speed here (about a minute)</button>;
-  if (job.state === "running") return <p className="la-small" role="status">Measuring. This takes about a minute…</p>;
+  if (job.state === "running") return <p className="la-small" role="status">Measuring. This takes about a minute.</p>;
   const best = job.result?.setups?.find((setup) => setup.device === job.result.device);
   if (!best) {
     return (

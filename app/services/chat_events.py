@@ -497,6 +497,26 @@ def running_turn_ids() -> tuple[dict[str, datetime | None], dict[str, datetime |
     return generations, sessions
 
 
+def release_replies() -> int:
+    """Let go of every reply a process that is gone was writing, so it is taken up at once.
+
+    Only for start-up, when this process holds the data directory's lock and has started no
+    reply yet: whatever says ``running`` then has nobody working on it. Without this a reply
+    cut off by a crash would wait for its lease to run out, which takes minutes.
+    """
+
+    conn = _connect()
+    try:
+        with conn:
+            return conn.execute(
+                "UPDATE chat_generations SET heartbeat_at = NULL WHERE status = 'running'"
+            ).rowcount
+    except sqlite3.OperationalError:  # no chat has been answered in this database yet
+        return 0
+    finally:
+        conn.close()
+
+
 def queued_generations(limit: int) -> list[tuple[str, int]]:
     """``(generation_id, chat_id)`` for waiting plain turns, oldest first.
 

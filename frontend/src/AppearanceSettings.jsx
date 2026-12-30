@@ -107,8 +107,7 @@ export default function AppearanceSettings({ theme, onThemeChange }) {
       {/* No heading: the dialog frame supplies it, and a second one would be
           announced twice by a screen reader. */}
       <p className="appearance-lede">
-        Every colour in Neo comes from the theme, so this changes the whole
-        interface rather than just the accent.
+        Changes every colour in Neo, the scene included.
       </p>
 
       <div className="theme-grid" role="radiogroup" aria-label="Theme">
@@ -127,7 +126,7 @@ export default function AppearanceSettings({ theme, onThemeChange }) {
       ) : null}
 
       <span className="appearance-saved" role="status">
-        {saving ? "Saving…" : ""}
+        {saving ? "Saving" : ""}
       </span>
     </div>
   );

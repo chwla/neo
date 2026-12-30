@@ -46,6 +46,7 @@ def build_argv(
     model: str | None = None,
     effort: str | None = None,
     unsafe: bool = False,
+    sandbox_args: list[str] | None = None,
 ) -> list[str]:
     """The command line for one turn.
 
@@ -56,7 +57,8 @@ def build_argv(
     # Refused here as well as at the caller: an unsafe flag paired with a
     # read-only mode is a contradiction, and the safe reading of a contradiction
     # is the restrictive one.
-    unsafe = unsafe and mode == "auto"
+    # And never together with the CLI's own sandbox, which it would step around.
+    unsafe = unsafe and mode == "auto" and not sandbox_args
     argv = [
         binary,
         "-p",
@@ -68,6 +70,7 @@ def build_argv(
     ]
     # Resuming names the conversation; a fresh run *assigns* it. Passing both
     # would be contradictory, and --resume is the one that carries history.
+    argv += sandbox_args or []
     argv += ["--resume", session_id] if resume else ["--session-id", session_id]
     if disabled_tools:
         argv += ["--disallowedTools", *disabled_tools]
@@ -355,6 +358,7 @@ def invocation(context: InvocationContext) -> Invocation:
         model=context.model,
         effort=context.effort,
         unsafe=context.unsafe,
+        sandbox_args=context.sandbox_args,
     )
     return Invocation(
         argv=argv,

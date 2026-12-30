@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Modal } from "./App.jsx";
 import { api } from "./api.js";
+import { modelTitle } from "./chatPresentation.js";
 import { Destination } from "./localAiParts.jsx";
 import { placed } from "./localAi.js";
 import "./localAi.css";
@@ -36,11 +37,12 @@ function AllowDialog({ row, models, busy, error, onAllow, onClose }) {
           <>
             <li>your request and the conversation or work so far</li>
             <li>text from attached or open files, and pictures</li>
-            <li>memories Neo adds to help answer</li>
+            {row.route === "agent" ? <li>what Neo read in your apps for this task. It asks before it reads one</li> : null}
+            <li>memories Neo adds to help answer, if you let online models see them</li>
           </>
         )}
       </ul>
-      <p>Neo marks those answers &quot;Answered by a cloud model&quot;. {placed("Saving and searching memories stays on this computer.")}</p>
+      <p>Neo marks those answers &quot;Answered by a cloud model&quot;. {placed("Searching your memories stays on this computer.")}</p>
       {chosen.key_missing ? <p>Its key is not set yet, so it would not work until you add it.</p> : null}
       {error ? <div className="neo-error" role="alert">{error}</div> : null}
       <div className="dialog-actions">
@@ -55,8 +57,8 @@ function Feature({ row, onChange }) {
   const where = row.on_this_computer ? placed("on this computer") : `sent to ${row.provider}`;
   return (
     <li className={`la-step la-ready-${row.state}`}>
-      <span className="la-step-name">{row.name}
-        <small>{row.model ? `${row.model}, ${where}` : "No model"}</small>
+      <span className="la-step-name">{row.name === "Agent Mode" ? "Tasks" : row.name}
+        <small>{row.model ? `${modelTitle(row.model)}, ${where}` : "No model"}</small>
       </span>
       <span className="la-step-state">{STATE[row.state]}
         {row.why ? <small>{placed(row.why)}{row.fix ? <> <button type="button" className="la-link" onClick={onChange}>{row.fix.replace(/\.$/, "")}</button></> : null}</small> : null}
@@ -98,7 +100,7 @@ export default function AiPrivacySettings({ onSectionChange, onOpenPage }) {
 
   if (!view) return error ? <div className="neo-error" role="alert">{error}</div> : <p role="status" className="la-checking">Checking…</p>;
   const { features, fallbacks, cloud_models: cloud, leaves } = view;
-  const go = (place) => (place === "models" ? onOpenPage(place) : onSectionChange(place));
+  const go = (place) => (place === "models" || place === "memory" ? onOpenPage(place) : onSectionChange(place));
 
   return (
     <div className="la la-settings">

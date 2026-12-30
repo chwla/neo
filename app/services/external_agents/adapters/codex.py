@@ -24,24 +24,17 @@ Codex reports token counts and no cost. Nothing here invents one.
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from app.services.agent_core import events
 from app.services.external_agents.types import ExternalEvent, Invocation, InvocationContext
 
-#: Codex's own sandbox is switched **off**, deliberately, and Neo's is the boundary.
-#:
-#: Measured on macOS 26.6.2: a Seatbelt profile cannot be applied inside another one
-#: unless the outer profile is effectively empty, and every policy Neo builds carries
-#: real denies. Codex sandboxes its own file writes and commands through Seatbelt, so
-#: inside Neo's profile its `sandbox_apply` fails -- and the symptom is not a refusal
-#: but a broken run: authentication succeeds, then "Failed to write file".
-#:
-#: So Codex is told not to try. What replaces it is Neo's own profile, which is
-#: strictly tighter than `workspace-write` (it denies reads of Neo's data, the user's
-#: credential stores and other profiles, none of which Codex's mode would have), and
-#: plan mode is enforced by making the workspace read-only in that profile rather
-#: than by asking Codex to.
+#: Only for a run without ``sandbox_args``, which Neo no longer starts: Codex holds itself with
+#: the rules in ``own_sandbox.py``. Its sandbox cannot be applied inside Neo's (measured on macOS
+#: 26.6.2: it signs in and then fails with "Failed to write file"), so there it has to be off
+#: and Neo's profile is the boundary, plan mode included.
 _SANDBOX = {
     "plan": "danger-full-access",
     "normal": "danger-full-access",
@@ -61,19 +54,21 @@ def build_argv(
     model: str | None = None,
     effort: str | None = None,
     unsafe: bool = False,
+    sandbox_args: list[str] | None = None,
 ) -> list[str]:
     # See the note in the Claude adapter: a restrictive mode wins over an
     # unsafe flag, here too.
-    unsafe = unsafe and mode == "auto"
+    unsafe = unsafe and mode == "auto" and not sandbox_args
     sandbox = _SANDBOX.get(mode, "danger-full-access")
 
     if resume_thread_id:
         # No --cd and no -s on this subcommand; the sandbox has to be a config
         # override and the directory comes from the process's own cwd.
         argv = [binary, "exec", "resume", resume_thread_id, "--json"]
-        argv += ["-c", f'sandbox_mode="{sandbox}"']
+        argv += sandbox_args or ["-c", f'sandbox_mode="{sandbox}"']
     else:
-        argv = [binary, "exec", "--json", "--cd", cwd, "-s", sandbox]
+        argv = [binary, "exec", "--json", "--cd", cwd]
+        argv += sandbox_args or ["-s", sandbox]
 
     if model:
         argv += ["-m", model]
@@ -130,14 +125,14 @@ class Translator:
             ]
 
         if kind == "turn.failed":
-            message = _message(record.get("error"))
+            message = _in_words(_message(record.get("error")))
             return [ExternalEvent(outcome="failed", error=message or "the turn failed")]
 
         if kind == "error":
             # A stream-level error. Recorded as a status line so the reason is
             # visible in the trace; whether the run dies is decided by the
             # turn.failed that follows, or by the exit code.
-            message = _message(record) or "Codex reported an error"
+            message = _in_words(_message(record)) or "Codex reported an error"
             return [ExternalEvent(type=events.STATUS, payload={"content": message[:2000]})]
 
         return []
@@ -225,6 +220,32 @@ def _message(value: Any) -> str:
     return str(value or "")
 
 
+#: Two Codexes on one computer share their settings: the one in the ChatGPT app brings a new
+#: model, and the ``codex`` command from last month may not use it (measured: 0.152.1).
+_MODEL_REFUSED = re.compile(
+    r"model_not_in_accessible_catalog|\bmodel is not supported when using codex\b"
+    r"|\brequires a newer version of codex\b",
+    re.IGNORECASE,
+)
+
+
+def _in_words(message: str) -> str:
+    """The service's answer without its wrapping, and what to do about a refused model."""
+
+    try:
+        inside = json.loads(message).get("error")
+    except (ValueError, AttributeError):
+        inside = None
+    said = _message(inside) or message
+    if not _MODEL_REFUSED.search(message):
+        return said
+    return (
+        f"{said} The codex command here may be older than that model. Update it with "
+        "“npm install -g @openai/codex@latest” (or the way it was installed), or choose "
+        "another model for Codex in the engine picker."
+    )
+
+
 def _arguments(item: dict[str, Any]) -> dict[str, Any]:
     if item.get("type") == "command_execution":
         return {"command": item.get("command") or ""}
@@ -284,6 +305,7 @@ def invocation(context: InvocationContext) -> Invocation:
         model=context.model,
         effort=context.effort,
         unsafe=context.unsafe,
+        sandbox_args=context.sandbox_args,
     )
     return Invocation(
         argv=argv,

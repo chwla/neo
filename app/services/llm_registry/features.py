@@ -161,7 +161,8 @@ def feature_status(
         elif feature == "pictures" and row["state"] == "unavailable":
             _explain_pictures(row, provider, *chat)
         found.append(row)
-    found.append(_memory_row(service, seen, instead))
+    asked = next(row for row in found if row["feature"] == "chat")
+    found.append(_memory_row(service, seen, instead, asked))
     return found
 
 
@@ -278,10 +279,11 @@ def _row(
 
 
 def _memory_row(
-    service: LLMRegistryService, seen: dict, instead: dict[str, tuple[dict, dict]] | None = None
+    service: LLMRegistryService, seen: dict, instead: dict[str, tuple[dict, dict]] | None,
+    asked: dict[str, Any],
 ) -> dict[str, Any]:
-    """Saving memories from a conversation: only ever a model on this computer, unless an
-    extraction server is named in the settings."""
+    """Saving memories from a conversation: a model on this computer, or the extraction server
+    that is named in the settings."""
 
     from app.services.llm_registry.service import NATIVE_PROVIDER_ID
     from app.services.memory.native_extraction import native_extraction_model, with_chat_model
@@ -309,7 +311,13 @@ def _memory_row(
             "state": "ready", "why": "", "fix": "",
         }
     row = _row("memory", name, provider, model, seen)
-    if row["state"] == "unavailable":
+    if row["state"] == "unavailable" and asked["model"] and not asked["on_this_computer"]:
+        # The online model that was asked anyway (``memory.chat_model_extraction``).
+        row.update(
+            {key: asked[key] for key in ("model", "provider", "on_this_computer", "state")},
+            why="No model on this computer can do it, so the one you chat with does.", fix="",
+        )
+    elif row["state"] == "unavailable":
         row.update(
             state="limited",
             why=f"{row['why']} Neo still saves what you ask it to remember, and plain "

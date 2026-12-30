@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
 import { registerModal } from "./modalStack.js";
+import WorkspaceIcon from "./WorkspaceIcon.jsx";
 
 const EMPTY = {
   name: "",
@@ -143,9 +144,9 @@ export default function RulesProfiles({ onClose, backLabel, onBack }) {
         ) : null}
         <h2>Rules &amp; Profiles</h2>
       </div>
-      <button className="dialog-close" aria-label="Close rules" onClick={onClose}>×</button>
+      <button className="dialog-close" aria-label="Close rules" onClick={onClose}><WorkspaceIcon name="close" /></button>
     </div>
-    <p className="dialog-caption">Scoped guidance for Neo. Rules never grant permission or override safety.</p>
+    <p className="dialog-caption">What Neo should keep to in a project, repository or task. A rule cannot give Neo a permission it does not have.</p>
     <form className="coding-agent-form" onSubmit={save}>
       <h3>{editingId ? "Edit profile" : "Create profile"}</h3>
       <label>Name<input aria-label="Profile name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
@@ -162,7 +163,7 @@ export default function RulesProfiles({ onClose, backLabel, onBack }) {
     {error && <div className="neo-error">{error}</div>}
     {message && <div className="settings-status">{message}</div>}
     {preview && <section><h3>Resolve preview</h3>{preview.warnings?.map((warning, index) => <div className="neo-error" key={index}>{warning}</div>)}<pre>{JSON.stringify(preview.resolved_rules, null, 2)}</pre></section>}
-    <section><h3>Profiles</h3>{profiles.map((profile) => <div className="llm-route-row" key={profile.id}><strong>{profile.name}</strong><span>{profile.scope_type}{profile.scope_id ? ` · ${profile.scope_id}` : ""} · priority {profile.priority} · {profile.enabled ? "enabled" : "disabled"}</span><button type="button" onClick={() => edit(profile)}>Edit</button><button type="button" onClick={() => toggle(profile)}>{profile.enabled ? "Disable" : "Re-enable"}</button>{profile.scope_type === "repo" && <button type="button" onClick={() => importRepo(profile.scope_id)}>Import repo</button>}</div>)}</section>
-    <section><h3>Resolution logs</h3>{logs.slice(0, 20).map((log) => <div key={log.id}><strong>{log.context_type}</strong> · {log.applied_profiles.length} profiles · {log.warnings.length} warnings</div>)}</section>
+    <section><h3>Profiles</h3>{profiles.length ? null : <p>No profiles yet.</p>}{profiles.map((profile) => <div className="llm-route-row" key={profile.id}><strong>{profile.name}</strong><span>{profile.scope_type}{profile.scope_id ? ` · ${profile.scope_id}` : ""} · priority {profile.priority} · {profile.enabled ? "enabled" : "disabled"}</span><button type="button" onClick={() => edit(profile)}>Edit</button><button type="button" onClick={() => toggle(profile)}>{profile.enabled ? "Disable" : "Re-enable"}</button>{profile.scope_type === "repo" && <button type="button" onClick={() => importRepo(profile.scope_id)}>Import repo</button>}</div>)}</section>
+    <section><h3>When rules were used</h3>{logs.slice(0, 20).map((log) => <div key={log.id}><strong>{log.context_type}</strong> · {log.applied_profiles.length} profiles · {log.warnings.length} warnings</div>)}</section>
   </section></div>;
 }

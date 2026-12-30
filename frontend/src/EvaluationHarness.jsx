@@ -8,7 +8,7 @@ export default function EvaluationHarness() {
   const run = async (suite) => { try { const value = await api.runEval(suite.id); setDetail(value.report); setSelected(value.run); await refresh(); } catch (e) { setError(e.message); } };
   const baseline = async () => { if (!selected) return; await api.setEvalBaseline(selected.id, "stable"); setDetail(await api.evalReport(selected.id)); };
   return <div className="provider-runtime">
-    <div className="provider-runtime-header"><div><h2>Evaluation Harness</h2><p>Deterministic, offline fixture scoring for agents, research, memory, providers, context, and safety.</p></div></div>
+    <div className="provider-runtime-header"><div><p className="dialog-caption">Fixed checks of Neo itself. They run on this computer without a model and without the internet.</p></div></div>
     {error && <div className="neo-error">{error}</div>}
     <section><h3>Built-in and custom suites</h3><div className="provider-runtime-grid">{suites.map((suite) => <article className="provider-card" key={suite.id}><strong>{suite.name}</strong><p>{suite.description}</p><button onClick={() => run(suite)}>Run fixture suite</button></article>)}</div></section>
     <section><h3>Run history</h3>{runs.length === 0 ? <p>No evaluation runs yet.</p> : <div className="provider-table">{runs.map((run) => <button className="provider-row" key={run.id} onClick={async () => { setSelected(run); setDetail(await api.evalReport(run.id)); }}><span>{run.status}</span><span>Score {run.overall_score ?? "-"}</span><span>{run.hard_failure_count} hard failures</span></button>)}</div>}</section>

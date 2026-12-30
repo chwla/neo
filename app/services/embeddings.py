@@ -11,6 +11,7 @@ from app.core.config import Settings, get_settings
 from app.services.llm_registry.engines import engine_traits
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.usage import record_call, safe_error
+from app.services.provider_runtime.memory_budget import is_local_engine
 
 _LOG = logging.getLogger("neo.embeddings")
 
@@ -189,6 +190,8 @@ def memory_embedder(
     except Exception:  # noqa: BLE001 - no registry or no route: the memory settings decide
         raw = None
     if raw is None or not engine_traits(raw.provider_name).managed:
+        if not is_local_engine(settings.ollama_url):
+            return None  # an Ollama on another computer gets no memories; words find them too
         raw = OllamaEmbeddingProvider(
             model_name=settings.memory_embedding_model,
             base_url=settings.ollama_url,

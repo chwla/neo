@@ -35,7 +35,7 @@ from app.services import chat_events, chat_prefs
 from app.services.agent_core import events as agent_events
 from app.services.agent_core import store as agent_store
 from app.services.agent_core import worker as agent_worker
-from app.services.agent_core.types import EXTERNAL_EXECUTORS, Executor
+from app.services.agent_core.types import EXTERNAL_EXECUTORS, EngineChoice
 from app.services.chat import NeoChatService
 from app.services.disclosure.chat_rows import derived_metadata, joined_rows
 from app.services.disclosure.labels import Label, public, to_json
@@ -47,9 +47,11 @@ from app.services.llm import (
     get_llm_client,
 )
 from app.services.llm_registry.providers import ProviderConfigurationError
-from app.services.memory import copies
+from app.services.memory import choices, copies
+from app.services.memory.coding_app_extraction import would_need_a_yes
 from app.services.memory.contracts import DetachMemorySourceCommand, TargetRevision
-from app.services.memory.factory import build_memory_runtime
+from app.services.memory.factory import build_memory_runtime, sensitive_reader
+from app.services.memory.policy import turn_may_contain_memory
 from app.services.memory_chat import answer_preferences, build_chat_memory_runtime
 from app.services.profile_accounts import database_identity_for_profile, profile_database
 from app.services.provider_runtime import streaming
@@ -359,7 +361,7 @@ class ChatSendRequest(BaseModel):
     #: Which engine runs this agent turn. A Literal rather than a free string so
     #: an unknown name is a 422 at the edge instead of a session that reaches the
     #: worker and finds no runner. Absent means "whatever the chat is set to".
-    executor: Executor | None = None
+    executor: EngineChoice | None = None
     #: A named handoff chain to run as this one turn, e.g. "plan_build". Absent
     #: runs the single executor above.
     handoff: str | None = Field(default=None, max_length=40)
@@ -422,7 +424,7 @@ class ChatUpdateRequest(BaseModel):
     #: everything off.
     skill_overrides: dict[str, bool] | None = None
     effort: Literal["low", "high"] | None = None
-    executor: Executor | None = None
+    executor: EngineChoice | None = None
     #: The whole map, replaced wholesale. The composer patches one engine's
     #: entry by sending the map it already has with that key changed, which
     #: keeps this endpoint free of merge semantics that only one caller needs.
@@ -674,6 +676,21 @@ def _stream_cursor(store: AppStore, chat_id: int, active: dict[str, object] | No
     return chat_events.latest_seq(chat_id)
 
 
+def _tidying_settings():
+    """The settings for taking a deleted or changed message out of memory.
+
+    That happens while the person has memory turned off, too: what came from a chat goes with it.
+    """
+
+    with choices.managed_by_owner():
+        return get_settings()
+
+
+def _tidying_runtime(profile: dict):
+    with choices.managed_by_owner():
+        return build_memory_runtime(profile)
+
+
 def _detach_sources_for_message(runtime, db, message_id: int, *, reason: str) -> list[dict]:
     rows = db.execute(
         select(MemorySource, MemoryRecord.revision)
@@ -872,6 +889,7 @@ def _generation_service(
     memory_incognito: bool,
     image_ids: list[str] | None = None,
     effort: str = "low",
+    asked: str | None = None,
 ) -> NeoChatService:
     rule_result = RuleResolver().resolve(
         RuleResolveRequest(
@@ -892,6 +910,7 @@ def _generation_service(
         image_ids=image_ids,
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=effort,
+        asked=asked or route_name,
     )
 
 
@@ -907,7 +926,10 @@ def _chat_service(
     active_project_id: str | None = None,
     image_ids: list[str] | None = None,
     effort: str = "low",
+    asked: str,
 ) -> NeoChatService:
+    """``asked``: the route whose model sees the message, or the coding app that does."""
+
     runtime = None
     mutation_runtime = None
     settings = get_settings()
@@ -921,7 +943,7 @@ def _chat_service(
     if memory_active and profile is not None:
         profile_id = str(profile["id"])
         is_guest = bool(profile.get("is_guest"))
-        mutation_runtime = build_memory_runtime(profile)
+        mutation_runtime = build_memory_runtime(profile, asked=asked)
         runtime = build_chat_memory_runtime(
             db,
             owner_id=str(profile["owner_id"]),
@@ -932,8 +954,9 @@ def _chat_service(
             memory_enabled=True,
             incognito=False,
             active_project_id=active_project_id,
+            reveal=sensitive_reader(profile),
         )
-    return NeoChatService(
+    service = NeoChatService(
         db,
         ollama=ollama,
         rule_result=rule_result,
@@ -949,6 +972,8 @@ def _chat_service(
         ),
         effort=effort,
     )
+    service.asked = asked
+    return service
 
 
 def _lease_cutoff(now: datetime | None = None) -> datetime:
@@ -1164,6 +1189,7 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
             if generation is None:
                 return
             llm_id = generation.llm_id
+            workflow_step = str(generation.client_request_id or "").startswith("workflow-")
             prompt = _asked(generation)
             # A password typed earlier in this chat stays out of what this turn stores,
             # even where the reply repeats it without saying what it is.
@@ -1205,6 +1231,10 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 memory_enabled=bool(generation_options.get("memory_enabled", True)),
                 memory_incognito=bool(generation_options.get("memory_incognito", False)),
             )
+            # A step of a workflow has a kind of its own, and it is not for this one to change.
+            service.can_use_apps = not workflow_step
+            if generation_options.get("offline"):
+                service.stay_offline()
             # A new answer preference changes the prompt that was read ahead below.
             service.after_memory_change = prepare_next
             partial_response = ""
@@ -1247,6 +1277,18 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                 elif event["type"] == "status":
                     values["status_detail"] = str(event.get("content") or "")[:120] or None
                     emitter.event(agent_events.STATUS, {"content": event.get("content") or ""})
+                elif event["type"] == "apps":
+                    anchor_id = _hand_to_agent(db, chat, prompt)
+                    values.update({
+                        "status": "completed", "status_detail": "Completed", "reply": "",
+                        "partial_response": "", "assistant_message_id": anchor_id,
+                        "response_kind": "agent_run", "completed_at": datetime.now(UTC),
+                    })
+                    emitter.event(agent_events.RUN_COMPLETED, {
+                        "message_id": anchor_id, "reply": "", "response_kind": "agent_run",
+                        # Not the end for the person, only for this reply.
+                        "goes_on": True,
+                    })
                 elif event["type"] == "done":
                     reply = str(event.get("reply") or partial_response)
                     values.update(
@@ -1283,6 +1325,8 @@ def _run_chat_generation(profile: dict, generation_id: str) -> None:
                     emitter.event(
                         agent_events.RUN_COMPLETED,
                         {
+                            # A step of a workflow, which says itself when it is finished.
+                            "workflow": workflow_step,
                             "message_id": event.get("message_id"),
                             "reply": reply,
                             "thinking": str(event.get("thinking") or thinking) or None,
@@ -1598,16 +1642,13 @@ def _pump_turn_queue(profile: dict) -> None:
 
 
 def _recover_generation(
-    request: Request,
+    profile: dict | None,
     store: AppStore,
     generation: ChatGeneration,
 ) -> None:
     """Schedule queued work or work whose lease has verifiably expired."""
 
-    if generation.status not in {"queued", "running"}:
-        return
-    profile = session_for(request)
-    if profile is None:
+    if generation.status not in {"queued", "running"} or profile is None:
         return
     if generation.status == "queued":
         # Through admission, not around it. This runs on every poll of a waiting
@@ -1664,14 +1705,14 @@ def _refuse_if_busy(store: AppStore, chat_id: int) -> None:
 
 
 def _start_chat_generation(
-    request: Request,
+    profile: dict | None,
     store: AppStore,
     chat_id: int,
     payload: ChatSendRequest,
     *,
     user_message_id: int | None = None,
+    offline: bool = False,
 ) -> ChatGeneration:
-    profile = session_for(request)
     if profile is None:
         raise HTTPException(status_code=401, detail="Choose a profile to continue.")
     chat = _get_required_chat(store, chat_id)
@@ -1688,7 +1729,7 @@ def _start_chat_generation(
         existing = _generation_for_client_request(store, payload.client_request_id)
         if existing is not None:
             _require_matching_claim(existing, chat.id, cleaned_prompt, payload.client_request_id)
-            _recover_generation(request, store, existing)
+            _recover_generation(profile, store, existing)
             return existing
     # Everything from here is one decision: this chat is free, so claim it.
     # Held across the commit so a second submission cannot read "free" from
@@ -1738,6 +1779,7 @@ def _start_chat_generation(
                     "memory_incognito": payload.memory_incognito,
                     "image_ids": payload.image_ids,
                     "effort": payload.effort or chat.effort,
+                    **({"offline": True} if offline else {}),
                 }
             ),
             worker_id=None,
@@ -1758,7 +1800,7 @@ def _start_chat_generation(
                     _require_matching_claim(
                         existing, chat.id, cleaned_prompt, payload.client_request_id
                     )
-                    _recover_generation(request, store, existing)
+                    _recover_generation(profile, store, existing)
                     return existing
             raise
         store.db.refresh(generation)
@@ -2302,6 +2344,7 @@ def send_chat_message(
         image_ids=request.image_ids,
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=request.effort or chat.effort,
+        asked=route_name,
     )
     with copies.during(request.prompt, *_said_before(store.db, chat_id)):
         try:
@@ -2359,7 +2402,7 @@ def start_chat_generation(
     # does not, including the CLI and older clients.
     if payload.mode == "agent":
         return _start_agent_turn(store, chat, payload)
-    generation = _start_chat_generation(request, store, chat_id, payload)
+    generation = _start_chat_generation(session_for(request), store, chat_id, payload)
     return ChatGenerationStartResponse(generation=_generation_read(generation))
 
 
@@ -2397,6 +2440,7 @@ def _refuse_unusable_executor(chat: Chat, payload: ChatSendRequest) -> None:
             payload.executor or chat.executor or "neo",
             handoff=payload.handoff,
             repo_id=payload.repo_id if payload.repo_id is not None else chat.repo_id,
+            mode=payload.agent_mode or chat.agent_mode or "normal",
         )
     except ExternalAgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2406,12 +2450,70 @@ def _refuse_unusable_executor(chat: Chat, payload: ChatSendRequest) -> None:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+TOO_LONG_FOR_A_TASK = (
+    "This is too long for a task (at most 20,000 characters, attached files included). "
+    "Say what is to be done in fewer words, or keep the text in a file and name it."
+)
+
+
+def _hand_to_agent(db, chat: Chat, prompt: str) -> int:
+    """Let the agent take over a message of an ordinary chat, which it can carry out.
+
+    Its place in the conversation and its session are written here; it starts when this
+    reply has let go of its slot, through the queue like every turn that waits.
+    """
+
+    from app.services.agent_core.service import MAX_OBJECTIVE, AgentCoreService
+    from app.services.external_agents import auto
+
+    if len(prompt) > MAX_OBJECTIVE:  # before a place is kept for a task that cannot start
+        raise ValueError(TOO_LONG_FOR_A_TASK)
+    anchor = ChatMessage(
+        chat_id=chat.id, role="assistant", content="", response_kind="agent_run"
+    )
+    db.add(anchor)
+    db.commit()
+    mode, executor, handoff = chat.agent_mode or "normal", chat.executor or auto.NEO, None
+    if executor == "auto":
+        executor = auto.first(mode=mode, chat_id=chat.id, repo_id=chat.repo_id, apps=True)
+        handoff = {"auto": True, "apps": True} if executor != auto.NEO else None
+    session = AgentCoreService().create(
+        _agent_request(chat, prompt, anchor.id, executor=executor, handoff=handoff), start=False
+    )
+    anchor.metadata_json = json.dumps({"agent_session_id": session.id}, sort_keys=True)
+    db.commit()
+    return anchor.id
+
+
+def _agent_request(chat: Chat, prompt: str, anchor_id: int, **more):
+    from app.services.agent_core.service import SessionCreate
+
+    return SessionCreate(
+        objective=prompt,
+        mode=chat.agent_mode or "normal",
+        repo_id=chat.repo_id,
+        agent_definition_id=chat.agent_definition_id,
+        disabled_tools=chat.disabled_tools or [],
+        # Resolved here and carried on the session rather than read
+        # again later, so every engine sees one answer and a toggle
+        # flipped mid-run changes the next turn, not this one.
+        skills=skills_resolver.effective_skills(chat.skill_overrides or {}),
+        external_models=chat.external_models or {},
+        external_efforts=chat.external_efforts or {},
+        chat_id=chat.id,
+        anchor_message_id=anchor_id,
+        **more,
+    )
+
+
 def _start_agent_turn(
     store: AppStore,
     chat: Chat,
     payload: ChatSendRequest,
+    *,
+    apps: bool = False,
 ) -> ChatGenerationStartResponse:
-    """Run the agent as a turn of this chat.
+    """Run the agent as a turn of this chat. ``apps``: the task is in the person's apps.
 
     The user's prompt is persisted the same way any message is, then an empty
     assistant row is written to hold the turn's place while the run works. That
@@ -2422,12 +2524,14 @@ def _start_agent_turn(
 
     from app.services.agent_core import store as agent_store
     from app.services.agent_core.service import (
+        MAX_OBJECTIVE,
         AgentCoreService,
         AgentCoreValidationError,
-        SessionCreate,
     )
 
     cleaned_prompt = payload.prompt.strip()
+    if len(cleaned_prompt) > MAX_OBJECTIVE:
+        raise HTTPException(status_code=400, detail=TOO_LONG_FOR_A_TASK)
     if payload.client_request_id:
         # Checked before anything is written: a retried submit must not add a
         # second pair of rows to the transcript for one send.
@@ -2445,7 +2549,7 @@ def _start_agent_turn(
     _refuse_unusable_executor(chat, payload)
 
     _apply_agent_settings(store, chat, payload)
-    store.add_chat_message(
+    asked = store.add_chat_message(
         chat.id,
         "user",
         cleaned_prompt,
@@ -2457,7 +2561,15 @@ def _start_agent_turn(
 
     executor = payload.executor or chat.executor or "neo"
     handoff = {"preset": payload.handoff} if payload.handoff else None
-    if handoff:
+    if executor == "auto" and not handoff:
+        from app.services.external_agents import auto
+
+        executor = auto.first(
+            mode=chat.agent_mode or "normal", chat_id=chat.id, repo_id=chat.repo_id, apps=apps
+        )
+        if executor != auto.NEO:
+            handoff = {"auto": True, "apps": apps}
+    elif handoff:
         # A chain names its own executors per step, so the chat's single-executor
         # setting does not decide anything here. Recorded as the first step's
         # engine purely so the session row is never a lie about who ran.
@@ -2485,22 +2597,8 @@ def _start_agent_turn(
                     admitted = False
                     queue_reason = "external_cap"
             session = AgentCoreService().create(
-                SessionCreate(
-                    objective=cleaned_prompt,
-                    mode=chat.agent_mode or "normal",
-                    repo_id=chat.repo_id,
-                    agent_definition_id=chat.agent_definition_id,
-                    disabled_tools=chat.disabled_tools or [],
-                    # Resolved here and carried on the session rather than read
-                    # again later, so every engine sees one answer and a toggle
-                    # flipped mid-run changes the next turn, not this one.
-                    skills=skills_resolver.effective_skills(chat.skill_overrides or {}),
-                    executor=executor,
-                    external_models=chat.external_models or {},
-                    external_efforts=chat.external_efforts or {},
-                    handoff=handoff,
-                    chat_id=chat.id,
-                    anchor_message_id=anchor.id,
+                _agent_request(
+                    chat, cleaned_prompt, anchor.id, executor=executor, handoff=handoff,
                     client_request_id=payload.client_request_id,
                 ),
                 start=admitted,
@@ -2533,10 +2631,50 @@ def _start_agent_turn(
 
     anchor.metadata_json = json.dumps({"agent_session_id": session.id}, sort_keys=True)
     store.db.commit()
+    _remember_from_task(
+        store.db, chat, payload, cleaned_prompt, asked.id, anchor.id, executor
+    )
     return ChatGenerationStartResponse(
         agent_session_id=session.id,
         anchor_message_id=anchor.id,
     )
+
+
+def _remember_from_task(
+    db,
+    chat: Chat,
+    payload: ChatSendRequest,
+    prompt: str,
+    message_id: int,
+    anchor_id: int,
+    engine: str,
+) -> None:
+    """Save what the person said about themselves in a task, whichever engine does the task.
+
+    From their own words only, and never at the cost of the task itself.
+    """
+
+    try:
+        if payload.memory_enabled and not payload.memory_incognito and choices.on():
+            if turn_may_contain_memory(prompt) and would_need_a_yes(engine):
+                agent_store.note_on_anchor(anchor_id, "memory_plan", "ask")
+        _generation_service(
+            db,
+            chat,
+            payload.llm_id,
+            memory_enabled=payload.memory_enabled,
+            memory_incognito=payload.memory_incognito,
+            asked="agent" if engine == "neo" else engine,
+        )._extract_after_response(
+            prompt,
+            chat_id=chat.id,
+            message_id=message_id,
+            assistant_message_id=anchor_id,
+            history=[],
+            transport="sync",
+        )
+    except Exception:  # noqa: BLE001
+        _CHAT_LOG.exception("memory_after_task_failed chat_id=%s", chat.id)
 
 
 #: How long a chat tail waits for new events before closing. The browser
@@ -2684,7 +2822,9 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
 
 
 @router.get("/chats/{chat_id}/messages/{message_id}/memory")
-def message_memory(chat_id: int, message_id: int, store: StoreDependency) -> dict[str, str]:
+def message_memory(
+    chat_id: int, message_id: int, store: StoreDependency
+) -> dict[str, str | list[str]]:
     """How looking for memories after a reply ended, or that it has not yet."""
 
     message = store.db.get(ChatMessage, message_id)
@@ -2692,7 +2832,9 @@ def message_memory(chat_id: int, message_id: int, store: StoreDependency) -> dic
         raise HTTPException(status_code=404, detail="Message not found")
     state = _json_object(message.metadata_json).get("memory_extraction")
     found = state if isinstance(state, dict) else {}
-    return {key: str(found[key]) for key in ("status", "notice") if found.get(key)}
+    said = {key: str(found[key]) for key in ("status", "notice") if found.get(key)}
+    asks = found.get("asks")
+    return said | ({"asks": [str(one) for one in asks]} if isinstance(asks, list) else {})
 
 
 @router.get("/chats/{chat_id}/generations/active", response_model=ChatGenerationRead | None)
@@ -2709,7 +2851,7 @@ def active_chat_generation(
         .order_by(ChatGeneration.created_at.desc())
     )
     if generation is not None:
-        _recover_generation(request, store, generation)
+        _recover_generation(session_for(request), store, generation)
         store.db.refresh(generation)
     return _generation_read(generation) if generation is not None else None
 
@@ -2726,7 +2868,7 @@ def get_chat_generation(
     generation = store.db.get(ChatGeneration, generation_id)
     if generation is None or generation.chat_id != chat_id:
         raise HTTPException(status_code=404, detail="Chat generation not found")
-    _recover_generation(request, store, generation)
+    _recover_generation(session_for(request), store, generation)
     store.db.refresh(generation)
     return _generation_read(generation)
 
@@ -2751,6 +2893,14 @@ def cancel_chat_generation(
     generation = store.db.get(ChatGeneration, generation_id)
     if generation is None or generation.chat_id != chat_id:
         raise HTTPException(status_code=404, detail="Chat generation not found")
+    _stop_generation(session_for(request), store, generation)
+    return _generation_read(generation)
+
+
+def _stop_generation(profile: dict | None, store: AppStore, generation: ChatGeneration) -> None:
+    """Stop a reply that is queued or being written, and give its place to the next."""
+
+    chat_id, generation_id = generation.chat_id, generation.id
     if generation.status in {"queued", "running"}:
         generation.status = "cancelled"
         generation.status_detail = "Stopped"
@@ -2786,13 +2936,11 @@ def cancel_chat_generation(
         # start now rather than when something else happens to pump. A cancelled
         # *queued* turn never had a worker, so its own `finally` will never run --
         # this is the only prompt drain it gets.
-        profile = session_for(request)
         if profile is not None:
             try:
                 _pump_turn_queue(profile)
             except Exception:
                 _GENERATION_LOG.exception("Draining the turn queue failed after a cancel")
-    return _generation_read(generation)
 
 
 @router.post("/chats/{chat_id}/messages/stream")
@@ -2822,6 +2970,7 @@ def stream_chat_message(
         image_ids=request.image_ids,
         active_project_id=str(chat.project_id) if chat.project_id is not None else None,
         effort=request.effort or chat.effort,
+        asked=route_name,
     )
 
     said_before = _said_before(store.db, chat_id)
@@ -2872,7 +3021,7 @@ def update_chat_message(
     cleaned = request.content.strip()
     if not cleaned:
         raise HTTPException(status_code=422, detail="Message content is required")
-    settings = get_settings()
+    settings = _tidying_settings()
     profile = session_for(http_request)
     use_memory = (
         profile is not None
@@ -2885,7 +3034,7 @@ def update_chat_message(
     # the profile's memory migration on its own connection with BEGIN IMMEDIATE;
     # done after the supersede UPDATE below, that waited on the write lock this
     # very request already held, and failed after the full busy timeout.
-    runtime = build_memory_runtime(profile) if use_memory else None
+    runtime = _tidying_runtime(profile) if use_memory else None
     try:
         _supersede_generations_for_messages(store.db, chat_id, [message_id])
         if runtime is not None:
@@ -2933,7 +3082,7 @@ def rerun_edited_chat_message(
             )
         )
         if existing_generation is not None:
-            _recover_generation(request, store, existing_generation)
+            _recover_generation(session_for(request), store, existing_generation)
             return ChatGenerationStartResponse(generation=_generation_read(existing_generation))
     message = store.db.get(ChatMessage, message_id)
     if message is None or message.chat_id != chat_id:
@@ -2953,7 +3102,7 @@ def rerun_edited_chat_message(
     )
     affected_message_ids = [message_id, *(item.id for item in messages_after)]
     _supersede_generations_for_messages(store.db, chat_id, affected_message_ids)
-    settings = get_settings()
+    settings = _tidying_settings()
     profile = session_for(request)
     memory_active = bool(
         profile is not None
@@ -2963,7 +3112,7 @@ def rerun_edited_chat_message(
         and not payload.memory_incognito
     )
     if memory_active:
-        runtime = build_memory_runtime(profile)
+        runtime = _tidying_runtime(profile)
         for later_message in messages_after:
             if later_message.role == "user":
                 _detach_sources_for_message(runtime, store.db, later_message.id, reason="deletion")
@@ -2976,7 +3125,7 @@ def rerun_edited_chat_message(
         )
     )
     generation = _start_chat_generation(
-        request,
+        session_for(request),
         store,
         chat_id,
         payload,
@@ -3306,7 +3455,7 @@ def delete_chat(
     memory_incognito: bool = False,
 ) -> Response:
     _get_required_chat(store, chat_id)
-    settings = get_settings()
+    settings = _tidying_settings()
     profile = session_for(request)
     if (
         profile is not None
@@ -3321,7 +3470,7 @@ def delete_chat(
             message for message in store.list_chat_messages(chat_id) if message.role == "user"
         ]
         if user_messages:
-            runtime = build_memory_runtime(profile)
+            runtime = _tidying_runtime(profile)
             for message in user_messages:
                 _detach_sources_for_message(runtime, store.db, message.id, reason="deletion")
     store.delete_chat(chat_id)

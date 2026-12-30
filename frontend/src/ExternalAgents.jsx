@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 
 import { api } from "./api.js";
 import ExternalAgentSetup from "./ExternalAgentSetup.jsx";
+import Icon from "./WorkspaceIcon.jsx";
+import "./externalAgents.css";
 
 /**
- * Settings > Engines: signing in to the coding CLIs that run agent turns.
+ * Settings > Coding apps: signing in to the coding CLIs that run agent turns.
  *
  * This is where an external engine is connected, and the only place. The
- * composer's Engine picker offers a CLI once it is genuinely usable and says
+ * composer's Done by picker offers a CLI once it is genuinely usable and says
  * nothing about one that is not -- an engine you have not signed in to is not a
  * choice you are declining to make, it is a task, and a task does not belong in
  * a dropdown next to three settings that take effect immediately.
@@ -15,7 +17,8 @@ import ExternalAgentSetup from "./ExternalAgentSetup.jsx";
  * So the picker got shorter and this got written. Everything that used to
  * happen behind the pick happens here in the open: what is installed, what is
  * signed in, what is merely switched off, and one button per row for whichever
- * of those is standing in the way.
+ * of those is standing in the way. Only one of them is the main button: the first
+ * app that needs something, and none once an app is ready.
  *
  * The states come from `/external-agents/setup`, which probes regardless of the
  * profile switch. That matters: the listing the composer reads reports a
@@ -63,9 +66,9 @@ export function engineState(row, enabled) {
 const STATE_LABEL = {
   not_installed: "Not installed",
   signed_out: "Not signed in",
-  off: "Signed in · switched off",
-  unvalidated: "Needs a safety check",
-  connected: "Connected",
+  off: "Signed in, switched off",
+  unvalidated: "Not checked yet",
+  connected: "Ready",
 };
 
 /** The button that resolves each state, or "" where there is nothing to press. */
@@ -76,6 +79,26 @@ const STATE_ACTION = {
   unvalidated: "Run the check",
   connected: "",
 };
+
+/** The one app whose button leads: the nearest to being usable, and none once one is. */
+export function leadingApp(rows, enabled) {
+  const states = rows.map((row) => engineState(row, enabled));
+  if (states.includes("connected")) return "";
+  const first = ["unvalidated", "off", "signed_out"].map((state) => states.indexOf(state)).find((index) => index >= 0);
+  return first === undefined ? "" : rows[first].id;
+}
+
+/** What each state means for the person, in a sentence or two. */
+function about(row, state) {
+  if (state === "not_installed") return "Neo could not find it on this computer, and cannot install it for you. The maker's own command is:";
+  if (state === "signed_out") return `It is on this computer, but nobody is signed in. Neo can start ${row.name}'s own sign-in for you.`;
+  if (state === "off") return "It is ready, but no chat offers it until coding apps are allowed.";
+  if (state === "unvalidated") {
+    return `Neo has not tried ${row.name} on this computer yet. The check runs it once, in a throwaway folder, `
+      + "with a fixed instruction. Neo does not use it before it has passed.";
+  }
+  return `Signed in${row.auth === "subscription" ? " on your subscription" : ""}. You can pick it in a chat.`;
+}
 
 export default function ExternalAgents({ onChanged }) {
   const [data, setData] = useState(null);
@@ -151,7 +174,7 @@ export default function ExternalAgents({ onChanged }) {
     try {
       const result = await api.connectExternalAgent(row.id);
       if (result.state === "ready") {
-        await settled(`${row.name} is connected. It is now offered in the engine picker.`);
+        await settled(`${row.name} is ready. You can pick it under Done by in the message box.`);
         return;
       }
       if (result.state === "error") {
@@ -176,8 +199,8 @@ export default function ExternalAgents({ onChanged }) {
       await api.setExternalAgentsEnabled(next);
       await settled(
         next
-          ? "External engines are on for this profile."
-          : "External engines are off. They no longer appear in the engine picker.",
+          ? "Coding apps are on for this profile."
+          : "Coding apps are off. No chat offers them.",
       );
     } catch (toggleError) {
       setError(toggleError.message);
@@ -189,25 +212,26 @@ export default function ExternalAgents({ onChanged }) {
   const enabled = Boolean(data?.enabled);
   const executors = data?.executors || [];
 
+  const leading = leadingApp(executors, enabled);
+
   // A section of the Settings window, which supplies the frame and the way out.
   // The sign-in dialog below still opens on top of it as a dialog of its own.
   return (
-    <div className="engines-dialog engines-panel">
-      <p className="dialog-caption">
-        These CLIs run agent turns on your own subscription, in the folder
-        attached to the chat. Sign in here and the engine is offered in the composer&apos;s
-        Engine picker; until then only Neo&apos;s own engine is.
+    <div className="ca">
+      <p className="ca-lead">
+        Apps such as Claude Code and Codex can do tasks for you. They work in the folder chosen
+        for the chat, on your own subscription. Once one is ready, you can pick it under Done by
+        in the message box.
       </p>
 
       <div className="chat-tools-row">
         <div className="chat-tools-row-info">
           <div className="chat-tools-row-title">
-            <strong>Allow external engines</strong>
+            <strong>Allow coding apps</strong>
           </div>
           <p>
-            Off, Neo starts no external CLI and none is offered in any chat. Turning it off
-            does not sign you out of the CLIs themselves. Turn it back on and whatever was
-            signed in still is.
+            Off, Neo starts none of them and no chat offers one. You stay signed in to the
+            apps themselves, so they are ready when you turn it back on.
           </p>
         </div>
         <label className="chat-tools-toggle">
@@ -218,98 +242,54 @@ export default function ExternalAgents({ onChanged }) {
             checked={enabled}
             disabled={loading || Boolean(busy)}
             onChange={(event) => toggle(event.target.checked)}
-            aria-label="Allow external engines"
+            aria-label="Allow coding apps"
           />
         </label>
       </div>
 
-      <div className="engine-rows">
-        {loading && !data ? <p className="engine-connect-muted">Checking…</p> : null}
+      {note && <p className="ca-said" role="status">{note}</p>}
+      {error && <div className="neo-error" role="alert">{error}</div>}
+      {loading && !data ? <p className="ca-said" role="status">Checking which ones are on this computer</p> : null}
+
+      <ul className="ca-list">
         {executors.map((row) => {
           const state = engineState(row, enabled);
           const action = STATE_ACTION[state];
+          // What it reports about itself, or exactly why it was not found.
+          const detail = row.version ? `Version ${row.version.match(/\d[\w.-]*/)?.[0] || row.version}` : row.reason;
           return (
-            <div className="engine-row" key={row.id}>
-              <div className="engine-row-head">
+            <li key={row.id}>
+              <div className="ca-main">
                 <strong>{row.name}</strong>
-                <span className={`engine-state engine-state-${state}`}>{STATE_LABEL[state]}</span>
+                <span className={`ca-state ${state}`}>{STATE_LABEL[state]}</span>
+                <p>{about(row, state)}</p>
+                {state === "not_installed" && INSTALL[row.id] ? <code>{INSTALL[row.id]}</code> : null}
+                {state === "signed_out" && row.command ? <p>Or run <code>{row.command}</code> yourself.</p> : null}
+                {row.notes?.length ? (
+                  <details>
+                    <summary><Icon name="next" />Runs under {row.name}&apos;s own permissions</summary>
+                    <ul>{row.notes.map((engineNote) => <li key={engineNote}>{engineNote}</li>)}</ul>
+                  </details>
+                ) : null}
+                {detail ? <small>{detail}</small> : null}
               </div>
-              {row.version ? <p className="engine-row-version">{row.version}</p> : null}
-
-              {state === "not_installed" ? (
-                <>
-                  <p className="engine-connect-muted">
-                    {row.reason || "Neo could not find the CLI on this computer."} Neo runs the
-                    copy installed on this machine, and cannot install one for you.
-                  </p>
-                  {INSTALL[row.id] ? <p className="engine-connect-url">{INSTALL[row.id]}</p> : null}
-                </>
-              ) : null}
-
-              {state === "signed_out" ? (
-                <p className="engine-connect-muted">
-                  Installed, but not signed in. Neo can start {row.name}&apos;s own sign-in for
-                  you{row.command ? <>, or run <code>{row.command}</code> yourself</> : null}.
-                </p>
-              ) : null}
-
-              {state === "off" ? (
-                <p className="engine-connect-muted">
-                  Installed and signed in. It is not offered in any chat until external engines
-                  are allowed for this profile.
-                </p>
-              ) : null}
-
-              {state === "unvalidated" ? (
-                <p className="engine-connect-muted">
-                  Signed in and allowed, but Neo has not checked {row.name} on this computer
-                  yet. The check runs it once on a throwaway folder with a fixed instruction
-                  and confirms it works the way Neo expects. Until it passes, runs are
-                  refused rather than attempted.
-                </p>
-              ) : null}
-
-              {state === "connected" ? (
-                <p className="engine-connect-muted">
-                  Signed in{row.auth === "subscription" ? " on your subscription" : ""} and
-                  offered in the engine picker.
-                </p>
-              ) : null}
-
-              {row.notes?.length ? (
-                <details className="agent-executor-note">
-                  <summary>Runs under {row.name}&apos;s own permissions</summary>
-                  <span className="agent-executor-note-list">
-                    {row.notes.map((engineNote) => (
-                      <span key={engineNote}>{engineNote}</span>
-                    ))}
-                  </span>
-                </details>
-              ) : null}
-
               {action ? (
                 <button
                   type="button"
-                  className="engine-button primary"
+                  className={`neo-button${row.id === leading ? " primary" : ""}`}
+                  aria-label={`${action}: ${row.name}`}
                   onClick={() => (state === "unvalidated" ? validate(row) : connect(row))}
                   disabled={Boolean(busy) || loading}
                 >
-                  {busy === row.id ? "Working…" : action}
+                  {busy === row.id ? "Working" : action}
                 </button>
               ) : null}
-            </div>
+            </li>
           );
         })}
-      </div>
+      </ul>
 
-      <div className="engine-rows-footer">
-        {data?.trust_boundary?.summary ? (
-          <p className="engine-connect-note">{data.trust_boundary.summary}</p>
-        ) : null}
-      </div>
-
-      {note && <div className="settings-status">{note}</div>}
-      {error && <div className="neo-error">{error}</div>}
+      {data?.trust_boundary?.summary ? <p className="ca-foot">{data.trust_boundary.summary}</p> : null}
 
       {setup && (
         <ExternalAgentSetup
@@ -317,7 +297,7 @@ export default function ExternalAgents({ onChanged }) {
           name={setup.name}
           initial={setup.result}
           onClose={() => setSetup(null)}
-          onConnected={() => settled(`${setup.name} is connected.`)}
+          onConnected={() => settled(`${setup.name} is signed in.`)}
         />
       )}
     </div>

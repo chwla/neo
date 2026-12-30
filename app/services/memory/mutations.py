@@ -6,7 +6,9 @@ import hashlib
 import json
 import random
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import sleep
@@ -72,11 +74,11 @@ from app.services.memory.crypto import (
     TombstoneHMACProvider,
     build_associated_data,
 )
+from app.services.memory.leftovers import NO_WORDS, earlier_versions, remove_words
 from app.services.memory.normalization import (
     MemoryNormalizationError,
     NormalizedCandidate,
     NormalizedRecordValue,
-    canonical_json_bytes,
     normalize_candidate,
     normalize_record_value,
     normalize_source,
@@ -255,6 +257,26 @@ def _decode_replay_envelope(value: str | None) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         return None
     return decoded if isinstance(decoded, dict) else None
+
+
+
+_WithIt = Callable[[Session, MemoryCommandResult], None]
+_WITH_IT: ContextVar[_WithIt | None] = ContextVar("memory_with_it", default=None)
+
+
+@contextmanager
+def together_with(write: _WithIt) -> Iterator[None]:
+    """What ``write`` adds is kept with the memory in one piece, or neither is.
+
+    Whether a memory may leave this computer stands beside it. Kept a moment later, a reply that
+    is being written elsewhere could already have taken the memory along.
+    """
+
+    before = _WITH_IT.set(write)
+    try:
+        yield
+    finally:
+        _WITH_IT.reset(before)
 
 
 class MemoryMutationService:
@@ -530,10 +552,12 @@ class MemoryMutationService:
     def list_active_records(
         self,
         *,
-        limit: int = 200,
+        limit: int | None = None,
         include_archived: bool = False,
     ) -> tuple[CanonicalMemorySnapshot, ...]:
-        if not 1 <= limit <= 1_000:
+        """Every active memory; ``limit`` only for somebody who needs no more than some of them."""
+
+        if limit is not None and not 1 <= limit <= 1_000:
             raise ValueError("record_limit_out_of_range")
         with self._sessions() as session:
             MemoryRepository(
@@ -1063,6 +1087,7 @@ class MemoryMutationService:
             revision=item.revision,
             usage_count=item.usage_count,
             pinned=item.pinned,
+            expires_at=self._aware(item.expires_at) if item.expires_at else None,
             metadata=dict(item.metadata_json or {}),
             value_schema_version=item.value_schema_version,
         )
@@ -1288,18 +1313,6 @@ class MemoryMutationService:
                     candidate_id,
                     decision.candidate,
                 )
-        if isinstance(command, ForgetMemoryCommand):
-            record = state.record(str(command.target.memory_id))
-            if record is not None and record.sensitivity == Sensitivity.NORMAL.value:
-                material[f"forget:{record.id}"] = self._encrypted_record_value(
-                    record.id,
-                    record.memory_type,
-                    record.domain_key,
-                    record.slot_key,
-                    canonical_json_bytes(record.canonical_value),
-                    (record.display_text or "").encode(),
-                    purpose="forgotten_payload",
-                )
         if (
             context.normalized_update
             and context.normalized_update.sensitivity is Sensitivity.SENSITIVE
@@ -1422,6 +1435,8 @@ class MemoryMutationService:
             operation.committed_at = prepared.context.now
             session.flush()
             self._inject("operation_completion")
+            if with_it := _WITH_IT.get():
+                with_it(session, committed_result)
             session.commit()
             return committed_result
         except Exception:
@@ -1504,6 +1519,8 @@ class MemoryMutationService:
                     plan.operation_id,
                     prepared.context.now,
                     prepared.crypto_material,
+                    pinned=spec.pinned,
+                    expires_at=spec.expires_at,
                 )
             )
         if plan.records_to_create:
@@ -1573,7 +1590,18 @@ class MemoryMutationService:
             session.flush()
             self._inject("tombstone_creation")
 
+        if isinstance(command, ForgetMemoryCommand):
+            targets = [state.record(memory_id) for memory_id in plan.affected_memory_ids]
+            remove_words(
+                session,
+                self.owner_id,
+                plan.affected_memory_ids,
+                said=[target.display_text for target in targets if target],
+                but=plan.operation_id,
+            )
         for spec in plan.records_to_delete:
+            for earlier in earlier_versions(session, self.owner_id, (spec.id,)):
+                self._erase_record(session, earlier.id, earlier.revision)
             self._erase_record(session, spec.id, spec.expected_revision)
 
         for spec in plan.outbox_events:
@@ -1723,6 +1751,9 @@ class MemoryMutationService:
         operation_id: str,
         now: datetime,
         crypto_material: dict[str, dict[str, Any]],
+        *,
+        pinned: bool = False,
+        expires_at: datetime | None = None,
     ) -> MemoryRecord:
         payload = self._candidate_payload_fields(record_id, candidate, crypto_material)
         return MemoryRecord(
@@ -1743,7 +1774,8 @@ class MemoryMutationService:
             status=MemoryLifecycleState.ACTIVE.value,
             last_confirmed_at=now,
             usage_count=0,
-            pinned=False,
+            pinned=pinned,
+            expires_at=expires_at,
             created_by_operation_id=operation_id,
             revision=1,
             metadata_json={},
@@ -1831,17 +1863,7 @@ class MemoryMutationService:
                     encryption_aad=None,
                 )
         if isinstance(command, ForgetMemoryCommand) and record_id == str(command.target.memory_id):
-            if record.sensitivity == Sensitivity.NORMAL.value:
-                try:
-                    encrypted = prepared.crypto_material[f"forget:{record.id}"]
-                except KeyError as exc:
-                    raise MemoryMutationError("prepared_forget_payload_missing") from exc
-                values.update(
-                    canonical_payload=None,
-                    display_text=None,
-                    sensitivity=Sensitivity.SENSITIVE.value,
-                    **encrypted,
-                )
+            values.update(NO_WORDS)
         return values
 
     def _source_row(

@@ -241,7 +241,7 @@ export default function EngineSettings() {
           <ul className="la-engine-events">
             {events.map((each) => (
               <li key={`${each.at} ${each.event} ${each.model}`}>
-                <time dateTime={new Date(each.at * 1000).toISOString()}>{new Date(each.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+                <time dateTime={new Date(each.at * 1000).toISOString()}>{new Date(each.at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time>
                 {" "}{eventText(each)}
               </li>
             ))}

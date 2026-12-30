@@ -65,6 +65,8 @@ class ProviderRuntimeClient(BaseLLMClient):
         self.request_ids: list[str] = []
         #: Which of them a hosted fallback answered, and which model that was.
         self.cloud: dict[str, str] = {}
+        #: The requests a model that does not run on this computer answered.
+        self.elsewhere: set[str] = set()
 
     def derive(
         self,
@@ -183,6 +185,8 @@ class ProviderRuntimeClient(BaseLLMClient):
         cloud = result.route.get("cloud")
         if cloud:
             self.cloud[result.request_id] = cloud
+        if result.route.get("elsewhere"):
+            self.elsewhere.add(result.request_id)
         request = self.runtime.request(result.request_id) or {}
         thinking = (request.get("metadata") or {}).get("thinking")
         self.runtime.release(result.request_id)
@@ -272,6 +276,8 @@ class ProviderRuntimeClient(BaseLLMClient):
             cloud = (session.get("metadata") or {}).get("cloud")
             if cloud:
                 self.cloud[session["id"]] = cloud
+            if (session.get("metadata") or {}).get("elsewhere"):
+                self.elsewhere.add(session["id"])
             yield {
                 "type": "done",
                 "prompt_tokens": usage.get("prompt_tokens"),

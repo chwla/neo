@@ -62,6 +62,7 @@ class RecordSnapshot:
     value_schema_version: int
     scope_type: str = "global"
     scope_project_id: str | None = None
+    expires_at: datetime | None = None
 
     @property
     def identity(self) -> MemoryIdentity:
@@ -121,6 +122,9 @@ class RecordCreateSpec:
     id: str
     candidate: NormalizedCandidate
     metadata: dict[str, Any] = field(default_factory=dict)
+    #: What the person decided about the memory it takes the place of.
+    pinned: bool = False
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -601,7 +605,9 @@ def _plan_update(
         )
     for field_name in ("confidence", "importance", "pinned", "expires_at"):
         value = getattr(command.patch, field_name)
-        if value is not None:
+        # "Until when" is the one that can be taken away again.
+        given_back = field_name == "expires_at" and field_name in command.patch.model_fields_set
+        if value is not None or given_back:
             values[field_name] = value
     if not values:
         return _rejected(
@@ -634,6 +640,13 @@ def _plan_update(
         ),
         preconditions=(_precondition(required),),
     )
+
+
+def _latest_end(replaced: tuple[RecordSnapshot, ...]) -> datetime | None:
+    """Until when the memory in their place is used: as long as the longest of them."""
+
+    ends = [item.expires_at for item in replaced]
+    return None if None in ends else max(ends, default=None)
 
 
 def _replacement_plan(
@@ -744,7 +757,14 @@ def _replacement_plan(
         affected_memory_ids=(memory_id, *(item.id for item in predecessors)),
         active_memory_ids=(memory_id,),
         current_revision=1,
-        records_to_create=(RecordCreateSpec(memory_id, candidate),),
+        records_to_create=(
+            RecordCreateSpec(
+                memory_id,
+                candidate,
+                pinned=any(item.pinned for item in predecessors),
+                expires_at=_latest_end(predecessors),
+            ),
+        ),
         records_to_update=updates,
         candidate_decisions=(
             _candidate_decision(

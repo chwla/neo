@@ -542,20 +542,6 @@ class Settings(BaseSettings):
     #: Mark the session and CSRF cookies ``Secure``. Turn on when Neo is reached
     #: through an HTTPS reverse proxy; leave off for plain-HTTP loopback use.
     cookie_secure: bool = Field(default=False)
-    #: Whether Codex may be handed its OAuth **refresh** token.
-    #:
-    #: Off, and it has to be: measured on this machine, Codex authenticates by
-    #: refreshing at startup, so a run given only an access token is refused by the
-    #: API (401). The only way to make it work is to put the refresh token inside the
-    #: run's own home directory -- which the run can read, because it has to. A
-    #: refresh token mints new access tokens indefinitely, so a single compromised
-    #: Codex run would hold the user's OpenAI account until they revoked it by hand.
-    #:
-    #: Claude Code needs no such thing: it accepts an access token directly, so its
-    #: refresh token never leaves the keychain. This is a difference between the two
-    #: products, not a choice Neo made, and it is left to the user rather than
-    #: decided for them -- with Codex refused until they decide.
-    codex_allow_refresh_token_handoff: bool = Field(default=False)
 
     @model_validator(mode="after")
     def apply_data_directory(self) -> "Settings":
@@ -661,6 +647,11 @@ def get_settings() -> Settings:
     from app.services import search_prefs
 
     updates.update(search_prefs.overlay())
+    if settings.memory_enabled:
+        # The person can turn remembering off; what the settings switched off stays off.
+        from app.services.memory import choices
+
+        updates["memory_enabled"] = choices.on()
     return settings.model_copy(update=updates)
 
 

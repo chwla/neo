@@ -1,5 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api.js";
+import Icon from "./WorkspaceIcon.jsx";
+import "./compareModels.css";
 
 /**
  * Comparing models side by side on a workload.
@@ -24,17 +26,18 @@ const REMEMBERED = "neo.compareModels.setup";
 /** Marks a dropdown option that sets a model up before selecting it. */
 export const ADD_PREFIX = "add:";
 
-/** How a check result is shown in a cell. Never a number. */
+/** How a check result is shown beside its name. Never a number. */
 export const CHECK_MARK = { passed: "✓", failed: "✗", skipped: "–" };
+const CHECK_WORD = { passed: "Passed", failed: "Missed", skipped: "Not checked" };
 
 /** The six states a cell moves through, in the words the grid shows them. */
 export const CELL_STATE = {
-  queued: "Queued",
-  generating: "Generating…",
-  evaluating: "Evaluating…",
+  queued: "Waiting",
+  generating: "Writing",
+  evaluating: "Being checked",
   complete: "Complete",
-  error: "Error",
-  cancelled: "Cancelled",
+  error: "No answer",
+  cancelled: "Stopped",
 };
 
 export function readRemembered() {
@@ -87,7 +90,7 @@ export function whatIsMissing({
     return "Write at least one question you want them compared on.";
   }
   if (!deterministic && !judgeOn) {
-    return "Nothing would be evaluated. Turn on rule-based checks or the judge.";
+    return "Nothing would judge the answers. Turn on the checks or the rating.";
   }
   return "";
 }
@@ -135,6 +138,12 @@ export function saidAsScore(score) {
 /** The judge's rating out of ten, or a dash. Never combined with the score above. */
 export function saidAsRating(judge) {
   return judge === null || judge === undefined ? "–" : `${(judge * 10).toFixed(1)}/10`;
+}
+
+/** How long a run may take, in the roundest words that are still true. */
+export function saidAsWait(seconds) {
+  if (!seconds) return "";
+  return seconds <= 90 ? `Usually under ${seconds} seconds.` : `Usually under ${Math.ceil(seconds / 60)} minutes.`;
 }
 
 export function progressLabel(completed, total) {
@@ -202,8 +211,8 @@ export function evaluationNote(outcome, { deterministic = true, judgeOn = false 
   }
   if (judgeOn) return "";
   return deterministic
-    ? "No deterministic evaluation available. Enable the LLM judge to evaluate this task."
-    : "Rule-based checks are switched off for this run.";
+    ? "This question has no right answer to check against. Let a model rate the answers to have it judged."
+    : "The checks were switched off for this run.";
 }
 
 /**
@@ -214,8 +223,7 @@ export function evaluationNote(outcome, { deterministic = true, judgeOn = false 
  */
 export function describeLoadFailure(message = "") {
   if (/not found/i.test(message)) {
-    return "Neo's backend does not know about model comparison yet. "
-      + "Restart the Neo server and reload this page.";
+    return "This page is newer than the Neo behind it. Restart Neo, then reload this page.";
   }
   return message || "Could not load the models.";
 }
@@ -258,24 +266,22 @@ function ModelSlots({
   const canAdd = selected.length < max && (spare.length > 0 || discoverable.length > 0);
 
   return (
-    <div className="cmp-field-block">
-      <span className="cmp-label">Models</span>
+    <fieldset className="cmp-field">
+      <legend>Which models</legend>
       <ol className="cmp-slots">
         {selected.map((id, index) => {
           const chosen = byId.get(id);
           return (
             // eslint-disable-next-line react/no-array-index-key -- position is the slot
-            <li key={index} className="cmp-slot">
-              <span className="cmp-slot-number">{index + 1}</span>
+            <li key={index}>
               <select
-                className="cmp-slot-select"
                 value={id}
                 aria-label={`Model ${index + 1}`}
                 title={chosen?.version || ""}
                 disabled={Boolean(adding)}
                 onChange={(event) => onPick(index, event.target.value)}
               >
-                {!chosen ? <option value="">Choose a model…</option> : null}
+                {!chosen ? <option value="">Choose a model</option> : null}
                 {candidates.map((item) => (
                   <option
                     key={item.id}
@@ -292,7 +298,7 @@ function ModelSlots({
                   <optgroup label="On this computer, not set up yet">
                     {discoverable.map((item) => (
                       <option key={item.model} value={`add:${item.model}`}>
-                        + {item.display_name}
+                        {item.display_name}
                         {item.version ? ` (${item.version})` : ""}
                       </option>
                     ))}
@@ -302,71 +308,59 @@ function ModelSlots({
               {selected.length > min ? (
                 <button
                   type="button"
-                  className="cmp-slot-remove"
+                  className="cmp-icon"
                   aria-label={`Remove model ${index + 1}`}
                   onClick={() => onRemoveSlot(index)}
                 >
-                  ×
+                  <Icon name="close" />
                 </button>
               ) : null}
             </li>
           );
         })}
-        {canAdd ? (
-          <li className="cmp-slot cmp-slot-adder">
-            <button type="button" className="cmp-slot-add" onClick={onAddSlot}>
-              + Add model
-            </button>
-          </li>
-        ) : null}
       </ol>
-      {adding ? <p className="cmp-hint">Setting up {adding}…</p> : null}
+      {canAdd ? <button type="button" className="cmp-add" onClick={onAddSlot}><Icon name="plus" />Add a model</button> : null}
+      {adding ? <p className="cmp-hint" role="status">Setting up {adding}</p> : null}
       {candidates.length < min && !discoverable.length ? (
         <p className="cmp-hint">
-          Only {candidates.length === 1 ? "one model is" : "no models are"} set up.
-          Download another from Local Models and it will appear here.
+          {candidates.length === 1 ? "Only one model is" : "No models are"} set up, and comparing takes two.
+          Get another one from Local Models and it will appear here.
         </p>
       ) : null}
-    </div>
+    </fieldset>
   );
 }
 
 function QuestionList({ prompts, onChange, onAdd, onRemove, max }) {
   return (
-    <div className="cmp-field-block cmp-questions-block">
-      <span className="cmp-label">Your questions</span>
+    <fieldset className="cmp-field">
+      <legend>Your questions</legend>
       <ol className="cmp-questions">
         {prompts.map((prompt, index) => (
           // eslint-disable-next-line react/no-array-index-key -- position is the identity
-          <li key={index} className="cmp-question">
-            <span className="cmp-slot-number">{index + 1}</span>
+          <li key={index}>
             <textarea
-              className="cmp-prompt"
               rows={2}
               value={prompt}
               aria-label={`Question ${index + 1}`}
-              placeholder="Ask them all the same thing…"
+              placeholder="Every model gets the same question"
               onChange={(event) => onChange(index, event.target.value)}
             />
             {prompts.length > 1 ? (
               <button
                 type="button"
-                className="cmp-slot-remove"
+                className="cmp-icon"
                 aria-label={`Remove question ${index + 1}`}
                 onClick={() => onRemove(index)}
               >
-                ×
+                <Icon name="close" />
               </button>
             ) : null}
           </li>
         ))}
       </ol>
-      {prompts.length < max ? (
-        <button type="button" className="cmp-slot-add" onClick={onAdd}>
-          + Add question
-        </button>
-      ) : null}
-    </div>
+      {prompts.length < max ? <button type="button" className="cmp-add" onClick={onAdd}><Icon name="plus" />Add a question</button> : null}
+    </fieldset>
   );
 }
 
@@ -374,11 +368,8 @@ function Cell({ cell, onOpen, isOpen }) {
   const { outcome, state } = cell;
   if (!outcome) {
     return (
-      <td className={`cmp-cell cmp-cell-${state}`}>
-        <span className="cmp-cell-idle">
-          <span className="cmp-state">{CELL_STATE[state] || CELL_STATE.queued}</span>
-          {state === "generating" ? <span className="cmp-pending" aria-hidden="true" /> : null}
-        </span>
+      <td role="cell" className={`cmp-cell cmp-cell-${state}`}>
+        <span className="cmp-state">{CELL_STATE[state] || CELL_STATE.queued}</span>
       </td>
     );
   }
@@ -386,51 +377,34 @@ function Cell({ cell, onOpen, isOpen }) {
   const checks = outcome.checks || [];
   const failed = checks.filter((check) => check.status === "failed");
   return (
-    <td className={`cmp-cell${broken ? " cmp-cell-error" : ""}${isOpen ? " cmp-cell-open" : ""}`}>
-      {/* The whole cell opens the evidence: a small "Open" button in every cell was
+    <td role="cell" className={`cmp-cell${isOpen ? " cmp-cell-open" : ""}`}>
+      {/* The whole answer opens the evidence: a small "Open" button in every cell was
           a column of identical controls that said nothing. */}
       <button
         type="button"
         className="cmp-cell-button"
         aria-expanded={isOpen}
+        title="How it was judged, and the whole answer"
         onClick={() => onOpen(cell)}
       >
         {broken ? (
-          <>
-            <span className="cmp-state cmp-state-error">
-              {CELL_STATE[outcome.state] || CELL_STATE.error}
-            </span>
-            <span className="cmp-cell-message">{outcome.message || "No answer."}</span>
-          </>
+          <span className="cmp-warn">{outcome.message || CELL_STATE[outcome.state] || CELL_STATE.error}</span>
         ) : (
           <>
-            <span className="cmp-cell-top">
-              <span className="cmp-cell-score">{saidAsScore(outcome.score)}</span>
+            <span className="cmp-said">{(outcome.answer || "(nothing)").slice(0, 240)}</span>
+            <span className="cmp-facts">
+              {outcome.score !== null && outcome.score !== undefined ? <span>{saidAsScore(outcome.score)} of checks</span> : null}
               {outcome.judge_score !== null && outcome.judge_score !== undefined ? (
-                <span className="cmp-cell-rating">{saidAsRating(outcome.judge_score)}</span>
+                <span>{saidAsRating(outcome.judge_score)}</span>
               ) : null}
-              <span className="cmp-cell-time">{saidAsTime(outcome.duration_ms)}</span>
+              <span>{saidAsTime(outcome.duration_ms)}</span>
             </span>
-            {checks.length ? (
-              <span className="cmp-cell-checks">
-                {checks.map((check) => (
-                  <span
-                    key={check.label}
-                    className={`cmp-mark cmp-check-${check.status}`}
-                    title={check.label}
-                  >
-                    {CHECK_MARK[check.status]}
-                  </span>
-                ))}
-                {failed.length ? (
-                  <span className="cmp-cell-failed">
-                    {failed[0].label}
-                    {failed.length > 1 ? ` and ${failed.length - 1} more` : ""}
-                  </span>
-                ) : null}
+            {failed.length ? (
+              <span className="cmp-warn">
+                Missed: {failed[0].label}
+                {failed.length > 1 ? ` and ${failed.length - 1} more` : ""}
               </span>
             ) : null}
-            <span className="cmp-cell-preview">{(outcome.answer || "").slice(0, 160)}</span>
           </>
         )}
       </button>
@@ -438,34 +412,57 @@ function Cell({ cell, onOpen, isOpen }) {
   );
 }
 
-function Grid({ rows, contenders, onOpen, openKey, renderDetail }) {
+/**
+ * One table for the whole run: a column for each model, the figures above and every answer
+ * below them. No figure is picked out as the better one: that is exactly the verdict this
+ * screen refuses to give, and colour would give it without a word.
+ */
+function Results({ rows, contenders, summaries, judgedBy, onOpen, openKey, renderDetail }) {
   if (!rows.length) return null;
+  const sums = contenders.map((item) => summaries.find((found) => found.contender.id === item.id));
+  const figures = summaries.length ? [
+    ["Checks passed", (sum) => <>{saidAsScore(sum.score)}{sum.checks_applied ? <small>{sum.checks_passed} of {sum.checks_applied}</small> : null}</>],
+    judgedBy ? [`Rating from ${judgedBy}`, (sum) => saidAsRating(sum.judge_score)] : null,
+    ["Time for a typical answer", (sum) => saidAsTime(sum.median_duration_ms)],
+    ["Time to the first words", (sum) => saidAsTime(sum.median_time_to_first_token_ms) || "–"],
+    ["Questions answered", (sum) => `${sum.tasks_answered} of ${sum.tasks_attempted}`],
+  ].filter(Boolean) : [];
   return (
-    <div className="cmp-grid-scroll">
-      <table className="cmp-grid">
-        <thead>
-          <tr>
-            <th className="cmp-grid-corner" scope="col">Question</th>
+    <div className="cmp-scroll">
+      <table role="table" className="cmp-table" style={{ "--cmp-models": contenders.length }}>
+        <thead role="rowgroup">
+          <tr role="row">
+            <td role="cell" />
             {contenders.map((item) => (
-              <th key={item.id} className="cmp-grid-head" scope="col">
-                <span className="cmp-grid-model">{item.display_name}</span>
-                {item.version ? (
-                  <span className="cmp-grid-version">{item.version}</span>
-                ) : null}
+              <th role="columnheader" key={item.id} scope="col">
+                {item.display_name}
+                {item.version ? <small>{item.version}</small> : null}
               </th>
             ))}
           </tr>
         </thead>
-        <tbody>
+        {figures.length ? (
+          <tbody role="rowgroup" className="cmp-figures">
+            {figures.map(([label, value]) => (
+              <tr role="row" key={label}>
+                <th role="rowheader" scope="row">{label}</th>
+                {sums.map((sum, index) => (
+                  <td role="cell" key={contenders[index].id}>{!sum ? "–" : sum.error ? <span className="cmp-warn">Did not finish</span> : value(sum)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        ) : null}
+        <tbody role="rowgroup" className="cmp-answers">
           {rows.map((row) => {
             const open = row.cells.find((cell) => cell.key === openKey);
             return (
               <Fragment key={row.task.id}>
-                <tr className={open ? "cmp-row-open" : ""}>
-                  <th className="cmp-grid-task" scope="row">
-                    <span className="cmp-task-label">{row.task.label}</span>
-                    <p className="cmp-task-text">{row.task.prompt}</p>
-                    {row.judgeNote ? <p className="cmp-judge-note">{row.judgeNote}</p> : null}
+                <tr role="row">
+                  <th role="rowheader" scope="row">
+                    {row.task.label}
+                    <p>{row.task.prompt}</p>
+                    {row.judgeNote ? <p className="cmp-judge-note">The judge: {row.judgeNote}</p> : null}
                   </th>
                   {row.cells.map((cell) => (
                     <Cell
@@ -479,8 +476,8 @@ function Grid({ rows, contenders, onOpen, openKey, renderDetail }) {
                 {/* The evidence opens under the question it belongs to. At the foot of
                     the page it was a scroll away from the cell that asked for it. */}
                 {open ? (
-                  <tr className="cmp-detail-row">
-                    <td colSpan={contenders.length + 1}>{renderDetail(open, row.task)}</td>
+                  <tr role="row" className="cmp-detail-row">
+                    <td role="cell" colSpan={contenders.length + 1}>{renderDetail(open, row.task)}</td>
                   </tr>
                 ) : null}
               </Fragment>
@@ -497,60 +494,53 @@ function CellDetail({ cell, task, config, onClose, judgeOn, deterministic }) {
   const { outcome } = cell;
   const generation = config?.generation || {};
   const note = evaluationNote(outcome, { deterministic, judgeOn });
+  const facts = [
+    ["First words", saidAsTime(outcome?.time_to_first_token_ms) || "not recorded"],
+    ["Whole answer", saidAsTime(outcome?.duration_ms) || "–"],
+    ["Length", outcome?.completion_tokens ? `${outcome.completion_tokens} tokens` : "–"],
+    outcome?.thinking_tokens ? ["Of that, thinking", `about ${outcome.thinking_tokens} tokens`] : null,
+    ["Model", `${cell.contender.model}${cell.contender.version ? ` (${cell.contender.version})` : ""}`],
+    ["Thinking", generation.allow_thinking ? "On" : "Off"],
+    ["Longest answer allowed", `${generation.max_output_tokens || task.max_tokens} tokens`],
+    ["Temperature", generation.temperature ?? 0],
+    config?.grader_version ? ["Checks", `version ${config.grader_version}`] : null,
+  ].filter(Boolean);
   return (
-    <section className="cmp-detail">
-      <header className="cmp-detail-head">
-        <h3 className="cmp-detail-title">
-          {cell.contender.display_name}
-          <span className="cmp-detail-task"> · {task.label}</span>
-        </h3>
-        <button type="button" className="cmp-detail-close" aria-label="Close details" onClick={onClose}>
-          ×
+    <section className="cmp-detail" aria-label={`${cell.contender.display_name}, ${task.label}`}>
+      <header>
+        <h3>{cell.contender.display_name}: {task.label}</h3>
+        <button type="button" className="cmp-icon" aria-label="Close details" onClick={onClose}>
+          <Icon name="close" />
         </button>
       </header>
 
-      <div className="cmp-detail-body">
-        <div className="cmp-detail-main">
-          <h4 className="cmp-detail-h3">What it said</h4>
-          <pre className="cmp-answer-body">{outcome?.answer || "(nothing)"}</pre>
+      <pre>{outcome?.answer || "(nothing)"}</pre>
+      {outcome?.message ? <p className="cmp-warn">{outcome.message}</p> : null}
+      {outcome?.thinking ? (
+        <details className="cmp-fold">
+          <summary>What it thought first</summary>
+          <pre>{outcome.thinking}</pre>
+        </details>
+      ) : null}
+      <details className="cmp-fold">
+        <summary>The question as it was sent</summary>
+        <pre>{task.prompt}</pre>
+      </details>
 
-          {outcome?.thinking ? (
-            <details className="cmp-detail-more">
-              <summary>What it thought first</summary>
-              <pre className="cmp-answer-body">{outcome.thinking}</pre>
-            </details>
-          ) : null}
-
-          <details className="cmp-detail-more">
-            <summary>Prompt that was sent</summary>
-            <pre className="cmp-answer-body">{task.prompt}</pre>
-          </details>
-
-          {outcome?.message ? (
-            <>
-              <h4 className="cmp-detail-h3">What went wrong</h4>
-              <p className="cmp-detail-error">{outcome.message}</p>
-            </>
-          ) : null}
-        </div>
-
-        <div className="cmp-detail-side">
-          <h4 className="cmp-detail-h3">Evaluation</h4>
+      <div className="cmp-detail-cols">
+        <div>
+          <h4>How it was judged</h4>
           {outcome?.checks?.length ? (
             <>
-              <p className="cmp-detail-line">
-                Rule-based <strong>{saidAsScore(outcome.score)}</strong>
-              </p>
-              {task.rubric ? <p className="cmp-detail-rubric">{task.rubric}</p> : null}
+              <p>Checks passed: <strong>{saidAsScore(outcome.score)}</strong>{task.rubric ? `. ${task.rubric}` : ""}</p>
               <ul className="cmp-checks">
                 {outcome.checks.map((check) => (
-                  <li key={check.label} className={`cmp-check cmp-check-${check.status}`}>
-                    <span className="cmp-check-mark" aria-hidden="true">
-                      {CHECK_MARK[check.status]}
-                    </span>
+                  <li key={check.label} className={`cmp-check-${check.status}`}>
+                    <span aria-hidden="true">{CHECK_MARK[check.status]}</span>
                     <span>
-                      <span className="cmp-check-label">{check.label}</span>
-                      {check.detail ? <span className="cmp-check-detail">{check.detail}</span> : null}
+                      <span className="sr-only">{CHECK_WORD[check.status]}: </span>
+                      {check.label}
+                      {check.detail ? <small>{check.detail}</small> : null}
                     </span>
                   </li>
                 ))}
@@ -558,131 +548,21 @@ function CellDetail({ cell, task, config, onClose, judgeOn, deterministic }) {
             </>
           ) : null}
           {outcome?.judge_score !== null && outcome?.judge_score !== undefined ? (
-            <>
-              <p className="cmp-detail-line">
-                LLM judge <strong>{saidAsRating(outcome.judge_score)}</strong>
-                {config?.judge?.display_name ? (
-                  <span className="cmp-detail-by"> from {config.judge.display_name}</span>
-                ) : null}
-              </p>
-              {outcome.judge_note ? <p className="cmp-detail-rubric">{outcome.judge_note}</p> : null}
-            </>
+            <p>
+              Rating{config?.judge?.display_name ? ` from ${config.judge.display_name}` : ""}:{" "}
+              <strong>{saidAsRating(outcome.judge_score)}</strong>{outcome.judge_note ? `. ${outcome.judge_note}` : ""}
+            </p>
           ) : null}
-          {note ? <p className="cmp-detail-note">{note}</p> : null}
-
-          <h4 className="cmp-detail-h3">Timing</h4>
-          <dl className="cmp-detail-facts">
-            <div>
-              <dt>First output</dt>
-              <dd>{saidAsTime(outcome?.time_to_first_token_ms) || "not recorded"}</dd>
-            </div>
-            <div>
-              <dt>Whole answer</dt>
-              <dd>{saidAsTime(outcome?.duration_ms) || "–"}</dd>
-            </div>
-            <div>
-              <dt>Length</dt>
-              <dd>{outcome?.completion_tokens ? `${outcome.completion_tokens} tokens` : "–"}</dd>
-            </div>
-            {outcome?.thinking_tokens ? (
-              <div>
-                <dt>Of that, thinking</dt>
-                <dd>about {outcome.thinking_tokens} tokens</dd>
-              </div>
-            ) : null}
-          </dl>
-
-          <h4 className="cmp-detail-h3">Settings this ran under</h4>
-          <dl className="cmp-detail-facts">
-            <div className="cmp-fact-wide">
-              <dt>Model</dt>
-              <dd>
-                {cell.contender.model}
-                {cell.contender.version ? ` (${cell.contender.version})` : ""}
-              </dd>
-            </div>
-            <div>
-              <dt>Thinking</dt>
-              <dd>{generation.allow_thinking ? "On" : "Off"}</dd>
-            </div>
-            <div>
-              <dt>Output limit</dt>
-              <dd>{generation.max_output_tokens || task.max_tokens} tokens</dd>
-            </div>
-            <div>
-              <dt>Temperature</dt>
-              <dd>{generation.temperature ?? 0}</dd>
-            </div>
-            {config?.grader_version ? (
-              <div>
-                <dt>Checks</dt>
-                <dd>version {config.grader_version}</dd>
-              </div>
-            ) : null}
+          {note ? <p>{note}</p> : null}
+        </div>
+        <div>
+          <h4>Time and settings</h4>
+          <dl>
+            {facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
           </dl>
         </div>
       </div>
     </section>
-  );
-}
-
-/**
- * One card per model, side by side and identical in shape. Deliberately no highlight on
- * any of them: picking out the "best" figure is exactly the verdict this screen refuses
- * to give, and colour would give it without a word.
- */
-function Scorecards({ summaries, judgeOn }) {
-  if (!summaries.length) return null;
-  return (
-    <div className="cmp-scorecards">
-      {summaries.map((item) => (
-        <article key={item.contender.id} className="cmp-scorecard">
-          <header className="cmp-scorecard-head">
-            <span className="cmp-scorecard-name">{item.contender.display_name}</span>
-            {item.contender.version ? (
-              <span className="cmp-scorecard-version">{item.contender.version}</span>
-            ) : null}
-          </header>
-          {item.error ? (
-            <p className="cmp-scorecard-error">{item.error}</p>
-          ) : (
-            <dl className="cmp-stats">
-              <div className="cmp-stat cmp-stat-lead">
-                <dt>Rule-based</dt>
-                <dd>
-                  {saidAsScore(item.score)}
-                  {item.checks_applied ? (
-                    <small>
-                      {item.checks_passed}/{item.checks_applied} checks
-                    </small>
-                  ) : null}
-                </dd>
-              </div>
-              {judgeOn ? (
-                <div className="cmp-stat cmp-stat-lead">
-                  <dt>LLM judge</dt>
-                  <dd>{saidAsRating(item.judge_score)}</dd>
-                </div>
-              ) : null}
-              <div className="cmp-stat">
-                <dt>Typical answer</dt>
-                <dd>{saidAsTime(item.median_duration_ms)}</dd>
-              </div>
-              <div className="cmp-stat">
-                <dt>First output</dt>
-                <dd>{saidAsTime(item.median_time_to_first_token_ms) || "–"}</dd>
-              </div>
-              <div className="cmp-stat">
-                <dt>Answered</dt>
-                <dd>
-                  {item.tasks_answered}/{item.tasks_attempted}
-                </dd>
-              </div>
-            </dl>
-          )}
-        </article>
-      ))}
-    </div>
   );
 }
 
@@ -886,6 +766,7 @@ export default function CompareModels() {
     setConfig(null);
     setOpenKey("");
     setProgress({ completed: 0, total: 0 });
+    const names = new Map();
 
     try {
       await api.runComparison(
@@ -893,6 +774,7 @@ export default function CompareModels() {
         (event) => {
           if (event.type === "started") {
             setConfig(event.config);
+            (event.config?.contenders || []).forEach((item) => names.set(item.id, item.display_name));
             setProgress({ completed: 0, total: event.total_cells || 0 });
             setEstimate(event.config?.estimate_seconds || 0);
           } else if (event.type === "cell_state") {
@@ -911,7 +793,7 @@ export default function CompareModels() {
               });
               return next;
             });
-            setNotice(`${event.contender_id}: ${event.message}`);
+            setNotice(`${names.get(event.contender_id) || event.contender_id}: ${event.message}`);
           } else if (event.type === "result") {
             setOutcomes((current) => ({
               ...current,
@@ -924,7 +806,7 @@ export default function CompareModels() {
           } else if (event.type === "progress") {
             setProgress({ completed: event.completed, total: event.total });
           } else if (event.type === "judging") {
-            setNotice(`${event.judge} is rating the answers…`);
+            setNotice(`${event.judge} is rating the answers.`);
           } else if (event.type === "judged") {
             setNotice("");
             setOutcomes((current) => {
@@ -977,7 +859,7 @@ export default function CompareModels() {
     // The server is told first: it holds the connections to the models, so this is what
     // actually stops them generating. Aborting the fetch only stops the browser waiting.
     api.cancelComparison(live.runId).catch(() => {});
-    setNotice("Stopping…");
+    setNotice("Stopping.");
   }
 
   const running = phase === "running";
@@ -989,43 +871,29 @@ export default function CompareModels() {
     .map((id) => candidates.find((item) => item.id === id)?.display_name)
     .filter(Boolean);
   const evaluationLabel = [
-    deterministic && deterministicAvailable ? "rule-based checks" : "",
-    judgeOn ? "LLM judge" : "",
-  ].filter(Boolean).join(" and ") || "no evaluation";
-  const depthHint = packSize
-    ? (effectiveDepth >= packSize
-      ? `All ${packSize} in this set`
-      : `${effectiveDepth} of ${packSize}, drawn at random each run`)
-    : "";
-  const evaluationHint = !deterministicAvailable
-    ? (judgeOn
-      ? "Your own questions have no right answer to check, so the judge rates each reply out of ten."
-      : "Your own questions have no right answer to check. Read the replies side by side, or turn on the judge to rate them.")
-    : judgeOn
-      ? "Checks and the judge's ratings are reported separately, never mixed."
-      : "Objective checks with a known right answer. You can read every one.";
+    deterministic && deterministicAvailable ? "checked" : "",
+    judgeOn ? "rated by a model" : "",
+  ].filter(Boolean).join(" and ") || "not judged";
 
   return (
     <div className="ws-panel cmp">
-      <div className="cmp-inner">
-        <header className="cmp-head">
-          <h1 className="cmp-title">Compare models</h1>
-          <p className="cmp-sub">
-            Ask several models the same tasks you actually care about, then read what came
-            back, how it scored and how long it took. For models running on this computer,
-            nothing you type leaves it.
-          </p>
-        </header>
+      <div className={`cmp-inner${phase === "setup" ? "" : " wide"}`}>
+        <h1>Compare models</h1>
+        <p className="cmp-lead">
+          Ask several models the same tasks you actually care about, then read what came
+          back, how it scored and how long it took. For models running on this computer,
+          nothing you type leaves it.
+        </p>
 
-        {error ? <div className="neo-error cmp-error">{error}</div> : null}
+        {error ? <div className="neo-error" role="alert">{error}</div> : null}
 
         {loading ? (
-          <p className="cmp-quiet">Looking at which models are set up…</p>
+          <p className="cmp-quiet" role="status">Looking at which models are set up</p>
         ) : (
           <>
-            <section className={`cmp-setup${setupExpanded ? "" : " folded"}`}>
+            <section className={`cmp-setup${setupExpanded ? "" : " folded"}`} aria-label="What to compare">
               {setupExpanded ? (
-                <div className="cmp-setup-body">
+                <>
                   <ModelSlots
                     candidates={candidates}
                     discoverable={discoverable}
@@ -1038,12 +906,11 @@ export default function CompareModels() {
                     max={meta.max_models || 4}
                   />
 
-                  <div className="cmp-fields">
-                    <div className="cmp-field-block">
-                      <label className="cmp-label" htmlFor="cmp-usecase">Task</label>
+                  <div className="cmp-pair">
+                    <div className="cmp-field">
+                      <label htmlFor="cmp-usecase">What to ask them about</label>
                       <select
                         id="cmp-usecase"
-                        className="cmp-input"
                         value={useCase}
                         onChange={(event) => setUseCase(event.target.value)}
                       >
@@ -1057,9 +924,9 @@ export default function CompareModels() {
                     </div>
 
                     {isCustom ? null : (
-                      <div className="cmp-field-block">
-                        <label className="cmp-label" htmlFor="cmp-depth">Questions</label>
-                        <div className="cmp-stepper" title={describeDepth(effectiveDepth, packSize)}>
+                      <div className="cmp-field">
+                        <label htmlFor="cmp-depth">How many questions</label>
+                        <div className="cmp-stepper">
                           <button
                             type="button"
                             aria-label="Fewer questions"
@@ -1074,6 +941,7 @@ export default function CompareModels() {
                             min={1}
                             max={Math.max(1, maxDepth)}
                             value={effectiveDepth}
+                            aria-describedby="cmp-depth-note"
                             onChange={(event) => setDepth(Number(event.target.value) || 1)}
                           />
                           <button
@@ -1085,35 +953,13 @@ export default function CompareModels() {
                             +
                           </button>
                         </div>
-                        <p className="cmp-hint">{depthHint || "More is steadier, and takes longer."}</p>
+                        <p className="cmp-hint" id="cmp-depth-note" title={describeDepth(effectiveDepth, packSize)}>
+                          {!packSize ? "More of them is steadier, and takes longer."
+                            : effectiveDepth >= packSize ? `All ${packSize} in this set.`
+                              : `Out of ${packSize}, picked at random for each run.`}
+                        </p>
                       </div>
                     )}
-
-                    <div className="cmp-field-block">
-                      <span className="cmp-label">Evaluation</span>
-                      <div className="cmp-toggles">
-                        <label className={`cmp-toggle${deterministicAvailable ? "" : " disabled"}`}>
-                          <input
-                            type="checkbox"
-                            checked={deterministic && deterministicAvailable}
-                            disabled={!deterministicAvailable}
-                            onChange={(event) => setDeterministic(event.target.checked)}
-                          />
-                          Rule-based checks
-                        </label>
-                        <label className="cmp-toggle">
-                          <input
-                            type="checkbox"
-                            checked={judgeOn}
-                            onChange={(event) =>
-                              setJudgeId(event.target.checked ? candidates[0]?.id || "" : "")
-                            }
-                          />
-                          LLM judge
-                        </label>
-                      </div>
-                      <p className="cmp-hint">{evaluationHint}</p>
-                    </div>
                   </div>
 
                   {isCustom ? (
@@ -1130,13 +976,42 @@ export default function CompareModels() {
                     />
                   ) : null}
 
-                  {judgeOn ? (
-                    <div className="cmp-judge">
-                      <div className="cmp-field-block">
-                        <label className="cmp-label" htmlFor="cmp-judge">Which model judges</label>
+                  <fieldset className="cmp-field">
+                    <legend>How to judge the answers</legend>
+                    <label className={`cmp-choice${deterministicAvailable ? "" : " disabled"}`}>
+                      <input
+                        type="checkbox"
+                        checked={deterministic && deterministicAvailable}
+                        disabled={!deterministicAvailable}
+                        onChange={(event) => setDeterministic(event.target.checked)}
+                      />
+                      <span>
+                        Check them against known right answers
+                        <small>
+                          {deterministicAvailable
+                            ? "The same fixed checks for every model. You can read each one."
+                            : "Your own questions have no right answer to check. Read the answers side by side, or let a model rate them."}
+                        </small>
+                      </span>
+                    </label>
+                    <label className="cmp-choice">
+                      <input
+                        type="checkbox"
+                        checked={judgeOn}
+                        onChange={(event) =>
+                          setJudgeId(event.target.checked ? candidates[0]?.id || "" : "")
+                        }
+                      />
+                      <span>
+                        Let a model rate them
+                        <small>It gives each answer a mark out of ten, shown apart from the checks.</small>
+                      </span>
+                    </label>
+                    {judgeOn ? (
+                      <div className="cmp-judge">
+                        <label htmlFor="cmp-judge">Which model rates them</label>
                         <select
                           id="cmp-judge"
-                          className="cmp-input"
                           value={judgeId}
                           onChange={(event) => setJudgeId(event.target.value)}
                         >
@@ -1152,69 +1027,64 @@ export default function CompareModels() {
                             This model is in the comparison. Models tend to prefer their own
                             answers, so read its ratings with that in mind.
                           </p>
-                        ) : (
-                          <p className="cmp-hint">
-                            Rates each answer out of ten, reported apart from the checks.
-                          </p>
-                        )}
+                        ) : null}
+                        <details className="cmp-fold">
+                          <summary>What it is told to look for</summary>
+                          <textarea
+                            id="cmp-rubric"
+                            aria-label="What the judge is told to look for"
+                            rows={5}
+                            value={rubric}
+                            onChange={(event) => setRubric(event.target.value)}
+                          />
+                        </details>
                       </div>
-                      <details className="cmp-fold">
-                        <summary>Judge rubric</summary>
-                        <textarea
-                          id="cmp-rubric"
-                          aria-label="Judge rubric"
-                          className="cmp-prompt"
-                          rows={5}
-                          value={rubric}
-                          onChange={(event) => setRubric(event.target.value)}
-                        />
-                      </details>
-                    </div>
-                  ) : null}
+                    ) : null}
+                  </fieldset>
 
                   <details className="cmp-fold cmp-advanced">
                     <summary>
                       Advanced
-                      <span className="cmp-fold-values">
-                        Thinking {allowThinking ? "on" : "off"} · temperature{" "}
-                        {Number(temperature) || 0} · output{" "}
-                        {maxTokens ? `${maxTokens} tokens` : "per question"}
+                      <span>
+                        {[
+                          `Thinking ${allowThinking ? "on" : "off"}`,
+                          `temperature ${Number(temperature) || 0}`,
+                          maxTokens ? `at most ${maxTokens} tokens` : "length set by each question",
+                        ].join(", ")}
                       </span>
                     </summary>
-                    <div className="cmp-advanced-body">
-                      <div className="cmp-field-block">
-                        <label className="cmp-toggle">
-                          <input
-                            type="checkbox"
-                            checked={allowThinking}
-                            onChange={(event) => setAllowThinking(event.target.checked)}
-                          />
-                          Thinking
-                        </label>
-                        <p className="cmp-hint">
-                          Lets models reason before answering. Slower and often better,
-                          but a short output limit can be spent entirely on thinking.
-                        </p>
-                      </div>
-                      <div className="cmp-field-block">
-                        <label className="cmp-label" htmlFor="cmp-max-tokens">Maximum output</label>
+                    <label className="cmp-choice">
+                      <input
+                        type="checkbox"
+                        checked={allowThinking}
+                        onChange={(event) => setAllowThinking(event.target.checked)}
+                      />
+                      <span>
+                        Let them think first
+                        <small>
+                          Slower and often better, but with a short limit a model can spend all
+                          of it on thinking.
+                        </small>
+                      </span>
+                    </label>
+                    <div className="cmp-pair">
+                      <div className="cmp-field">
+                        <label htmlFor="cmp-max-tokens">Longest answer allowed, in tokens</label>
                         <input
                           id="cmp-max-tokens"
-                          className="cmp-input cmp-input-narrow"
                           type="number"
                           min={meta.limits?.min_output_tokens || 32}
                           max={meta.limits?.max_output_tokens || 4096}
-                          placeholder="per question"
+                          placeholder="Set by each question"
                           value={maxTokens}
                           onChange={(event) => setMaxTokens(event.target.value)}
                         />
-                        <p className="cmp-hint">Empty keeps each question's own limit.</p>
+                        <p className="cmp-hint">A token is a short piece of a word.</p>
                       </div>
-                      <div className="cmp-field-block">
-                        <label className="cmp-label" htmlFor="cmp-temperature">Temperature</label>
+                      <div className="cmp-field">
+                        <label htmlFor="cmp-temperature">Temperature</label>
                         <input
                           id="cmp-temperature"
-                          className="cmp-input cmp-input-narrow"
                           type="number"
                           min={0}
                           max={meta.limits?.max_temperature || 2}
@@ -1222,124 +1092,104 @@ export default function CompareModels() {
                           value={temperature}
                           onChange={(event) => setTemperature(event.target.value)}
                         />
-                        <p className="cmp-hint">Zero keeps answers steady between runs.</p>
+                        <p className="cmp-hint">Zero keeps the answers steady between runs.</p>
                       </div>
                     </div>
                   </details>
-                </div>
+                </>
               ) : (
-                <div className="cmp-setup-summary">
-                  <span className="cmp-summary-models">{chosenNames.join(" vs ")}</span>
-                  <span className="cmp-summary-detail">
-                    {useCaseRow?.label || "Your questions"} · {effectiveDepth}{" "}
-                    {effectiveDepth === 1 ? "question" : "questions"} · {evaluationLabel}
+                <div className="cmp-summary">
+                  <strong>{chosenNames.join(" and ")}</strong>
+                  <span className="cmp-facts">
+                    <span>{useCaseRow?.label || "Your questions"}</span>
+                    <span>{effectiveDepth} {effectiveDepth === 1 ? "question" : "questions"}</span>
+                    <span>{evaluationLabel}</span>
                   </span>
                 </div>
               )}
 
-              <footer className="cmp-runbar">
-                <div className="cmp-runbar-info">
-                  {/* The bar is the honest shape of a wait that can be a hundred answers
-                      long: a count alone leaves you doing the arithmetic. */}
-                  {running && progress.total ? (
-                    <div
-                      className="cmp-bar"
-                      role="progressbar"
-                      aria-valuenow={progress.completed}
-                      aria-valuemin={0}
-                      aria-valuemax={progress.total}
-                      aria-label="Responses complete"
-                    >
-                      <div
-                        className="cmp-bar-fill"
-                        style={{ width: `${(progress.completed / progress.total) * 100}%` }}
-                      />
-                    </div>
-                  ) : null}
-                  <span className={`cmp-progress${!running && missing ? " missing" : ""}`}>
-                    {running
-                      ? (progress.total
-                        ? progressLabel(progress.completed, progress.total)
-                        : "Starting the models up…")
-                      : missing || (estimate ? `Usually under ${estimate} seconds.` : "")}
-                  </span>
-                </div>
-                <div className="cmp-runbar-actions">
-                  {!running && phase !== "setup" ? (
-                    <button
-                      type="button"
-                      className="neo-button secondary"
-                      onClick={() => setSetupOpen(!setupOpen)}
-                    >
-                      {setupOpen ? "Hide setup" : "Edit setup"}
-                    </button>
-                  ) : null}
-                  {running ? (
-                    <button type="button" className="neo-button secondary cmp-run" onClick={stop}>
-                      Stop
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="neo-button primary cmp-run"
-                      onClick={start}
-                      disabled={Boolean(missing)}
-                    >
-                      {phase === "done" ? "Run it again" : "Run comparison"}
-                    </button>
-                  )}
-                </div>
+              <footer>
+                {running ? (
+                  <button type="button" className="neo-button cmp-run" onClick={stop}>Stop</button>
+                ) : (
+                  <button
+                    type="button"
+                    className={`neo-button cmp-run${setupExpanded ? " primary" : ""}`}
+                    onClick={start}
+                    disabled={Boolean(missing)}
+                  >
+                    {phase === "done" ? "Run it again" : "Compare them"}
+                  </button>
+                )}
+                {!running && phase !== "setup" ? (
+                  <button type="button" className="neo-button" onClick={() => setSetupOpen(!setupOpen)}>
+                    {setupOpen ? "Close" : "Change"}
+                  </button>
+                ) : null}
+                {/* The bar is the honest shape of a wait that can be a hundred answers
+                    long: a count alone leaves you doing the arithmetic. */}
+                {running && progress.total ? (
+                  <div
+                    className="cmp-bar"
+                    role="progressbar"
+                    aria-valuenow={progress.completed}
+                    aria-valuemin={0}
+                    aria-valuemax={progress.total}
+                    aria-label="Responses complete"
+                  >
+                    <div style={{ width: `${(progress.completed / progress.total) * 100}%` }} />
+                  </div>
+                ) : null}
+                <span className="cmp-progress">
+                  {running
+                    ? (progress.total
+                      ? progressLabel(progress.completed, progress.total)
+                      : "Starting the models")
+                    : missing || (setupExpanded ? saidAsWait(estimate) : "")}
+                </span>
               </footer>
             </section>
 
-            {notice ? <p className="cmp-notice">{notice}</p> : null}
+            {notice ? <p className="cmp-quiet" role="status">{notice}</p> : null}
 
             {summaries.length ? (
               <section className="cmp-results">
                 <p className="cmp-tradeoff">{describeTradeoff(summaries)}</p>
-                <Scorecards summaries={summaries} judgeOn={Boolean(comparison?.judged_by)} />
                 {comparison?.judged_by ? (
                   <p className="cmp-hint">
-                    Ratings out of ten came from {comparison.judged_by}. They are that
-                    model's opinion, kept separate from the rule-based checks.
+                    Ratings out of ten are the opinion of {comparison.judged_by}, kept separate from the checks.
                   </p>
                 ) : null}
                 {comparison?.cancelled ? (
                   <p className="cmp-hint">You stopped this one early.</p>
                 ) : null}
-                {(comparison?.errors || []).map((item) => (
+                {[...new Set([
+                  ...summaries.filter((item) => item.error).map((item) => `${item.contender.display_name}: ${item.error}`),
+                  ...(comparison?.errors || []),
+                ])].map((item) => (
                   <p key={item} className="cmp-warn">{item}</p>
                 ))}
               </section>
             ) : null}
 
-            {rows.length ? (
-              <section className="cmp-answers">
-                <header className="cmp-section-head">
-                  <h2 className="cmp-section-title">Answers</h2>
-                  <p className="cmp-hint">
-                    Select an answer for the full reply, how it was scored and the
-                    settings it ran under.
-                  </p>
-                </header>
-                <Grid
-                  rows={rows}
-                  contenders={contenders}
-                  openKey={openKey}
-                  onOpen={(cell) => setOpenKey(openKey === cell.key ? "" : cell.key)}
-                  renderDetail={(cell, task) => (
-                    <CellDetail
-                      cell={cell}
-                      task={task}
-                      config={config}
-                      judgeOn={judgeOn}
-                      deterministic={deterministic && deterministicAvailable}
-                      onClose={() => setOpenKey("")}
-                    />
-                  )}
+            <Results
+              rows={rows}
+              contenders={contenders}
+              summaries={summaries}
+              judgedBy={comparison?.judged_by}
+              openKey={openKey}
+              onOpen={(cell) => setOpenKey(openKey === cell.key ? "" : cell.key)}
+              renderDetail={(cell, task) => (
+                <CellDetail
+                  cell={cell}
+                  task={task}
+                  config={config}
+                  judgeOn={judgeOn}
+                  deterministic={deterministic && deterministicAvailable}
+                  onClose={() => setOpenKey("")}
                 />
-              </section>
-            ) : null}
+              )}
+            />
           </>
         )}
       </div>

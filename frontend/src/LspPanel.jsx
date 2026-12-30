@@ -50,8 +50,7 @@ export default function LspPanel() {
     finally { setBusy(false); }
   };
   return <section className="lsp-panel">
-    <h3>Language Server Protocol</h3>
-    <p className="task-help">Read-only code intelligence. Rename is preview-only; no edits are applied.</p>
+    <p className="task-help">Look up what a name in the code means and where it is used. Nothing here changes a file.</p>
     <div className="coding-agent-selectors"><label>Managed repository ID<input value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)} placeholder="repository id" /></label><label>Relative file<input value={filePath} onChange={(event) => setFilePath(event.target.value)} /></label></div>
     <div className="coding-agent-buttons"><button type="button" onClick={refresh} disabled={busy}>Refresh servers</button><button type="button" onClick={() => session("start")} disabled={busy}>Start</button><button type="button" onClick={() => session("stop")} disabled={busy}>Stop</button><button type="button" onClick={loadDiagnostics} disabled={busy}>Diagnostics</button></div>
     <div><strong>Server availability</strong>{status?.servers?.length ? <ul>{status.servers.map((server) => <li key={server.language}>{server.language}: {server.available ? "available" : "command not found, static-symbol fallback active"}</li>)}</ul> : <p>Loading server status…</p>}</div>

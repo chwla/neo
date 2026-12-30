@@ -33,11 +33,33 @@ def resolve_package(executor: str, binary: str) -> tuple[str, str | None]:
     except OSError:
         return str(resolved), None
 
+    real = _behind_npm(executor, real) or real
     if executor == "codex":
         native, root = _codex_native(real)
         if native is not None:
             return str(native), str(root)
     return str(real), None
+
+
+#: Where npm keeps each CLI, and what its start file runs from there.
+_IN_NPM = {
+    "claude_code": ("@anthropic-ai", "claude-code", "bin", "claude.exe"),
+    "codex": ("@openai", "codex", "bin", "codex.js"),
+}
+
+
+def _behind_npm(executor: str, start: Path) -> Path | None:
+    """What npm's start file on Windows runs. ``codex.cmd`` lies beside the packages, and
+    copied without them it starts nothing. Elsewhere npm makes a link, which leads there."""
+
+    if start.suffix.lower() not in {".cmd", ".bat", ".ps1"} or executor not in _IN_NPM:
+        return None
+    # Installed for the person, or in a project (``node_modules/.bin``).
+    for packages in (start.parent / "node_modules", start.parent.parent):
+        found = packages.joinpath(*_IN_NPM[executor])
+        if found.is_file():
+            return found
+    return None
 
 
 def _codex_native(wrapper: Path) -> tuple[Path | None, Path | None]:
@@ -52,13 +74,16 @@ def _codex_native(wrapper: Path) -> tuple[Path | None, Path | None]:
     if wrapper.is_dir():
         return None, None
     # Already the native binary: its vendor root is two levels up (bin/codex).
-    if wrapper.name == "codex" and (wrapper.parent.parent / "codex-package.json").exists():
-        return wrapper, wrapper.parent.parent
+    package_root = wrapper.parent.parent
+    if wrapper.name in {"codex", "codex.exe"} and (package_root / "codex-package.json").exists():
+        return wrapper, package_root
 
-    package_root = wrapper.parent.parent  # .../@openai/codex/
-    candidates = sorted(
-        (package_root / "node_modules" / "@openai").glob("codex-*/vendor/*")
-    ) + sorted((package_root / "vendor").glob("*"))
+    # Else it is the wrapper, and this is .../@openai/codex/
+    candidates = [
+        *sorted((package_root / "node_modules" / "@openai").glob("codex-*/vendor/*")),
+        *sorted(package_root.parent.glob("codex-*/vendor/*")),  # npm may put it beside it
+        *sorted((package_root / "vendor").glob("*")),
+    ]
     for vendor in candidates:
         manifest = vendor / "codex-package.json"
         if not manifest.is_file():
@@ -68,8 +93,9 @@ def _codex_native(wrapper: Path) -> tuple[Path | None, Path | None]:
         except (OSError, ValueError):
             continue
         entry = vendor / str(layout.get("entrypoint") or "bin/codex")
-        if entry.is_file():
-            return entry, vendor
+        for named in (entry, entry.with_name(f"{entry.name}.exe")):
+            if named.is_file():
+                return named, vendor
     return None, None
 
 

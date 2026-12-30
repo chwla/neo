@@ -176,7 +176,7 @@ class GenericMemoryAdapter:
         self,
         context: MemoryAdapterContext,
         *,
-        limit: int = 200,
+        limit: int | None = None,
         include_archived: bool = False,
     ) -> tuple[CanonicalMemorySnapshot, ...]:
         return self.coordinator.list_active_memories(

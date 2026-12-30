@@ -19,6 +19,9 @@ PermissionMode = Literal["plan", "normal", "auto"]
 # as a subprocess, while Neo keeps the session, the event log and the workspace.
 Executor = Literal["neo", "claude_code", "codex", "cursor", "antigravity"]
 
+#: What a chat may be set to: an engine by name, or the automatic choice between them.
+EngineChoice = Literal["auto", "neo", "claude_code", "codex", "cursor", "antigravity"]
+
 #: Executors that are an external process rather than Neo's own loop.
 EXTERNAL_EXECUTORS: frozenset[str] = frozenset({"claude_code", "codex", "cursor", "antigravity"})
 
@@ -29,6 +32,8 @@ EXTERNAL_EXECUTORS: frozenset[str] = frozenset({"claude_code", "codex", "cursor"
 StopReason = Literal[
     "verified_complete",
     "unverified_complete",
+    # The model stopped, was asked to go on, and stopped again with part of the task open.
+    "incomplete",
     "blocked",
     "failed",
     "cancelled",
@@ -59,6 +64,7 @@ ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running", "waiting_appro
 _STATUS_FOR_STOP: dict[str, SessionStatus] = {
     "verified_complete": "completed",
     "unverified_complete": "completed",
+    "incomplete": "completed",
     "blocked": "completed",
     "failed": "failed",
     "cancelled": "cancelled",

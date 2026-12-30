@@ -312,6 +312,7 @@ class MemoryRepository:
             domain_keys=domain_keys,
             project_id=project_id,
         ).order_by(
+            MemoryRecord.pinned.desc(),
             MemoryRecord.last_confirmed_at.desc(),
             MemoryRecord.updated_at.desc(),
             MemoryRecord.id.asc(),

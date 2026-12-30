@@ -112,21 +112,21 @@ export function ContextWindowIndicator({ message, contextWindowIndex, sessionTok
         className={`context-window-trigger${open ? " is-open" : ""}`}
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label="Context window usage"
-        title="Context window usage"
+        aria-label="How full this conversation is"
+        title="How full this conversation is"
         onClick={() => setOpen((current) => !current)}
       >
         <ContextRing pct={pct} />
-        <span className="context-window-pct-label">{pct === null ? "-" : `${Math.round(pct)}%`}</span>
+        <span className="context-window-pct-label">{pct === null ? "" : `${Math.round(pct)}%`}</span>
       </button>
       <span
         ref={menuRef}
         className={`context-window-menu${dropUp ? " drop-up" : ""}`}
         hidden={!open}
         role="dialog"
-        aria-label="Context window usage"
+        aria-label="How full this conversation is"
       >
-        <strong className="context-window-title">Context Window</strong>
+        <strong className="context-window-title">How full this conversation is</strong>
         {windowSize ? (
           <>
             <span className="ws-progress context-window-bar">
@@ -136,15 +136,15 @@ export function ContextWindowIndicator({ message, contextWindowIndex, sessionTok
               {formatCompactTokens(used)} used <span>{formatCompactTokens(windowSize)} total</span>
             </span>
             <span className="context-window-fact-row">
-              <span>Model</span>
-              <span>{message.model_name || "-"}</span>
+              <span>AI</span>
+              <span>{message.model_name || "Unknown"}</span>
             </span>
             <span className="context-window-fact-row">
-              <span>Usage</span>
+              <span>Used</span>
               <span>{pct.toFixed(1)}%</span>
             </span>
             <span className="context-window-fact-row">
-              <span>Window</span>
+              <span>Room in all</span>
               <span>{formatCompactTokens(windowSize)} tokens</span>
             </span>
           </>
@@ -152,16 +152,16 @@ export function ContextWindowIndicator({ message, contextWindowIndex, sessionTok
           <>
             <span className="context-window-totals">{formatCompactTokens(used)} tokens used</span>
             <span className="context-window-fact-row">
-              <span>Model</span>
-              <span>{message.model_name || "-"}</span>
+              <span>AI</span>
+              <span>{message.model_name || "Unknown"}</span>
             </span>
             <span className="context-window-fact-row">
-              <span>Maximum context</span>
+              <span>Room in all</span>
               <span>Unknown</span>
             </span>
             <p className="context-window-note">
-              Neo can measure the tokens currently used, but this model has no reliably known
-              maximum context size. Percentage usage is therefore unavailable.
+              This AI does not say how much it can hold at once, so Neo cannot show how
+              full it is.
             </p>
           </>
         )}

@@ -128,9 +128,10 @@ export default {
   //: brightest cell against Rain's 0.13. The gain is nonetheless the smallest,
   //: because a lift multiplies what is already there: at three, Vivid saturates
   //: an eighth of the cells it lights and the bells start reading as one flat
-  //: colour instead of tracking the swim. Two leaves a bell's core white-hot and
-  //: the rest of it modulated, which is what a luminous body looks like.
-  bloom: 2,
+  //: colour instead of tracking the swim. The bells carry their own light (see
+  //: `lift`), so the halo needs little: at two it was as bright as they are and
+  //: the shapes went soft in it.
+  bloom: 1.6,
 
   create({ width, height, palette, intensity }) {
     let w = width;
@@ -206,7 +207,9 @@ export default {
       const { accent, isLight, rgba, glowMode } = colours;
       //: Low alphas thin out over a light ground, where there is no additive
       //: light to help them; Paper needs a little more to read at all.
-      const lift = (isLight ? 1.35 : 1) * alpha;
+      //: And they glow: there are only a few of them in a wide dark sea, so each has
+      //: to be a light in it rather than a smudge. Colour, not size or number.
+      const lift = (isLight ? 1.35 : 1.8) * Math.min(1.2, alpha);
       const [domeW, domeH] = jelly.species.dome;
 
       const halfWidth = BASE * jelly.scale * domeW * (1 - 0.2 * squeeze);

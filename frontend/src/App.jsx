@@ -1,11 +1,15 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
-import { api } from "./api.js";
+import { api, pageOf } from "./api.js";
 import { COPY_FAILED_MESSAGE, copyText as copyToClipboard } from "./clipboard.js";
 import { useStableActions } from "./useStableActions.js";
 import { createRequestId, createSendGuard } from "./sendGuard.js";
+import { MemoryAsk } from "./MemoryAsk.jsx";
 import { MemoryNote } from "./MemoryNote.jsx";
+import ChatLines from "./ChatLines.jsx";
+import { MemoryQuestion, MemoryUsed } from "./MemoryUse.jsx";
+import { OPEN_MEMORY } from "./memoryStatus.js";
 import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
 import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
@@ -14,10 +18,12 @@ import { setGenerating, setPerformanceMode } from "./performance.js";
 import BackgroundTurnToast, { shouldNotify } from "./BackgroundTurnToast.jsx";
 import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer } from "./MobileShell.jsx";
 import { registerModal } from "./modalStack.js";
+import { useDialogFocus } from "./dialogFocus.js";
 import { visibleSystemNav } from "./systemNav.js";
 import { replaceRange } from "./voice/insertion.js";
 import { useDictation } from "./voice/useDictation.js";
 import ChatBackground from "./ChatBackground.jsx";
+import SceneSwitch from "./SceneSwitch.jsx";
 import { pulseField } from "./fieldPulse.js";
 import { DEFAULT_THEME_ID, applyTheme } from "./themes.js";
 import {
@@ -44,6 +50,7 @@ import {
   formatMessageTime,
   formatOutputTokens,
   formatResponseKind,
+  modelTitle,
   clearMessageHtmlCache,
   parseNeoTimestamp,
   renderMessageHtml,
@@ -83,6 +90,7 @@ const Projects = lazyPanel(() => import("./Projects.jsx"));
 const Research = lazyPanel(() => import("./Research.jsx"));
 const Tasks = lazyPanel(() => import("./Tasks.jsx"));
 const Calendar = lazyPanel(() => import("./Calendar.jsx"));
+const Workflows = lazyPanel(() => import("./Workflows.jsx"));
 const Files = lazyPanel(() => import("./Files.jsx"));
 const Gallery = lazyPanel(() => import("./Gallery.jsx"));
 const Repos = lazyPanel(() => import("./Repos.jsx"));
@@ -110,6 +118,7 @@ const PANEL_PRELOADS = {
   research: Research,
   notes: Notes,
   calendar: Calendar,
+  workflows: Workflows,
   gallery: Gallery,
   localModels: LocalModels,
   compareModels: CompareModels,
@@ -282,12 +291,21 @@ function NavIcon({ name }) {
     projects: ["M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2", "M3 8h18v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"],
     tasks: ["M5 4h14v16H5z", "m8 12 2 2 5-5"],
     calendar: ["M5 4h14v16H5z", "M5 9h14", "M8 2v4", "M16 2v4"],
+    workflows: ["M4 4h6v5H4z", "M14 15h6v5h-6z", "M7 9v5a3 3 0 0 0 3 3h4"],
     files: ["M6 2h8l4 4v16H6z", "M14 2v5h5"],
     repos: ["M4 4h6l2 3h8v13H4z", "M8 12h8", "M8 16h5"],
-    settings: ["M4 6h16", "M4 12h16", "M4 18h16"],
+    gallery: ["M4 5h16v14H4z", "m4 16 5-5 4 4 3-3 4 4", "M15.5 9h.01"],
+    localModels: ["M5 5h14v10H5z", "M3 19h18"],
+    compareModels: ["M4 5h6v14H4z", "M14 5h6v14h-6z"],
+    settings: ["M4 7h9", "M19 7h1", "M4 17h1", "M11 17h9", "M16 4.8v4.4", "M8 14.8v4.4"],
+    plus: ["M12 5v14", "M5 12h14"],
+    close: ["m6 6 12 12", "M18 6 6 18"],
+    shut: ["M4 5h16v14H4z", "M9.5 5v14"],
+    caret: ["m9 6 6 6-6 6"],
+    copy: ["M9 9h11v11H9z", "M15 9V4H4v11h5"],
   };
   return (
-    <svg className="system-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg className="system-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       {(paths[name] || paths.chat).map((path) => <path d={path} key={path} />)}
     </svg>
   );
@@ -345,10 +363,13 @@ export function Modal({
   }, [onClose]);
 
   useEffect(() => registerModal(() => closeRef.current?.()), []);
+  const dialogRef = useDialogFocus();
 
   const dialog = (
     <div className="modal-backdrop" role="presentation">
       <section
+        ref={dialogRef}
+        tabIndex={-1}
         className={`neo-dialog ${wide ? "neo-dialog-wide" : ""} ${className}`.trim()}
         role="dialog"
         aria-modal="true"
@@ -365,7 +386,7 @@ export function Modal({
           </div>
           <button className="dialog-close" onClick={onClose} aria-label="Close dialog (Escape)"
             title="Close (Esc)" type="button">
-            {"\u00d7"}
+            <NavIcon name="close" />
           </button>
         </div>
         {children}
@@ -374,10 +395,9 @@ export function Modal({
   );
 
   // Portalled to <body> rather than rendered in place. The composer that opens the
-  // workbench sets backdrop-filter, and that makes it the containing block for
-  // fixed-position descendants -- rendered inline, the dialog was trapped inside the
-  // composer strip with its title row and close button off-screen. Going through the
-  // body keeps every dialog anchored to the viewport wherever it is opened from.
+  // workbench has a z-index of its own, so a dialog rendered inside it would stack
+  // within the composer: under the sidebar and the messages' menus. Going through the
+  // body keeps every dialog on top wherever it is opened from.
   return typeof document === "undefined" ? dialog : createPortal(dialog, document.body);
 }
 
@@ -631,6 +651,7 @@ const SidebarChatRow = memo(function SidebarChatRow({
       <a
         className={classes.link}
         href={href}
+        aria-current={isActive ? "page" : undefined}
         onClick={(event) => handlePermalinkClick(event, () => onOpenChat(chat.id))}
       >
         {chat.pinned ? <span className="chat-item-pin" aria-label="Pinned" title="Pinned">{"\u25c6"}</span> : null}
@@ -697,13 +718,14 @@ export const Sidebar = memo(function Sidebar({
   onOpenNotes,
   onOpenTasks,
   onOpenCalendar,
+  onOpenWorkflows,
   onOpenGallery,
   onOpenLocalModels,
   onOpenCompareModels,
   //: Neo's AI is being set up: show how far it is (LocalAiCard.jsx).
   localSetupCard = false,
   onOpenLocalSetup,
-  //: The SYSTEM entries this profile turned off. Passed in rather than fetched
+  //: The places this profile turned off. Passed in rather than fetched
   //: here so the sidebar stays a rendering component and the settings panel can
   //: move it without a round trip.
   hiddenSystemItems = [],
@@ -805,6 +827,7 @@ export const Sidebar = memo(function Sidebar({
     research: onOpenResearch,
     notes: onOpenNotes,
     calendar: onOpenCalendar,
+    workflows: onOpenWorkflows,
     gallery: onOpenGallery,
     localModels: onOpenLocalModels,
     compareModels: onOpenCompareModels,
@@ -815,52 +838,38 @@ export const Sidebar = memo(function Sidebar({
     systemHandlers[item.id],
   ]);
 
-  // Minimised, the sidebar keeps only what you would reopen it for: the way
-  // home, a new chat, settings, and the control that brings it back. A drawer
-  // is never minimised; it is either open in full or out of the way.
+  // Minimised, the sidebar gives the scene its room and keeps every place one
+  // click away. A drawer is never minimised; it is open in full or out of the way.
   if (collapsed && !drawer) {
     return (
       <aside className="neo-sidebar neo-sidebar-rail">
         <button className="sidebar-rail-brand" type="button" onClick={onOpenChatHome} title="Neo" aria-label="Open chat home">
           <NeoLogo />
         </button>
-        <button
-          className="sidebar-rail-button"
-          type="button"
-          onClick={onToggleCollapsed}
-          aria-label="Expand sidebar"
-          aria-expanded={false}
-          title="Expand sidebar"
-        >
-          {"\u00bb"}
+        <button className="sidebar-rail-button" type="button" onClick={onToggleCollapsed} aria-label="Expand sidebar" aria-expanded={false} title="Expand sidebar">
+          <NavIcon name="shut" />
         </button>
-        <button
-          className="sidebar-rail-button"
-          type="button"
-          onClick={() => onNewChat()}
-          aria-label="New chat"
-          title="New chat"
-        >
-          +
+        <button className="sidebar-rail-button" type="button" onClick={() => onNewChat()} aria-label="New chat" title="New chat">
+          <NavIcon name="plus" />
         </button>
         {onOpenPalette && (
           <button className="sidebar-palette-button" type="button" onClick={onOpenPalette} aria-label="Go to a screen or run a command" title="Go to a screen or run a command">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" strokeWidth="2" />
-              <path d="m16 16 4.5 4.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-            </svg>
+            <NavIcon name="research" />
           </button>
         )}
         <div className="sidebar-spacer" />
-        <button
-          className="sidebar-rail-button"
-          type="button"
-          onClick={onOpenSettings}
-          data-preload="settings"
-          aria-label="Settings"
-          title="Settings"
-        >
-          {"\u2261"}
+        {systemItems.length ? (
+          <nav className="sidebar-rail-nav" aria-label="Neo system">
+            {systemItems.map(([id, label, onClick]) => (
+              <button className={activeView === id ? "sidebar-rail-button active" : "sidebar-rail-button"} type="button" onClick={onClick}
+                key={id} data-preload={id} aria-label={label} aria-current={activeView === id ? "page" : undefined} title={label}>
+                <NavIcon name={id} />
+              </button>
+            ))}
+          </nav>
+        ) : null}
+        <button className="sidebar-rail-button" type="button" onClick={onOpenSettings} data-preload="settings" aria-label="Settings" title="Settings">
+          <NavIcon name="settings" />
         </button>
       </aside>
     );
@@ -880,15 +889,12 @@ export const Sidebar = memo(function Sidebar({
         </button>
         {onOpenPalette && !drawer && (
           <button className="sidebar-palette-button" type="button" onClick={onOpenPalette} aria-label="Go to a screen or run a command" title="Go to a screen or run a command">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" strokeWidth="2" />
-              <path d="m16 16 4.5 4.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-            </svg>
+            <NavIcon name="research" />
           </button>
         )}
         {drawer ? (
           <button className="sidebar-collapse-button" type="button" onClick={drawer.onClose} aria-label="Close navigation" title="Close navigation">
-            {"\u00d7"}
+            <NavIcon name="close" />
           </button>
         ) : (
           <button
@@ -899,20 +905,21 @@ export const Sidebar = memo(function Sidebar({
             aria-expanded
             title="Minimise sidebar"
           >
-            {"\u00ab"}
+            <NavIcon name="shut" />
           </button>
         )}
       </div>
       <div className="sidebar-primary-action">
         {/* Always a chat outside every project, whichever one is open; each
             project's own "+ New Chat" is how to start one inside it. */}
-        <NeoButton className="w-full" onClick={() => onNewChat()}>
-          + New chat
+        <NeoButton onClick={() => onNewChat()}>
+          <NavIcon name="plus" />
+          New chat
         </NeoButton>
       </div>
       <label className="sidebar-search">
         <NavIcon name="research" />
-        <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search..." aria-label="Search conversations" />
+        <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search chats" aria-label="Search conversations" />
       </label>
 
       {showNewProjectForm && (
@@ -932,7 +939,7 @@ export const Sidebar = memo(function Sidebar({
             <input
               value={projectName}
               onChange={(event) => setProjectName(event.target.value)}
-              placeholder="Research, work, ideas..."
+              placeholder="Trip to Lisbon"
             />
           </label>
           <div className="sidebar-form-actions">
@@ -954,7 +961,7 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       {/* The label names what the controls act on: this header owns the project list,
-          and CHATS below is its own section. Collapsing lives on the label itself so the
+          and Chats below is its own section. Collapsing lives on the label itself so the
           only button left is "+", which can no longer be confused with the toggle. */}
       <div className="sidebar-section sidebar-section-row">
         <button
@@ -964,10 +971,8 @@ export const Sidebar = memo(function Sidebar({
           title={projectsCollapsed ? "Show projects" : "Hide projects"}
           onClick={() => setProjectsCollapsed((collapsed) => !collapsed)}
         >
-          <span className="sidebar-section-caret" aria-hidden="true">
-            {projectsCollapsed ? "\u25B8" : "\u25BE"}
-          </span>
-          PROJECTS
+          Projects
+          <NavIcon name="caret" />
         </button>
         <button
           className="sidebar-section-toggle"
@@ -976,11 +981,11 @@ export const Sidebar = memo(function Sidebar({
           title="Create project"
           onClick={onToggleProjectForm}
         >
-          +
+          <NavIcon name="plus" />
         </button>
       </div>
       {projectsCollapsed ? null : filteredProjects.length === 0 ? (
-        <p className="sidebar-caption">No projects yet.</p>
+        <p className="sidebar-caption">{query ? "No projects match." : "A project keeps chats, notes and files together."}</p>
       ) : (
         filteredProjects.map((project) => (
           <details
@@ -1001,7 +1006,7 @@ export const Sidebar = memo(function Sidebar({
                   onDeleteProject(project);
                 }}
               >
-                X
+                <NavIcon name="close" />
               </button>
             </summary>
             <button
@@ -1009,7 +1014,7 @@ export const Sidebar = memo(function Sidebar({
               type="button"
               onClick={() => onNewChat(project.id)}
             >
-              + New Chat
+              New chat in this project
             </button>
             {project.chats.map((chat) => (
               <SidebarChatRow
@@ -1038,19 +1043,17 @@ export const Sidebar = memo(function Sidebar({
           title={chatsCollapsed ? "Show chats" : "Hide chats"}
           onClick={() => setChatsCollapsed((collapsed) => !collapsed)}
         >
-          <span className="sidebar-section-caret" aria-hidden="true">
-            {chatsCollapsed ? "\u25B8" : "\u25BE"}
-          </span>
-          CHATS
+          Chats
+          <NavIcon name="caret" />
         </button>
       </div>
       {/* Ten rows tall and scrolling inside itself, however many chats there
           are. The whole history stays in the list -- nothing is put away for
-          being far down it -- and the sidebar below (SYSTEM, Settings, the
+          being far down it -- and the sidebar below (the places, Settings, the
           profile) keeps its place instead of being pushed off the bottom by a
           long history. */}
       {chatsCollapsed ? null : filteredChats.length === 0 ? (
-        <p className="sidebar-caption">No chats yet.</p>
+        <p className="sidebar-caption">{query ? "No chats match." : "Your chats will be listed here."}</p>
       ) : (
         <div className="sidebar-scroll-list">
           {filteredChats.map((chat) => (
@@ -1085,16 +1088,14 @@ export const Sidebar = memo(function Sidebar({
               title={archiveOpen ? "Hide archived chats" : "Show archived chats"}
               onClick={() => setArchiveOpen((open) => !open)}
             >
-              <span className="sidebar-section-caret" aria-hidden="true">
-                {archiveOpen ? "\u25BE" : "\u25B8"}
-              </span>
-              ARCHIVED
+              Archived
               <span className="sidebar-section-count">{archivedCount}</span>
+              <NavIcon name="caret" />
             </button>
           </div>
           {archiveOpen ? (
             archiveLoading && archived.length === 0 ? (
-              <p className="sidebar-caption">Loading...</p>
+              <p className="sidebar-caption">Loading</p>
             ) : archiveError ? (
               <p className="sidebar-caption">{archiveError}</p>
             ) : filteredArchived.length === 0 ? (
@@ -1125,20 +1126,16 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="sidebar-spacer" />
       {localSetupCard ? <LocalAiCard onOpen={onOpenLocalSetup} /> : null}
-      {/* Heading and list together: a section label over nothing is worse than no
-          section, and "SYSTEM" with an empty space under it reads as a list that
-          failed to load rather than one that was emptied on purpose. */}
       {systemItems.length ? (
-        <>
-          <div className="sidebar-section">SYSTEM</div>
           <nav className="system-nav" aria-label="Neo system">
             {systemItems.map(([id, label, onClick]) => (
-              <button className={activeView === id ? "active" : ""} type="button" onClick={onClick} key={id} data-preload={id}>
+              <button className={activeView === id ? "active" : ""} type="button" onClick={onClick} key={id} data-preload={id}
+                aria-current={activeView === id ? "page" : undefined}>
+                <NavIcon name={id} />
                 <span>{label}</span>
               </button>
             ))}
           </nav>
-        </>
       ) : null}
       <div className="sidebar-footer">
         <button className={activeView === "settings" ? "sidebar-settings active" : "sidebar-settings"} type="button" onClick={onOpenSettings} data-preload="settings">
@@ -1223,6 +1220,7 @@ export function ChatMessage({
   onToggleThinking,
   thinkingOpen,
   onOpenCalendar,
+  onOpenSettings,
   onOpenGalleryItem,
   onProposalResolved,
   agentRun,
@@ -1287,18 +1285,94 @@ export function ChatMessage({
   // While the run works the answer has not been written yet, so there is no
   // bubble to show -- the trace above is the whole turn.
   const hideEmptyBubble = isAgentTurn && !message.content?.trim();
+  const actionsMenu = (
+    <MessageActionsMenu label={isUser ? "Message actions" : "Response actions"}>
+      <button type="button" onClick={() => onCopy(message.content)}>
+        Copy
+      </button>
+      <button type="button" onClick={() => onAgentFork?.(message)}>
+        New chat from here
+      </button>
+      {isUser ? (
+        <button type="button" onClick={() => onEdit(message)}>
+          Edit
+        </button>
+      ) : isAgentTurn ? (
+        <>
+          <button type="button" onClick={() => onToggleThinking(message.id)}>
+            {thinkingOpen ? "Hide thinking" : "Show thinking"}
+          </button>
+          {/* Only offered when this run actually produced changes, so
+              the menu never shows an action that would do nothing. */}
+          {hasChanges && delivery?.mode !== "private_scoped" ? (
+            <button type="button" onClick={() => onAgentDeliver?.(run, "patch")}>
+              {patchOpen ? "Hide changes" : "Show changes"}
+            </button>
+          ) : null}
+          {delivery?.mode === "private_scoped" ? (
+            <button type="button" onClick={() => onAgentReviewScoped?.(run)}>
+              Review changes
+            </button>
+          ) : null}
+          {hasChanges && delivery?.mode !== "live" && delivery?.deliverable?.length ? (
+            <button type="button" onClick={() => onAgentDeliver?.(run, "working_tree")}>
+              Apply changes
+            </button>
+          ) : null}
+          {canUndo ? (
+            <button
+              type="button"
+              className="row-actions-danger"
+              onClick={() => onAgentUndo?.(run)}
+            >
+              Undo this run
+            </button>
+          ) : null}
+          {hasChanges && delivery?.mode === "live" && delivery?.undo_unavailable_reason ? (
+            // Said, not just withheld: a missing button reads as a bug.
+            <span className="agent-undo-unavailable" role="note">
+              {delivery.undo_unavailable_reason}
+            </span>
+          ) : null}
+        </>
+      ) : isCompactionSummary ? null : (
+        <>
+          <button
+            type="button"
+            disabled={!previousUser}
+            onClick={() => previousUser && onRerun(previousUser.content)}
+          >
+            Ask again
+          </button>
+          <button
+            type="button"
+            title={
+              hasThinking
+                ? "Show the model reasoning returned for this response"
+                : "Explain why reasoning is unavailable for this response"
+            }
+            onClick={() => onToggleThinking(message.id)}
+          >
+            {thinkingOpen ? "Hide thinking" : "Show thinking"}
+          </button>
+        </>
+      )}
+    </MessageActionsMenu>
+  );
 
   return (
     <article className={`neo-chat-message ${isUser ? "user" : "assistant"}${isAgentTurn ? " agent-turn-message" : ""}${isCompactionSummary ? " compaction-summary-message" : ""}${arriving ? " is-arriving" : ""}`}>
       <div className="message-stack">
-        <span className="message-sender">{isUser ? "You" : senderName(runExecutor)}</span>
+        {/* Who is speaking shows in where the words stand. It is only written out
+            when it is somebody other than the two of you. */}
+        <span className={runExecutor === "neo" ? "sr-only" : "message-sender"}>{isUser ? "You" : senderName(runExecutor)}</span>
         {isAgentTurn ? (
           <AgentTurn
             run={run}
             entries={agentEntries}
             traceOpen={thinkingOpen}
             busy={agentBusy}
-            onDecide={onAgentDecide}
+            onDecide={(decision, predicate) => onAgentDecide(run, decision, predicate)}
             patch={patchOpen ? agentPatch : ""}
             onClosePatch={onCloseAgentPatch}
           />
@@ -1331,7 +1405,7 @@ export function ChatMessage({
             {isCompactionSummary && (
               <div className="compaction-summary-header">
                 <CompactIcon />
-                <span>Conversation compacted</span>
+                <span>Conversation shortened</span>
                 {Number.isFinite(message.metadata?.compacted_message_count) ? (
                   <span className="compaction-summary-count">
                     {message.metadata.compacted_message_count} earlier message
@@ -1359,15 +1433,28 @@ export function ChatMessage({
                 onOpenCalendar={onOpenCalendar}
               />
             ) : null}
-            {message.metadata?.timings?.cloud ? (
-              <div className="message-cloud">Answered by a cloud model: {message.metadata.timings.cloud}</div>
+            {message.response_kind === "computer_offer" && onOpenSettings ? (
+              <button type="button" className="neo-button primary message-offer" onClick={() => onOpenSettings("computer")}>
+                Open Settings
+              </button>
             ) : null}
+            {message.metadata?.timings?.cloud ? (
+              <div className="message-cloud">Answered online by {message.metadata.timings.cloud}</div>
+            ) : null}
+            {isUser ? null : <MemoryQuestion message={message} />}
+            {isUser ? null : <MemoryAsk message={message} />}
             {message.failed && (
               <div className="chat-message-status">Not sent. Edit and try again.</div>
             )}
             {/* The turn's own record -- when it was sent, what answered, and what
                 you can do with it -- rides inside the bubble it belongs to. */}
             <div className="message-footer">
+              {isUser || isCompactionSummary ? null : (
+                <button type="button" className="message-copy" onClick={() => onCopy(message.content)} aria-label="Copy reply" title="Copy reply">
+                  <NavIcon name="copy" />
+                </button>
+              )}
+              {isUser ? null : actionsMenu}
               {sentAt ? <time className="message-time">{sentAt}</time> : null}
               {metadataItems.length > 0 || !isUser ? (
                 <span className="message-meta">
@@ -1381,79 +1468,9 @@ export function ChatMessage({
                   ) : null}
                 </span>
               ) : null}
-              {isUser || isAgentTurn ? null : <MemoryNote message={message} />}
-              <MessageActionsMenu label={isUser ? "Message actions" : "Response actions"}>
-                <button type="button" onClick={() => onCopy(message.content)}>
-                  Copy
-                </button>
-                <button type="button" onClick={() => onAgentFork?.(message)}>
-                  Fork conversation
-                </button>
-                {isUser ? (
-                  <button type="button" onClick={() => onEdit(message)}>
-                    Edit
-                  </button>
-                ) : isAgentTurn ? (
-                  <>
-                    <button type="button" onClick={() => onToggleThinking(message.id)}>
-                      {thinkingOpen ? "Hide thinking" : "View thinking"}
-                    </button>
-                    {/* Only offered when this run actually produced changes, so
-                        the menu never shows an action that would do nothing. */}
-                    {hasChanges && delivery?.mode !== "private_scoped" ? (
-                      <button type="button" onClick={() => onAgentDeliver?.(run, "patch")}>
-                        {patchOpen ? "Hide diff" : "View diff"}
-                      </button>
-                    ) : null}
-                    {delivery?.mode === "private_scoped" ? (
-                      <button type="button" onClick={() => onAgentReviewScoped?.(run)}>
-                        Review changes
-                      </button>
-                    ) : null}
-                    {hasChanges && delivery?.mode !== "live" && delivery?.deliverable?.length ? (
-                      <button type="button" onClick={() => onAgentDeliver?.(run, "working_tree")}>
-                        Apply changes
-                      </button>
-                    ) : null}
-                    {canUndo ? (
-                      <button
-                        type="button"
-                        className="row-actions-danger"
-                        onClick={() => onAgentUndo?.(run)}
-                      >
-                        Undo this run
-                      </button>
-                    ) : null}
-                    {hasChanges && delivery?.mode === "live" && delivery?.undo_unavailable_reason ? (
-                      // Said, not just withheld: a missing button reads as a bug.
-                      <span className="agent-undo-unavailable" role="note">
-                        {delivery.undo_unavailable_reason}
-                      </span>
-                    ) : null}
-                  </>
-                ) : isCompactionSummary ? null : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={!previousUser}
-                      onClick={() => previousUser && onRerun(previousUser.content)}
-                    >
-                      Rerun
-                    </button>
-                    <button
-                      type="button"
-                      title={
-                        hasThinking
-                          ? "Show the model reasoning returned for this response"
-                          : "Explain why reasoning is unavailable for this response"
-                      }
-                      onClick={() => onToggleThinking(message.id)}
-                    >
-                      {thinkingOpen ? "Hide thinking" : "View thinking"}
-                    </button>
-                  </>
-                )}
-              </MessageActionsMenu>
+              {isUser ? null : <MemoryUsed message={message} />}
+              {isUser ? null : <MemoryNote message={message} />}
+              {isUser ? actionsMenu : null}
             </div>
             {!isUser && !isAgentTurn && !isCompactionSummary && thinkingOpen && (
               <div className="thinking-panel">
@@ -1568,16 +1585,16 @@ export const PendingAssistantMessage = memo(function PendingAssistantMessage({ g
   return (
     <article className={`neo-chat-message assistant thinking${arriving ? " is-arriving" : ""}`}>
       <div className="message-stack">
-        <span className="message-sender">Neo</span>
+        <span className="sr-only">Neo</span>
         <div className="message-bubble pending-message-bubble">
         <div className="pending-message-header">
-          <span>Neo is generating</span>
+          <span>{hasContent ? "Writing" : "Thinking"}</span>
           <GenerationTimer startedAt={startedAt} />
         </div>
         <div className="thinking-panel live-thinking-panel">
           {hasThinking
             ? <ThinkingBody text={generation.thinking} />
-            : (generation?.statusDetail || "Waiting for response...")}
+            : (generation?.statusDetail || "Reading your message")}
         </div>
         {hasContent && (
           // Rendered while streaming too, so a code block does not appear only once the
@@ -1651,10 +1668,10 @@ function AttachFilesAction({ attaching, disabled, onPick }) {
       className="composer-menu-action chat-attach-button"
       onClick={onPick}
       disabled={disabled || attaching}
-      title="Attach files"
-      aria-label="Attach files"
+      title="Add files"
+      aria-label="Add files"
     >
-      <span>{attaching ? "Attaching…" : "Attach files"}</span>
+      <span>{attaching ? "Adding files" : "Add files"}</span>
     </button>
   );
 }
@@ -1681,9 +1698,9 @@ function CompactConversationAction({ compacting, disabled, onCompact }) {
       onClick={onCompact}
       disabled={disabled || compacting}
       title="Summarize older messages to reduce context window usage."
-      aria-label={compacting ? "Compacting conversation" : "Compact conversation"}
+      aria-label={compacting ? "Shortening this conversation" : "Shorten this conversation"}
     >
-      <span>{compacting ? "Compacting…" : "Compact conversation"}</span>
+      <span>{compacting ? "Shortening" : "Shorten this conversation"}</span>
     </button>
   );
 }
@@ -1832,6 +1849,11 @@ function SubmitArrowIcon() {
  */
 export function engineOptions(executor = "neo", externalAgents = []) {
   const options = [{ id: "neo", name: "Neo", available: true }];
+  // Neo's choice between the person's own plans. Offered once there is a plan to choose;
+  // always usable, because Neo does the task itself when no plan can.
+  if (executor === "auto" || externalAgents.some((agent) => agent.available)) {
+    options.push({ id: "auto", name: "Automatic", available: true });
+  }
   for (const agent of externalAgents) {
     if (agent.available || agent.id === executor) {
       options.push({ id: agent.id, name: agent.name, available: Boolean(agent.available) });
@@ -1862,10 +1884,19 @@ export function withEngineSetting(current, executor, value) {
   return next;
 }
 
+/** Ways to begin: what the button says, and the words it puts in the box. */
+const OPENINGS = [
+  ["Write an email", "Write a short email to "],
+  ["Explain something", "Explain how "],
+  ["Plan a weekend", "Plan a weekend in "],
+  ["Look something up", "Look up "],
+  ["Remember something", "Remember that I "],
+];
+
 /**
- * The composer is one rounded terminal-green card: the objective/message on the
- * first line with the model picker opposite it, and a control row underneath --
- * tools on the left, mode switch and send on the right.
+ * The composer is one solid object lying across the sheet: the message first,
+ * and under it what the next turn will be on the left, who answers and send on
+ * the right.
  */
 /**
  * Memoized: NeoApp hands it stable handler wrappers (`composerActions`) and
@@ -1873,6 +1904,8 @@ export function withEngineSetting(current, executor, value) {
  * chips, a running turn -- and not for a streamed token or an unrelated click.
  */
 export const ChatComposer = memo(function ChatComposer({
+  //: Nothing said yet: the box stands in the scene and offers ways to begin.
+  home = false,
   disabled,
   value,
   onChange,
@@ -1967,7 +2000,9 @@ export const ChatComposer = memo(function ChatComposer({
   // choosing anything on an agent turn -- it would be a control whose value the
   // turn ignores, sitting where the answer's author is named. It comes back the
   // moment the turn would be Neo's again, which is either mode.
-  const externalEngine = mode === "agent" && executor !== "neo";
+  // Automatic is not one engine: it has no model of its own to set, and Neo's model is the
+  // one that steps in when every plan is used up.
+  const externalEngine = mode === "agent" && executor !== "neo" && executor !== "auto";
   // A recording is running, or the take it produced is still being transcribed.
   // Either way dictation owns the send slot -- see the note where that is chosen.
   const dictating = Boolean(dictation?.recording || dictation?.busy);
@@ -2141,8 +2176,15 @@ export const ChatComposer = memo(function ChatComposer({
     setMenuOpen(false);
   }, [mode]);
 
+  // A way to begin is the first words of a message, never a message of its own.
+  function begin(text) {
+    pendingCaretRef.current = text.length;
+    onChange(text);
+    textareaRef.current?.focus();
+  }
+
   return (
-    <div className={`chat-input-wrap ${mode === "agent" ? "agent-mode" : "chatbot-mode"}`}>
+    <div className={`chat-input-wrap ${mode === "agent" ? "agent-mode" : "chatbot-mode"}${home ? " is-home" : ""}`}>
       <div className="chat-input-shell">
         {images.length > 0 ? (
           <div className="chat-attachments chat-attachment-images">
@@ -2294,402 +2336,407 @@ export const ChatComposer = memo(function ChatComposer({
           </div>
         ) : null}
         <form className="chat-input-form" onSubmit={onSubmit}>
-          <div className="composer-head">
-            <div className="composer-tools">
-              <input
-                ref={attachInputRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(event) => {
-                  const picked = Array.from(event.target.files || []);
-                  event.target.value = "";
-                  if (picked.length) onAttachFiles?.(picked);
-                }}
-              />
-              <button
-                ref={menuButtonRef}
-                type="button"
-                className={`composer-tool composer-menu-button${menuOpen ? " is-open" : ""}`}
-                onClick={() => setMenuOpen((open) => !open)}
-                aria-expanded={menuOpen}
-                aria-haspopup="true"
-                aria-controls="composer-menu"
-                aria-label={menuOpen ? "Close the composer menu" : "Open the composer menu"}
-                title="More"
-              >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-                  strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M12 5v14" />
-                  <path d="M5 12h14" />
-                </svg>
-              </button>
-              <div
-                ref={menuRef}
-                id="composer-menu"
-                className="composer-menu"
-                aria-label="Composer options"
-                hidden={!menuOpen}
-              >
-                {mode === "agent" ? (
-                  <>
-                    <label className="agent-chip">
-                      <span className="agent-chip-label">Repo</span>
-                      <select value={selectedRepoId} onChange={(event) => onRepoChange(event.target.value)}
-                        disabled={disabled} aria-label="Select repository for agent"
-                        title="The folder agent turns in this chat work on. Without one they can still search, fetch and remember.">
-                        <option value="">No repository</option>
-                        {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
-                      </select>
-                    </label>
-                    <label className="agent-chip">
-                      <span className="agent-chip-label">Mode</span>
-                      <select value={agentMode} onChange={(event) => onAgentModeChange(event.target.value)}
-                        disabled={disabled} aria-label="Select permission mode">
-                        <option value="plan">Plan · propose only</option>
-                        <option value="normal">Normal · ask first</option>
-                        <option value="auto">Auto · no prompts</option>
-                      </select>
-                    </label>
-                    <label className="agent-chip">
-                      <span className="agent-chip-label">Engine</span>
-                      <select value={executor} onChange={(event) => onExecutorChange(event.target.value)}
-                        disabled={disabled} aria-label="Select agent engine"
-                        title="Which engine runs agent turns in this chat. A coding CLI appears here once you have signed in to it in Settings, and runs on your own subscription in the attached folder.">
-                        {/* Only engines that would actually run the next turn.
-                            Picking one here is a switch and nothing else -- no
-                            sign-in, no browser, no waiting. */}
-                        {engineChoices.map((choice) => (
-                          <option key={choice.id} value={choice.id}>{choice.name}</option>
-                        ))}
-                      </select>
-                    </label>
-                    <button
-                      type="button"
-                      className={engineBroken ? "agent-engine-link is-broken" : "agent-engine-link"}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onOpenEngineSettings?.();
-                      }}
-                      /* Three jobs, one line. The picker no longer advertises
-                         engines you cannot use, so this says they exist; it
-                         points at the one place they are set up; and when the
-                         engine this chat is on has stopped working, it says so
-                         instead -- which is the only warning there would be. */
-                      title="Sign in to a coding CLI so it can run agent turns in this chat."
-                    >
-                      {engineBroken
-                        ? `${activeChoice.name} is not connected. Set it up in Settings`
-                        : hasConnectedEngine
-                          ? "Manage engines in Settings"
-                          : "Connect a coding CLI…"}
-                    </button>
-                    {externalEngine ? (
-                      <>
-                        {/* Both chips work the same way: the empty value sends
-                            no flag, so whatever the CLI is already configured
-                            to use applies. That row is *named after the setting
-                            it resolves to* rather than labelled "Default" --
-                            the model the turn will run on is the useful thing
-                            to read, and the word added nothing to it. */}
-                        <label className="agent-chip">
-                          <span className="agent-chip-label">Model</span>
-                          <select
-                            value={externalModel}
-                            onChange={(event) => onExternalModelChange?.(event.target.value)}
-                            disabled={disabled}
-                            aria-label="Select engine model"
-                            title="Which model this engine runs on. The first entry is the one its own CLI configuration is set to."
-                          >
-                            <option value="">{engineModels?.default || "Automatic"}</option>
-                            {(engineModels?.options || []).map((option) => (
-                              <option key={option.id} value={option.id}>{option.id}</option>
-                            ))}
-                          </select>
-                        </label>
-                        <label className="agent-chip">
-                          <span className="agent-chip-label">Effort</span>
-                          <select
-                            value={externalEffort}
-                            onChange={(event) => onExternalEffortChange?.(event.target.value)}
-                            disabled={disabled}
-                            aria-label="Select engine effort"
-                            title="How hard this engine reasons before answering. The first entry is the level its own CLI configuration is set to."
-                          >
-                            <option value="">{engineModels?.effort_default || "Automatic"}</option>
-                            {(engineModels?.efforts || []).map((level) => (
-                              <option key={level} value={level}>{level}</option>
-                            ))}
-                          </select>
-                        </label>
-                      </>
-                    ) : null}
-                    <label className="agent-chip">
-                      <span className="agent-chip-label">Agent</span>
-                      <select value={selectedAgentDefinitionId} onChange={(event) => onAgentDefinitionChange(event.target.value)}
-                        disabled={disabled} aria-label="Select agent definition">
-                        <option value="general">General</option>
-                        {agentDefinitions.filter((agent) => agent.name !== "general").map((agent) => <option key={agent.id} value={agent.id}>{agent.display_name || agent.name}</option>)}
-                      </select>
-                    </label>
-                    {activeExecutor?.notes?.length ? (
-                      /* Collapsed. The caveats are real and stay available in
-                         full, but rendered open they were the largest thing in
-                         the menu and the only thing that changed on success --
-                         which made a working engine look like a broken one. */
-                      <details className="agent-executor-note">
-                        <summary>Runs under {activeExecutor.name}&apos;s own permissions</summary>
-                        <span className="agent-executor-note-list">
-                          {activeExecutor.notes.map((note) => (
-                            <span key={note}>{note}</span>
-                          ))}
-                        </span>
-                      </details>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="composer-menu-action agent-folder-button"
-                      data-preload="openFolder"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onOpenFolder?.();
-                      }}
-                      disabled={disabled || folderAttaching}
-                      title="Open a folder on this computer. The agent edits it directly."
-                      aria-label={folderAttaching ? "Opening a folder" : "Open a folder"}
-                    >
-                      <span>{folderAttaching ? "Opening a folder…" : "Open a folder"}</span>
-                    </button>
-                    <AttachFilesAction
-                      attaching={attaching}
-                      disabled={disabled}
-                      onPick={() => {
-                        setMenuOpen(false);
-                        attachInputRef.current?.click();
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="composer-menu-action agent-tools-button"
-                      data-preload="chatTools"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onOpenToolsPanel?.();
-                      }}
-                      /* Not disabled when it does not apply: the toggles still
-                         govern Neo's own turns in this chat, and a dead control
-                         would misrepresent that. What changes is the label, so
-                         the limit is stated rather than discovered. */
-                      disabled={disabled}
-                      title={
-                        toolTogglesApply
-                          ? "Choose which tools the agent can use in this chat, or add a new one."
-                          : `${activeExecutor?.name || "This engine"} manages its own tools, so these toggles apply to Neo's turns only.`
-                      }
-                      aria-label="Tools"
-                    >
-                      <span>{toolTogglesApply ? "Tools" : "Tools (Neo turns only)"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="composer-menu-action agent-skills-button"
-                      data-preload="skills"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onOpenSkillsPanel?.();
-                      }}
-                      disabled={disabled}
-                      title="Choose which skills agent turns in this chat can use, or add a new one."
-                      aria-label="Skills"
-                    >
-                      <span>Skills</span>
-                    </button>
-                    {externalEngine ? (
-                      <button
-                        type="button"
-                        className="composer-menu-action"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenDisclosurePicker?.();
-                        }}
-                        disabled={disabled}
-                      >
-                        <span>Add from Neo…</span>
-                      </button>
-                    ) : null}
-                    {externalEngine ? (
-                      <button type="button" className="composer-menu-action"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenDisclosureGrants?.();
-                        }} disabled={disabled}>
-                        Review shared context
-                      </button>
-                    ) : null}
-                    {externalEngine && disclosureSource ? (
-                      <button type="button" className="composer-menu-action"
-                        onClick={onClearDisclosure} disabled={disabled}>
-                        Remove shared {disclosureSource.kind === "note"
-                          ? `note ${disclosureSource.title}` : `message #${disclosureSource.id}`}
-                      </button>
-                    ) : null}
-                    {/* Hidden rather than disabled, which is the opposite of
-                        the Tools button above -- and the difference is real. Tool
-                        toggles still govern Neo's own turns when the engine
-                        ignores them, so a dead control there would misrepresent
-                        something that is happening. Here there is nothing behind
-                        the button at all until a CLI is connected: usage is a
-                        fact about the CLI that is signed in, and with none of
-                        them signed in there is no allowance to report. */}
-                    {hasConnectedEngine ? (
-                      <button
-                        type="button"
-                        className="composer-menu-action agent-usage-button"
-                      data-preload="usage"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenUsagePanel?.();
-                        }}
-                        disabled={disabled}
-                        title="How much of your coding CLI subscription limits are used."
-                        aria-label="Usage"
-                      >
-                        <span>Usage</span>
-                      </button>
-                    ) : null}
-                    <CompactConversationAction
-                      compacting={compacting}
-                      disabled={disabled}
-                      onCompact={() => {
-                        setMenuOpen(false);
-                        onCompactConversation?.();
-                      }}
-                    />
-                  </>
-                ) : (
-                  <>
-                    <AttachFilesAction
-                      attaching={attaching}
-                      disabled={disabled}
-                      onPick={() => {
-                        setMenuOpen(false);
-                        attachInputRef.current?.click();
-                      }}
-                    />
-                    <CompactConversationAction
-                      compacting={compacting}
-                      disabled={disabled}
-                      onCompact={() => {
-                        setMenuOpen(false);
-                        onCompactConversation?.();
-                      }}
-                    />
-                  </>
-                )}
-              </div>
+          {home && mode !== "agent" && !value.trim() ? (
+            <div className="composer-openings" role="group" aria-label="Ways to begin">
+              {OPENINGS.map(([label, text]) => (
+                <button type="button" key={label} disabled={disabled} onClick={() => begin(text)}>{label}</button>
+              ))}
             </div>
-            <textarea
-              ref={textareaRef}
-              value={value}
-              onChange={(event) => onChange(event.target.value)}
-              placeholder={
-                steering
-                  ? "Steer the agent …"
-                  : mode === "agent"
-                    ? "What should the agent work on?"
-                    : "Message Neo …"
-              }
-              rows={1}
-              disabled={disabled}
-              onFocus={onComposerFocus}
-              onKeyDown={(event) => {
-                /* Dictation owns both keys while it runs. Escape cancels it rather
-                   than blurring the box, and Enter finishes it *without sending* --
-                   finalising and then submitting would put a variable pause between
-                   the keypress and the message, and would send text the user never
-                   got to read, which is the one thing this feature must not do.
-                   Handled here rather than through the modal stack: the keyboard
-                   engine goes inert whenever anything is on that stack, which would
-                   disable the very shortcut needed to stop. */
-                if (dictation?.recording) {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    dictation.cancel();
-                    return;
-                  }
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    dictation.stop();
-                    return;
-                  }
+          ) : null}
+          <textarea
+            ref={textareaRef}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            placeholder={
+              steering
+                ? "Add to the task Neo is doing"
+                : mode === "agent"
+                  ? "What should Neo do?"
+                  : "Message Neo"
+            }
+            rows={1}
+            disabled={disabled}
+            onFocus={onComposerFocus}
+            onKeyDown={(event) => {
+              /* Dictation owns both keys while it runs. Escape cancels it rather
+                 than blurring the box, and Enter finishes it *without sending* --
+                 finalising and then submitting would put a variable pause between
+                 the keypress and the message, and would send text the user never
+                 got to read, which is the one thing this feature must not do.
+                 Handled here rather than through the modal stack: the keyboard
+                 engine goes inert whenever anything is on that stack, which would
+                 disable the very shortcut needed to stop. */
+              if (dictation?.recording) {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  dictation.cancel();
+                  return;
                 }
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
+                  dictation.stop();
+                  return;
                 }
-              }}
-              /* Ctrl+V is how a screenshot actually arrives. Without this the
-                 only way in is the file picker, which means saving the capture
-                 to disk first. */
-              onPaste={(event) => {
-                const pasted = Array.from(event.clipboardData?.items ?? [])
-                  .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-                  .map((item) => item.getAsFile())
-                  .filter(Boolean);
-                if (!pasted.length) return;
+              }
+              if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
-                onAttachFiles?.(pasted);
-              }}
-            />
-            {externalEngine ? null : (
-            <div className="chat-llm-picker">
-              <select
-                value={llmId || ""}
-                onChange={(event) => onLlmChange(event.target.value)}
-                disabled={disabled}
-                aria-label="Choose LLM"
-              >
-                {[["On this computer", true], ["Sent to another service", false]].map(([label, here]) => {
-                  const group = llms.filter((llm) => llm.enabled && (llm.on_this_computer !== false) === here
-                    && (llm.available !== false || llm.id === llmId));
-                  return group.length ? (
-                    <optgroup key={label} label={label}>
-                      {group.map((llm) => <option key={llm.id} value={llm.id}>{modelName(llm)}</option>)}
-                    </optgroup>
-                  ) : null;
-                })}
-              </select>
-              <svg className="chat-llm-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="m6 15 6-6 6 6" />
-              </svg>
-            </div>
-            )}
-          </div>
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+            /* Ctrl+V is how a screenshot actually arrives. Without this the
+               only way in is the file picker, which means saving the capture
+               to disk first. */
+            onPaste={(event) => {
+              const pasted = Array.from(event.clipboardData?.items ?? [])
+                .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+                .map((item) => item.getAsFile())
+                .filter(Boolean);
+              if (!pasted.length) return;
+              event.preventDefault();
+              onAttachFiles?.(pasted);
+            }}
+          />
           <div className="composer-foot">
             {/* What the next turn will be, kept away from the button that sends
                 it: the choice is made before typing, the send after it. */}
             <div className="composer-choice-group">
+              <div className="composer-tools">
+                <input
+                  ref={attachInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(event) => {
+                    const picked = Array.from(event.target.files || []);
+                    event.target.value = "";
+                    if (picked.length) onAttachFiles?.(picked);
+                  }}
+                />
+                <button
+                  ref={menuButtonRef}
+                  type="button"
+                  className={`composer-tool composer-menu-button${menuOpen ? " is-open" : ""}`}
+                  onClick={() => setMenuOpen((open) => !open)}
+                  aria-expanded={menuOpen}
+                  aria-haspopup="true"
+                  aria-controls="composer-menu"
+                  aria-label={menuOpen ? "Close the composer menu" : "Open the composer menu"}
+                  title="More"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 5v14" />
+                    <path d="M5 12h14" />
+                  </svg>
+                </button>
+                <div
+                  ref={menuRef}
+                  id="composer-menu"
+                  className="composer-menu"
+                  aria-label="Composer options"
+                  hidden={!menuOpen}
+                >
+                  {mode === "agent" ? (
+                    <>
+                      <label className="agent-chip">
+                        <span className="agent-chip-label">Folder</span>
+                        <select value={selectedRepoId} onChange={(event) => onRepoChange(event.target.value)}
+                          disabled={disabled} aria-label="Folder for this task"
+                          title="The folder tasks in this chat work on. Without one Neo can still search, look things up and remember.">
+                          <option value="">None</option>
+                          {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="agent-chip">
+                        <span className="agent-chip-label">Permission</span>
+                        <select value={agentMode} onChange={(event) => onAgentModeChange(event.target.value)}
+                          disabled={disabled} aria-label="Permission">
+                          <option value="plan">Only make a plan</option>
+                          <option value="normal">Ask first</option>
+                          <option value="auto">Do it without asking</option>
+                        </select>
+                      </label>
+                      <label className="agent-chip">
+                        <span className="agent-chip-label">Done by</span>
+                        <select value={executor} onChange={(event) => onExecutorChange(event.target.value)}
+                          disabled={disabled} aria-label="Done by"
+                          title="Who does the tasks in this chat. A coding app appears here once you have signed in to it in Settings, and runs on your own subscription in the chosen folder.">
+                          {/* Only engines that would actually run the next turn.
+                              Picking one here is a switch and nothing else -- no
+                              sign-in, no browser, no waiting. */}
+                          {engineChoices.map((choice) => (
+                            <option key={choice.id} value={choice.id}>{choice.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        className={`composer-menu-action${engineBroken ? " is-broken" : ""}`}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenEngineSettings?.();
+                        }}
+                        /* Three jobs, one line. The picker no longer advertises
+                           engines you cannot use, so this says they exist; it
+                           points at the one place they are set up; and when the
+                           engine this chat is on has stopped working, it says so
+                           instead -- which is the only warning there would be. */
+                        title="Sign in to a coding app so it can do tasks in this chat."
+                      >
+                        {engineBroken
+                          ? `${activeChoice.name} is not connected. Set it up in Settings`
+                          : hasConnectedEngine
+                            ? "Manage coding apps in Settings"
+                            : "Connect a coding app"}
+                      </button>
+                      {externalEngine ? (
+                        <>
+                          {/* Both chips work the same way: the empty value sends
+                              no flag, so whatever the CLI is already configured
+                              to use applies. That row is *named after the setting
+                              it resolves to* rather than labelled "Default" --
+                              the model the turn will run on is the useful thing
+                              to read, and the word added nothing to it. */}
+                          <label className="agent-chip">
+                            <span className="agent-chip-label">Model</span>
+                            <select
+                              value={externalModel}
+                              onChange={(event) => onExternalModelChange?.(event.target.value)}
+                              disabled={disabled}
+                              aria-label="Select engine model"
+                              title="Which model this engine runs on. The first entry is the one its own CLI configuration is set to."
+                            >
+                              <option value="">{engineModels?.default || "Automatic"}</option>
+                              {(engineModels?.options || []).map((option) => (
+                                <option key={option.id} value={option.id}>{option.id}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="agent-chip">
+                            <span className="agent-chip-label">Effort</span>
+                            <select
+                              value={externalEffort}
+                              onChange={(event) => onExternalEffortChange?.(event.target.value)}
+                              disabled={disabled}
+                              aria-label="Select engine effort"
+                              title="How hard this engine reasons before answering. The first entry is the level its own CLI configuration is set to."
+                            >
+                              <option value="">{engineModels?.effort_default || "Automatic"}</option>
+                              {(engineModels?.efforts || []).map((level) => (
+                                <option key={level} value={level}>{level}</option>
+                              ))}
+                            </select>
+                          </label>
+                        </>
+                      ) : null}
+                      <label className="agent-chip">
+                        <span className="agent-chip-label">Role</span>
+                        <select value={selectedAgentDefinitionId} onChange={(event) => onAgentDefinitionChange(event.target.value)}
+                          disabled={disabled} aria-label="Role">
+                          <option value="general">General</option>
+                          {agentDefinitions.filter((agent) => agent.name !== "general").map((agent) => <option key={agent.id} value={agent.id}>{agent.display_name || agent.name}</option>)}
+                        </select>
+                      </label>
+                      {executor === "auto" ? (
+                        <p className="dialog-caption">
+                          Neo uses the plan with the most left and moves on when one runs out.
+                        </p>
+                      ) : null}
+                      {activeExecutor?.notes?.length ? (
+                        /* Collapsed. The caveats are real and stay available in
+                           full, but rendered open they were the largest thing in
+                           the menu and the only thing that changed on success --
+                           which made a working engine look like a broken one. */
+                        <details className="agent-executor-note">
+                          <summary>Runs under {activeExecutor.name}&apos;s own permissions</summary>
+                          <span className="agent-executor-note-list">
+                            {activeExecutor.notes.map((note) => (
+                              <span key={note}>{note}</span>
+                            ))}
+                          </span>
+                        </details>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="composer-menu-action agent-folder-button"
+                        data-preload="openFolder"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenFolder?.();
+                        }}
+                        disabled={disabled || folderAttaching}
+                        title="Open a folder on this computer. The agent edits it directly."
+                        aria-label={folderAttaching ? "Opening a folder" : "Open a folder"}
+                      >
+                        <span>{folderAttaching ? "Opening a folder" : "Open a folder"}</span>
+                      </button>
+                      <AttachFilesAction
+                        attaching={attaching}
+                        disabled={disabled}
+                        onPick={() => {
+                          setMenuOpen(false);
+                          attachInputRef.current?.click();
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="composer-menu-action agent-tools-button"
+                        data-preload="chatTools"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenToolsPanel?.();
+                        }}
+                        /* Not disabled when it does not apply: the toggles still
+                           govern Neo's own turns in this chat, and a dead control
+                           would misrepresent that. What changes is the label, so
+                           the limit is stated rather than discovered. */
+                        disabled={disabled}
+                        title={
+                          toolTogglesApply
+                            ? "Choose which tools the agent can use in this chat, or add a new one."
+                            : `${activeExecutor?.name || "This engine"} manages its own tools, so these toggles apply to Neo's turns only.`
+                        }
+                        aria-label="Tools"
+                      >
+                        <span>{toolTogglesApply ? "Tools" : "Tools (Neo turns only)"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="composer-menu-action agent-skills-button"
+                        data-preload="skills"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenSkillsPanel?.();
+                        }}
+                        disabled={disabled}
+                        title="Choose which skills agent turns in this chat can use, or add a new one."
+                        aria-label="Skills"
+                      >
+                        <span>Skills</span>
+                      </button>
+                      {externalEngine ? (
+                        <button
+                          type="button"
+                          className="composer-menu-action"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onOpenDisclosurePicker?.();
+                          }}
+                          disabled={disabled}
+                        >
+                          <span>Add from Neo…</span>
+                        </button>
+                      ) : null}
+                      {externalEngine ? (
+                        <button type="button" className="composer-menu-action"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onOpenDisclosureGrants?.();
+                          }} disabled={disabled}>
+                          Review shared context
+                        </button>
+                      ) : null}
+                      {externalEngine && disclosureSource ? (
+                        <button type="button" className="composer-menu-action"
+                          onClick={onClearDisclosure} disabled={disabled}>
+                          Remove shared {disclosureSource.kind === "note"
+                            ? `note ${disclosureSource.title}` : `message #${disclosureSource.id}`}
+                        </button>
+                      ) : null}
+                      {/* Hidden rather than disabled, which is the opposite of
+                          the Tools button above -- and the difference is real. Tool
+                          toggles still govern Neo's own turns when the engine
+                          ignores them, so a dead control there would misrepresent
+                          something that is happening. Here there is nothing behind
+                          the button at all until a CLI is connected: usage is a
+                          fact about the CLI that is signed in, and with none of
+                          them signed in there is no allowance to report. */}
+                      {hasConnectedEngine ? (
+                        <button
+                          type="button"
+                          className="composer-menu-action agent-usage-button"
+                        data-preload="usage"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onOpenUsagePanel?.();
+                          }}
+                          disabled={disabled}
+                          title="How much of your coding app subscription is used."
+                          aria-label="Usage"
+                        >
+                          <span>Usage</span>
+                        </button>
+                      ) : null}
+                      <CompactConversationAction
+                        compacting={compacting}
+                        disabled={disabled}
+                        onCompact={() => {
+                          setMenuOpen(false);
+                          onCompactConversation?.();
+                        }}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <AttachFilesAction
+                        attaching={attaching}
+                        disabled={disabled}
+                        onPick={() => {
+                          setMenuOpen(false);
+                          attachInputRef.current?.click();
+                        }}
+                      />
+                      <CompactConversationAction
+                        compacting={compacting}
+                        disabled={disabled}
+                        onCompact={() => {
+                          setMenuOpen(false);
+                          onCompactConversation?.();
+                        }}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
               <div className="chat-mode-switch" role="tablist" aria-label="Interaction mode">
                 <button type="button" role="tab" aria-selected={mode === "chatbot"}
                   className={mode === "chatbot" ? "active" : ""} onClick={() => onModeChange("chatbot")}>Chat</button>
                 <button type="button" role="tab" aria-selected={mode === "agent"}
-                  className={mode === "agent" ? "active" : ""} onClick={() => onModeChange("agent")}>Agent</button>
+                  className={mode === "agent" ? "active" : ""} onClick={() => onModeChange("agent")}>Task</button>
               </div>
               {mode === "chatbot" ? (
-                <label className="agent-chip chat-answer-style">
-                  <span className="agent-chip-label">Answer</span>
+                <label className="chat-answer-style">
                   <select value={effort} onChange={(event) => onEffortChange(event.target.value)}
                     disabled={disabled} aria-label="Choose answer style"
                     title={effortTooltip(effortAlwaysReasons)}>
-                    <option value="low">Quick</option>
-                    <option value="high">Detailed</option>
+                    <option value="low">Quick answer</option>
+                    <option value="high">Detailed answer</option>
                   </select>
                 </label>
               ) : null}
             </div>
             <div className="composer-actions">
+              {externalEngine ? null : (
+              <div className="chat-llm-picker">
+                <select
+                  value={llmId || ""}
+                  onChange={(event) => onLlmChange(event.target.value)}
+                  disabled={disabled}
+                  aria-label="Choose which AI answers"
+                >
+                  {[["On this computer", true], ["Online, sent to another service", false]].map(([label, here]) => {
+                    const group = llms.filter((llm) => llm.enabled && (llm.on_this_computer !== false) === here
+                      && (llm.available !== false || llm.id === llmId));
+                    return group.length ? (
+                      <optgroup key={label} label={label}>
+                        {group.map((llm) => <option key={llm.id} value={llm.id}>{modelName(llm)}{here ? " on this computer" : " online"}</option>)}
+                      </optgroup>
+                    ) : null;
+                  })}
+                </select>
+              </div>
+              )}
               {/* One slot, three jobs, in the order of what is happening rather than
                   of what is nominally the primary action.
 
@@ -2745,7 +2792,7 @@ export const ChatComposer = memo(function ChatComposer({
 });
 
 function modelName(llm) {
-  return llm.title || `${llm.name} / ${llm.model}`;
+  return llm.title || modelTitle(llm.model) || llm.name;
 }
 
 const EMPTY_PROVIDER_FORM = {
@@ -3030,7 +3077,7 @@ function LLMSettingsDialog({ onClose, onChanged, backLabel, onBack }) {
         <section className="llm-config-list">
           <div className="llm-section-heading">Providers and models</div>
           {loading ? (
-            <p className="dialog-caption">Loading...</p>
+            <p className="dialog-caption">Loading…</p>
           ) : registry.providers.length === 0 ? (
             <p className="dialog-caption">No providers configured.</p>
           ) : (
@@ -3179,7 +3226,7 @@ function ConfirmDeleteDialog({ pendingDelete, onCancel, onConfirm }) {
   const isChat = pendingDelete.type === "chat";
   const title = isChat ? `Delete chat ${pendingDelete.label}?` : `Delete project ${pendingDelete.label}?`;
   const caption = isChat
-    ? "This will permanently delete the chat and its messages."
+    ? "This will permanently delete the chat and its messages. What Neo remembered from it stays in Memory."
     : `This will permanently delete the project and ${pendingDelete.chatCount} chat(s) inside it.`;
 
   return (
@@ -3450,6 +3497,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const [showProjects, setShowProjects] = useState(false);
   const [showTasks, setShowTasks] = useState(false);
   const [showCalendar, setShowCalendar] = useState(false);
+  const [showWorkflows, setShowWorkflows] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
   const [showGallery, setShowGallery] = useState(false);
   const [initialGalleryItemId, setInitialGalleryItemId] = useState(null);
@@ -3464,6 +3512,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setShowProjects(false);
     setShowTasks(false);
     setShowCalendar(false);
+    setShowWorkflows(false);
     setShowFiles(false);
     setShowRepos(false);
     setShowGallery(false);
@@ -3489,6 +3538,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
               : showCalendar ? "calendar"
                 : showFiles ? "files"
                   : showGallery ? "gallery"
+                    : showWorkflows ? "workflows"
                     : showRepos ? "repos"
                       : showLocalModels ? "localModels"
                         : showCompareModels ? "compareModels"
@@ -3518,7 +3568,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setSettingsSection(null);
     setIntegrationReturn(null);
   }, []);
-  const openMemory = useCallback(() => setShowMemory(true), []);
+  const openMemory = useCallback((event) => setShowMemory({ only: event?.detail?.ids }), []);
+  useEffect(() => {
+    window.addEventListener(OPEN_MEMORY, openMemory);
+    return () => window.removeEventListener(OPEN_MEMORY, openMemory);
+  }, [openMemory]);
   const openResearch = useCallback(() => {
     closeWorkspaces(); setShowResearch(true);
   }, [closeWorkspaces]);
@@ -3530,6 +3584,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   }, [closeWorkspaces]);
   const openCalendar = useCallback(() => {
     closeWorkspaces(); setInitialCalendarEventId(null); setShowCalendar(true);
+  }, [closeWorkspaces]);
+  const openWorkflows = useCallback(() => {
+    closeWorkspaces(); setShowWorkflows(true);
   }, [closeWorkspaces]);
   const openGallery = useCallback(() => {
     closeWorkspaces(); setInitialGalleryItemId(null); setShowGallery(true);
@@ -3583,7 +3640,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     else if (id === "files") openFiles();
     else if (id === "repos") openRepos();
     else if (id === "localModels") openLocalModels();
-  }, [openProjects, openFiles, openRepos, openLocalModels]);
+    else if (id === "memory") openMemory();
+  }, [openProjects, openFiles, openRepos, openLocalModels, openMemory]);
   // What the next turn will be. A per-message choice, not a view: the thread
   // stays where it is either way.
   const [chatMode, setChatMode] = useState("chatbot");
@@ -4006,10 +4064,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         return createChatPromiseRef.current;
       }
       const creation = (async () => {
+        const view = chatViewRef.current;
+        const asked = view.seq;
         const chat = await api.createChat(projectId);
+        if (options.yields && view.seq !== asked) return chat;
         // A new chat is a view change like any navigation: it becomes the chat
         // the view wants, so no load still in flight can replace it.
-        const view = chatViewRef.current;
         view.committed = ++view.seq;
         view.target = chat.id;
         setPendingChatId(null);
@@ -4049,8 +4109,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const pushTurnNotice = useCallback((chatId, event) => {
     setTurnNotices((current) => {
       if (current.some((notice) => notice.id === event?.seq)) return current;
+      // One per conversation: the newest thing to know about it replaces the last.
       return [
-        ...current,
+        ...current.filter((notice) => notice.chatId !== chatId),
         {
           id: event?.seq ?? `${chatId}-${Date.now()}`,
           chatId,
@@ -4071,6 +4132,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const turnEndRef = useRef(null);
   const { streams, clear: clearStream } = useChatStreams({
     onTurnEnd: (chatId, event) => turnEndRef.current?.(chatId, event),
+    onWorkflow: (chatId, event) => {
+      // The workflow page shows this itself.
+      if (activeView === "workflows" && !document.hidden) return;
+      pushTurnNotice(chatId, event);
+      refreshSidebar().catch(() => {});
+    },
   });
   const live = (activeChatId && streams.get(activeChatId)) || IDLE;
   // Optional downloads (panel code) wait while any reply is being written, so a
@@ -4117,6 +4184,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     async (chatId, event) => {
       if (!chatId) return;
       const visible = chatId === streamChatIdRef.current;
+      if (event?.goes_on) {
+        // The agent took this message over and is starting on it. Its place in the thread is
+        // fetched; the live state stays, because its first steps may already be in it.
+        if (visible) await loadChat(chatId, { history: "none", intent: "refresh" }).catch(() => {});
+        refreshSidebar().catch(() => {});
+        return;
+      }
       if (event?.type === "run.failed" && event.error && visible) setStatusError(event.error);
       try {
         // `loadChat` switches what is on screen, so it is only right for the chat
@@ -4151,7 +4225,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       // rest, and clearing twice is a no-op.
       clearStream(chatId);
       if (
-        shouldNotify({
+        !event?.workflow
+        && shouldNotify({
           chatId,
           visibleChatId: visibleChatIdRef.current,
           hidden: document.hidden,
@@ -4237,6 +4312,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
     bootstrapped.current = true;
 
+    // The sidebar is up long before the last of this is, on a slow computer by
+    // seconds. A chat opened from it meanwhile is where the person wants to be.
+    const view = chatViewRef.current;
+    const asked = view.seq;
+
     async function bootstrap() {
       setStatusError("");
       try {
@@ -4272,6 +4352,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           setIntegrationReturn(integrationOutcome);
           setSettingsSection("accounts");
         }
+        if (view.seq !== asked) return;
 
         if (permalink?.type === "project" || permalink?.type === "projects") {
           setInitialProjectId(permalink.id);
@@ -4284,7 +4365,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           try {
             await loadChat(permalink.id, { history: "replace" });
           } catch {
-            await createActiveChat(null, { history: "replace" });
+            await createActiveChat(null, { history: "replace", yields: true });
           }
           clearSidebarQueryActions();
           return;
@@ -4320,7 +4401,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         }
 
         if (newProjectChatId) {
-          await createActiveChat(newProjectChatId, { history: "replace" });
+          await createActiveChat(newProjectChatId, { history: "replace", yields: true });
           clearSidebarQueryActions();
           return;
         }
@@ -4344,7 +4425,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             localStorage.removeItem("neo-active-chat-id");
           }
         }
-        await createActiveChat(selectedProjectIdFromQuery, { history: "replace" });
+        await createActiveChat(selectedProjectIdFromQuery, { history: "replace", yields: true });
         clearSidebarQueryActions();
       } catch (error) {
         setStatusError(errorMessage(error));
@@ -4371,8 +4452,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   }, [closeWorkspaces, loadChat]);
 
   useEffect(() => {
-    visibleChatIdRef.current = showProjects || showTasks || showCalendar || showNotes || showResearch ? null : activeChat?.id ?? null;
-  }, [activeChat?.id, showCalendar, showNotes, showProjects, showResearch, showTasks]);
+    visibleChatIdRef.current = showProjects || showTasks || showCalendar || showWorkflows || showNotes || showResearch ? null : activeChat?.id ?? null;
+  }, [activeChat?.id, showCalendar, showNotes, showProjects, showResearch, showTasks, showWorkflows]);
 
   async function handleCreateProject(name) {
     setStatusError("");
@@ -4703,6 +4784,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     };
     // The one place a sent bubble is created, so the one place it is news.
     arrivalsRef.current.mark(arrivalKeyFor(optimisticMessage));
+    followRef.current?.toEnd();
     setMessages((current) => [...current, optimisticMessage]);
 
     let chatId = activeChat?.id ?? null;
@@ -4904,9 +4986,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
   }
 
-  async function handleAgentDecide(decision, predicate) {
-    const run = pendingApprovalRun;
-    if (!run) return;
+  async function handleAgentDecide(run, decision, predicate) {
+    if (!run?.pending_approval) return;
     setAgentBusy(true);
     setStatusError("");
     try {
@@ -5114,10 +5195,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
     return byMessage;
   }, [messages, agentLive]);
-  const pendingApprovalRun = useMemo(
-    () => Object.values(agentRuns).find((run) => run?.pending_approval) || null,
-    [agentRuns],
-  );
   // A run that is working takes what you type as steering, not as a new turn.
   // One waiting on approval does not: it is waiting on a decision, and the
   // buttons are the answer.
@@ -5146,6 +5223,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
      there was no ref on the transcript at all, and the composer's textarea was
      private to the component. */
   const transcriptRef = useRef(null);
+  const followRef = useRef(null);
   const composerRef = useRef(null);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   /* The profile's own bindings, which arrive after the first paint. Until they
@@ -5255,6 +5333,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     "nav.gallery": openGallery,
     "nav.files": openFiles,
     "nav.calendar": openCalendar,
+    "nav.workflows": openWorkflows,
     "nav.memory": openMemory,
     "nav.repos": openRepos,
     "nav.localModels": openLocalModels,
@@ -5401,6 +5480,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenNotes: openNotes,
     onOpenTasks: openTasks,
     onOpenCalendar: openCalendar,
+    onOpenWorkflows: openWorkflows,
     onOpenGallery: openGallery,
     onOpenLocalModels: openLocalModels,
     onOpenLocalSetup: openLocalSetup,
@@ -5429,6 +5509,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onCopy: copyText,
     onEdit: handleEditMessage,
     onOpenGalleryItem: (itemId) => { setInitialGalleryItemId(itemId); setShowGallery(true); },
+    onOpenSettings: openSettings,
     onRerun: (prompt) => sendPrompt(prompt),
     onSaveEdit: handleSaveEditedMessage,
     onSetEditingValue: setEditingValue,
@@ -5512,7 +5593,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onOpenFile={openWorkspaceFile}
         />
       ) : showLocalModels ? (
-        !localAi ? <main className="ws-panel"><p role="status">Loading…</p></main>
+        !localAi ? <main className="ws-panel"><p className="view-loading" role="status">Loading…</p></main>
           : !localAi.enabled ? <LocalModels onModelReady={handleModelReady} />
             : showLocalModels === "setup" ? (
               <LocalSetup onLibrary={openLocalModels} onProviders={() => setShowLlmSettings(true)} onClose={openChatHome} />
@@ -5523,6 +5604,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         <CompareModels />
       ) : showCalendar ? (
         <Calendar initialEventId={initialCalendarEventId} />
+      ) : showWorkflows ? (
+        <Workflows
+          onOpenChat={(chatId) => {
+            setShowWorkflows(false);
+            loadChat(chatId).catch(() => {});
+          }}
+        />
       ) : showGallery ? (
         <Gallery
           initialItemId={initialGalleryItemId}
@@ -5567,42 +5655,45 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             the bar was a rule drawn across the field for two labels. The other
             six views keep theirs. */}
         <ChatBackground background={background} intensity={intensity} calm={!showEmptyState} />
+        {/* The sheet a conversation is read on. Not part of the transcript, so its
+            edges stay put while the words move. */}
+        {showEmptyState
+          ? <SceneSwitch background={background} onChange={onBackgroundChange} />
+          : <div className="chat-sheet" aria-hidden="true" />}
         <section className="neo-shell" ref={transcriptRef}>
-          {showEmptyState && (
-            <div className="neo-empty-state">
-              <h1 className="neo-title">Neo</h1>
-              <p className="neo-subtitle">Your local personal AI assistant</p>
-            </div>
-          )}
+          {showEmptyState && <h1 className="sr-only">Neo</h1>}
 
-          <ChatTranscript
-            messages={messages}
-            contextWindowIndex={contextWindowIndex}
-            sessionTokensUsed={sessionTokensUsed}
-            editingMessageId={editingMessageId}
-            editingValue={editingValue}
-            openThinkingMessageId={openThinkingMessageId}
-            agentRuns={agentRuns}
-            agentBusy={agentBusy}
-            agentPatch={agentPatch}
-            agentPatchSessionId={agentPatchSessionId}
-            actions={transcriptActions}
-            arrivals={arrivalsRef.current}
-          />
-
-          {streamingAssistant && (
-            <PendingAssistantMessage
-              generation={streamingAssistant}
-              startedAt={generationStartedAt}
+          <ChatLines chat={activeChatId} control={followRef}>
+            <ChatTranscript
+              messages={messages}
+              contextWindowIndex={contextWindowIndex}
+              sessionTokensUsed={sessionTokensUsed}
+              editingMessageId={editingMessageId}
+              editingValue={editingValue}
+              openThinkingMessageId={openThinkingMessageId}
+              agentRuns={agentRuns}
+              agentBusy={agentBusy}
+              agentPatch={agentPatch}
+              agentPatchSessionId={agentPatchSessionId}
+              actions={transcriptActions}
               arrivals={arrivalsRef.current}
-              arrivalKey={generationStartedAt ? replyArrivalKey(activeChatId, generationStartedAt) : null}
             />
-          )}
 
-          {statusError && <div className="neo-error">{statusError}</div>}
+            {streamingAssistant && (
+              <PendingAssistantMessage
+                generation={streamingAssistant}
+                startedAt={generationStartedAt}
+                arrivals={arrivalsRef.current}
+                arrivalKey={generationStartedAt ? replyArrivalKey(activeChatId, generationStartedAt) : null}
+              />
+            )}
+
+            {statusError && <div className="neo-error">{statusError}</div>}
+          </ChatLines>
         </section>
 
         <ChatComposer
+          home={showEmptyState}
           onComposerReady={handleComposerReady}
           onComposerFocus={handleComposerFocus}
           voice={voiceStatus}
@@ -5653,26 +5744,28 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         {showDisclosurePicker && (
           <Modal title="Add from Neo" onClose={() => setShowDisclosurePicker(false)}>
             <p>Choose one earlier message or note to share with the selected coding engine on the next turn.</p>
-            <div className="engine-rows">
+            <div className="set-detail-list">
               {messages.filter((message) => Number.isInteger(message.id)
                 && ["user", "assistant"].includes(message.role)).map((message) => (
-                <button type="button" className="engine-row" key={message.id}
+                <button type="button" className="set-row" key={message.id}
                   onClick={() => {
                     setSharedChatMessage({ chatId: activeChat.id, kind: "chat_message", id: message.id });
                     setShowDisclosurePicker(false);
                   }}>
-                  <strong>{message.role === "user" ? "You" : "Neo"}</strong>
-                  <span> {message.content?.slice(0, 180) || "Empty message"}</span>
+                  <span className="set-row-text">
+                    <strong>{message.role === "user" ? "You" : "Neo"}</strong>
+                    <small>{message.content?.slice(0, 180) || "Empty message"}</small>
+                  </span>
                 </button>
               ))}
               {disclosureNotes.map((note) => (
-                <button type="button" className="engine-row" key={note.id}
+                <button type="button" className="set-row" key={note.id}
                   onClick={() => {
                     setSharedChatMessage({ chatId: activeChat.id, kind: "note", id: note.id,
                       title: note.title });
                     setShowDisclosurePicker(false);
                   }}>
-                  <strong>Note</strong><span> {note.title}</span>
+                  <span className="set-row-text"><strong>Note</strong><small>{note.title}</small></span>
                 </button>
               ))}
             </div>
@@ -5682,14 +5775,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           <Modal title="Shared context" onClose={() => setDisclosureGrants(null)}>
             <p>Revocation stops future use. It cannot retract content an engine already received.</p>
             {disclosureGrants.grants.length ? (
-              <div className="engine-rows">
+              <div>
                 {disclosureGrants.grants.map((grant) => (
-                  <div className="engine-row" key={grant.id}>
-                    <strong>{grant.engine}</strong>
-                    <span>{grant.source_kind === "note" ? "Note" : "Message"}
-                      {grant.source_kind === "note" ? "" : ` #${grant.source_id}`} · {grant.status}</span>
+                  <div className="chat-tools-row" key={grant.id}>
+                    <div className="chat-tools-row-info">
+                      <div className="chat-tools-row-title"><strong>{grant.engine}</strong></div>
+                      <p>{grant.source_kind === "note" ? "Note" : "Message"}
+                        {grant.source_kind === "note" ? "" : ` #${grant.source_id}`} · {grant.status}</p>
+                    </div>
                     {grant.status !== "revoked" && grant.status !== "expired" ? (
-                      <button type="button" onClick={() => revokeDisclosureGrant(grant.id)}>
+                      <button type="button" className="neo-button" onClick={() => revokeDisclosureGrant(grant.id)}>
                         Revoke
                       </button>
                     ) : null}
@@ -5806,6 +5901,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
 
       {showMemory && (
         <MemoryDialog
+          only={showMemory.only}
           memoryEnabled={memoryEnabled}
           memoryIncognito={memoryIncognito}
           onMemoryEnabledChange={setMemoryEnabled}
@@ -5840,7 +5936,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       <BackgroundTurnToast
         notices={turnNotices}
         chatTitles={chatTitlesById}
-        onOpen={handleOpenChat}
+        onOpen={(chatId, outcome) => (outcome === "workflow.waiting" ? openWorkflows() : handleOpenChat(chatId))}
         onDismiss={dismissTurnNotice}
       />
       <ReminderToast />
@@ -5869,7 +5965,8 @@ export function clearProfileScopedState() {
 }
 
 export default function App() {
-  const [profile, setProfile] = useState(null);
+  const [profile, showProfile] = useState(null);
+  const setProfile = useCallback((next) => { pageOf(next); showProfile(next); }, []);
   const [checkingSession, setCheckingSession] = useState(true);
   const [theme, setTheme] = useState(DEFAULT_THEME_ID);
   const [background, setBackground] = useState(DEFAULT_BACKGROUND_ID);
@@ -5926,6 +6023,8 @@ export default function App() {
   async function switchProfile() {
     try {
       await api.endAccountProfileSession();
+    } catch {
+      // Refused when another tab has opened another profile since. The page then shows that one.
     } finally {
       clearProfileScopedState();
       window.location.assign("/");

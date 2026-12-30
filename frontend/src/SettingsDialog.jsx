@@ -28,6 +28,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Modal } from "./App.jsx";
 import { api } from "./api.js";
+import { modelTitle } from "./chatPresentation.js";
 import { NOTIFY_STORAGE_KEY, notificationsEnabled } from "./BackgroundTurnToast.jsx";
 import { lazyPanel } from "./lazyPanel.jsx";
 import { renderStatus, setPerformanceMode, subscribeRenderTier } from "./performance.js";
@@ -42,6 +43,7 @@ const SidebarItemsSettings = lazyPanel(() => import("./SidebarItemsSettings.jsx"
 const VoiceSettings = lazyPanel(() => import("./VoiceSettings.jsx"));
 const Integrations = lazyPanel(() => import("./Integrations.jsx"));
 const ExternalAgents = lazyPanel(() => import("./ExternalAgents.jsx"));
+const ComputerSettings = lazyPanel(() => import("./ComputerSettings.jsx"));
 const KeyboardSettings = lazyPanel(() => import("./KeyboardSettings.jsx"));
 
 //: The sections, in the order the window lists them. `preload` names the panels
@@ -53,14 +55,14 @@ export const SETTINGS_SECTIONS = [
     id: "general",
     title: "General",
     icon: "globe",
-    description: "How Neo searches the web, how it tells you a chat has finished, and how hard it works your computer.",
+    description: "How Neo searches the web, how it tells you a chat is finished, and how hard it works your computer.",
     preload: [],
   },
   {
     id: "ai",
     title: "AI and privacy",
     icon: "shield",
-    description: "Which model each feature uses, and what can leave your computer.",
+    description: "Which AI does each job, and what can leave your computer.",
     preload: [AiPrivacySettings],
   },
   {
@@ -73,8 +75,8 @@ export const SETTINGS_SECTIONS = [
   {
     id: "appearance",
     title: "Appearance",
-    icon: "sparkle",
-    description: "The theme, the motion behind the conversation, and what the sidebar shows.",
+    icon: "image",
+    description: "The colours, the scene behind the conversation, and what the side menu shows.",
     preload: [AppearanceSettings, BackgroundSettings, SidebarItemsSettings],
   },
   {
@@ -93,10 +95,17 @@ export const SETTINGS_SECTIONS = [
   },
   {
     id: "engines",
-    title: "Coding engines",
+    title: "Coding apps",
     icon: "terminal",
-    description: "Sign in to the coding CLIs that can run agent turns.",
+    description: "",
     preload: [ExternalAgents],
+  },
+  {
+    id: "computer",
+    title: "Your computer",
+    icon: "computer",
+    description: "",
+    preload: [ComputerSettings],
   },
   {
     id: "keyboard",
@@ -109,7 +118,7 @@ export const SETTINGS_SECTIONS = [
     id: "advanced",
     title: "Advanced",
     icon: "sliders",
-    description: "Tuning, models and providers, agents, and developer tools.",
+    description: "Fine tuning, AI models, roles, and tools for developers.",
     preload: [],
   },
 ];
@@ -150,7 +159,7 @@ export const ADVANCED_PAGES = [
     pages: [
       ["projects", "Projects", "Group related chats and work.", "projects"],
       ["files", "Files", "Files you uploaded and files Neo made.", "files"],
-      ["repos", "Repositories", "Code repositories Neo can work in.", "repos"],
+      ["repos", "Repositories", "Folders with code that Neo can work in.", "repos"],
       ["github", "GitHub", "Import issues and pull requests from a repository.", "github"],
     ],
   },
@@ -275,9 +284,9 @@ function Group({ title, children }) {
  * for an address only the other one reads, so the address was silently ignored.
  */
 export const SEARCH_CHOICES = [
-  ["searxng", "SearXNG (built in)", "Private metasearch that runs inside Neo. No key needed."],
-  ["duckduckgo", "DuckDuckGo", "No key needed."],
-  ["bing_html", "Bing", "No key needed."],
+  ["searxng", "SearXNG (built in)", "Runs inside Neo and asks several search sites at once. Nothing to set up."],
+  ["duckduckgo", "DuckDuckGo", "Nothing to set up."],
+  ["bing_html", "Bing", "Nothing to set up."],
   ["wikipedia", "Wikipedia", "Encyclopedia articles only."],
   ["tavily", "Tavily", "Needs a Tavily API key, which you can add here."],
   ["brave", "Brave Search", "Needs BRAVE_API_KEY set where Neo runs."],
@@ -483,7 +492,7 @@ function WebSearchSetting({ isGuest }) {
   return (
     <div className="stg-block">
       <SettingRow
-        title="Search provider"
+        title="Search with"
         htmlFor="stg-search-provider"
         control={(
           <select
@@ -493,7 +502,7 @@ function WebSearchSetting({ isGuest }) {
             disabled={disabled}
             onChange={(event) => choose(event.target.value)}
           >
-            {config === null ? <option value="">Loading…</option> : null}
+            {config === null ? <option value="">Loading</option> : null}
             {options.map((option) => (
               <option key={option.id} value={option.id} disabled={!option.selectable}>
                 {option.selectable ? option.label : `${option.label} (not set up)`}
@@ -503,7 +512,7 @@ function WebSearchSetting({ isGuest }) {
         )}
       >
         <p>
-          Used for research and for questions about recent events.
+          For research and for questions about recent events.
           {hint ? ` ${hint}` : ""}
         </p>
         {isGuest ? (
@@ -517,6 +526,7 @@ function WebSearchSetting({ isGuest }) {
           <input
             id="stg-searxng-address"
             value={address}
+            readOnly={saving}
             onChange={(event) => setAddress(event.target.value)}
             placeholder="http://localhost:8080"
             inputMode="url"
@@ -541,6 +551,7 @@ function WebSearchSetting({ isGuest }) {
             id="stg-tavily-key"
             type="password"
             value={key}
+            readOnly={saving}
             onChange={(event) => setKey(event.target.value)}
             placeholder={config?.tavily_configured ? "Saved. Leave blank to keep it." : "tvly-..."}
             autoComplete="off"
@@ -653,8 +664,8 @@ function NotificationsSetting() {
         )}
       >
         <p>
-          When a chat you are not watching finishes, or a calendar reminder is due. Neo always
-          shows a message inside the app as well.
+          When a chat finishes while you are elsewhere, or a calendar reminder is due. Neo also
+          tells you inside the app.
         </p>
         {permission === "unsupported" ? (
           <p className="stg-note">This browser cannot show desktop notifications.</p>
@@ -687,7 +698,7 @@ function rate(value) {
 /** What the model's tier rests on, in a sentence. Exported for tests. */
 export function modelTierText(inference) {
   if (!inference) return "";
-  const model = inference.model || "the chat model";
+  const model = inference.model ? modelTitle(inference.model) : "the chat model";
   const name = tierName(inference.tier);
   const reading = rate(inference.cold_prefill_tps);
   const writing = rate(inference.decode_tps);
@@ -772,7 +783,7 @@ function PerformanceSetting() {
             disabled={mode === undefined}
             onChange={(event) => setMode(event.target.value)}
           >
-            {mode === undefined ? <option value="">…</option> : null}
+            {mode === undefined ? <option value="">Loading</option> : null}
             {PERFORMANCE_CHOICES.map((choice) => (
               <option key={choice.id} value={choice.id}>{choice.label}</option>
             ))}
@@ -780,9 +791,9 @@ function PerformanceSetting() {
         )}
       >
         <p>
-          Light keeps Neo quick on a modest computer without turning anything off: the model gets
-          the machine first, background work waits for a quiet moment, Research starts in Quick,
-          and the background holds still. Auto measures this computer and decides for you.
+          Auto measures this computer and decides for you. Light keeps a modest one quick: the AI
+          goes first, other work waits for a quiet moment, and the scene holds still. Nothing is
+          turned off.
         </p>
         {inference ? <p className="stg-note">{modelTierText(inference)}</p> : null}
         <p className="stg-note">{renderTierText(render)}</p>
@@ -801,7 +812,7 @@ function GeneralSection({ profile }) {
       <Group title="Notifications">
         <NotificationsSetting />
       </Group>
-      <Group title="Performance">
+      <Group title="This computer">
         <PerformanceSetting />
       </Group>
     </>
@@ -835,7 +846,7 @@ function ConcurrencySetting() {
             disabled={limit === undefined}
             onChange={(event) => setLimit(Number(event.target.value))}
           >
-            {limit === undefined ? <option value="">…</option> : null}
+            {limit === undefined ? <option value="">Loading</option> : null}
             {CONCURRENCY_CHOICES.map((value) => (
               <option key={value} value={value}>{value}</option>
             ))}
@@ -843,8 +854,8 @@ function ConcurrencySetting() {
         )}
       >
         <p>
-          How many chats may generate at once. The rest wait their turn and say so in the
-          sidebar. Neo usually talks to one model server, so a higher number makes more replies
+          How many chats may be answered at once. The rest wait their turn and say so in the
+          side menu. Neo usually talks to one model server, so a higher number makes more replies
           arrive slowly together, not sooner.
         </p>
       </SettingRow>
@@ -911,7 +922,7 @@ function AdvancedSection({ onOpenPage }) {
                   <strong>{title}</strong>
                   <small>{description}</small>
                 </span>
-                <span className="set-row-arrow" aria-hidden="true">{"→"}</span>
+                <span className="set-row-arrow"><WorkspaceIcon name="next" /></span>
               </button>
             ))}
           </div>
@@ -978,7 +989,7 @@ export default function SettingsDialog({
         <Group title="Theme">
           <AppearanceSettings theme={theme} onThemeChange={onThemeChange} />
         </Group>
-        <Group title="Background">
+        <Group title="Scene">
           <BackgroundSettings
             theme={theme}
             background={background}
@@ -987,7 +998,7 @@ export default function SettingsDialog({
             onIntensityChange={onIntensityChange}
           />
         </Group>
-        <Group title="Sidebar">
+        <Group title="Side menu">
           <SidebarItemsSettings
             hidden={hiddenSystemItems}
             onHiddenChange={onHiddenSystemItemsChange}
@@ -1001,6 +1012,8 @@ export default function SettingsDialog({
     body = <Integrations returned={integrationReturn} />;
   } else if (activeId === "engines") {
     body = <ExternalAgents onChanged={onEnginesChanged} />;
+  } else if (activeId === "computer") {
+    body = <ComputerSettings />;
   } else if (activeId === "keyboard") {
     body = <KeyboardSettings platform={keyboardPlatform} onConfigChange={onKeyboardConfigChange} />;
   } else if (activeId === "advanced") {

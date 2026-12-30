@@ -7,10 +7,14 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
-from app.services.memory import credentials
+from sqlalchemy.orm import Session
+
+from app.repositories.memory import MemoryNotFoundError
+from app.services.memory import choices, credentials
 from app.services.memory.adapters import (
     ChatMemoryAdapter,
     MemoryAdapterContext,
@@ -22,6 +26,7 @@ from app.services.memory.contracts import (
     CanonicalMemorySnapshot,
     EvidenceRole,
     EvidenceSpan,
+    MemoryCommandResult,
     MemoryLifecycleState,
     MemoryOutcome,
     MemoryRejectionCode,
@@ -76,6 +81,7 @@ from app.services.memory.model_schema import (
     SubjectHint,
     parse_model_output,
 )
+from app.services.memory.mutations import together_with
 from app.services.memory.normalization import is_current_fact
 from app.services.memory.policy import (
     ExtractionTrigger,
@@ -85,7 +91,6 @@ from app.services.memory.policy import (
     legacy_hits_covered,
 )
 from app.services.memory.preparser import deterministic_model_response, preparse
-from app.services.memory.recall import lexical_tokens
 from app.services.memory.statements import (
     asked_to_remember,
     chooses_otherwise,
@@ -98,7 +103,8 @@ from app.services.memory.statements import (
     wished_for,
 )
 from app.services.memory.taxonomy import ANSWER_STYLE, MemoryType, is_answer_style
-from app.services.memory.timeline import ChangesSince
+from app.services.memory.timeline import ChangesSince, erased_since
+from app.services.memory.words import lexical_tokens
 from app.services.provider_runtime.scheduler import current_token
 
 EXTRACTOR_VERSION = "memory-extractor-v1"
@@ -855,6 +861,8 @@ class MemoryExtractionCoordinator:
                 )
                 continue
 
+            if request.said_at is not None:  # the person may have gone on in the meantime
+                since = self.adapter.changes_since(context, request.said_at)
             targets = resolution.targets
             outdated = None
             if since.removed_like(candidate.proposal.memory_type, candidate.proposal.slot_key):
@@ -928,6 +936,18 @@ class MemoryExtractionCoordinator:
                 for hint in candidate.old_value_hints:
                     override_builder.record_unresolved_hint(hint)
 
+            saving, asked = choices.saving(), _was_asked_for(candidate, request)
+            if saving is choices.Saving.WHEN_ASKED and not asked:
+                # "Remember that the key is under the mat. I love opera.": the mat only.
+                decisions.append(
+                    ExtractionCandidateDecision(
+                        candidate_id=candidate.proposal.proposal_id,
+                        action=CandidateAction.REJECT,
+                        reason=ONLY_WHEN_ASKED,
+                    )
+                )
+                reason_codes.append(ONLY_WHEN_ASKED)
+                continue
             review_required = (
                 resolution.kind is CorrectionResolutionKind.NEEDS_REVIEW
                 or parsed.kind is PreparseKind.AMBIGUOUS
@@ -935,8 +955,11 @@ class MemoryExtractionCoordinator:
                 or request.mode is ExtractionMode.SUGGESTION_ONLY
                 or candidate.expires_at is not None
             )
-            if review_required:
-                review_reason = (
+            ask_first = not asked and (
+                candidate.ask_first or saving is choices.Saving.AFTER_YES
+            )
+            if review_required or ask_first:
+                review_reason = ASKS_FIRST if not review_required else (
                     "typed_expiry_requires_review"
                     if candidate.expires_at is not None
                     else (
@@ -998,14 +1021,15 @@ class MemoryExtractionCoordinator:
                 )
                 reason_codes.append("candidate_persistence_rejected")
                 continue
-            applied = self._apply_candidate(
-                request,
-                context,
-                candidate,
-                resolution.kind,
-                targets,
-                transport=transport,
-            )
+            with together_with(_unless_erased(request.said_at)):
+                applied = self._apply_candidate(
+                    request,
+                    context,
+                    candidate,
+                    resolution.kind,
+                    targets,
+                    transport=transport,
+                )
             decisions.append(applied)
             override_builder.record_final_outcome(resolution.kind, targets, applied)
 
@@ -1863,7 +1887,35 @@ class MemoryExtractionCoordinator:
 
 
 #: Why a candidate was left out. Fixed words: what was left out is never part of them.
+def _unless_erased(said_at: datetime | None) -> Callable[[Session, MemoryCommandResult], None]:
+    """Asked in the same step that saves: whoever forgets everything at this very moment does not
+    get one of the memories back."""
+
+    def check(session: Session, kept: MemoryCommandResult) -> None:
+        if said_at is not None and erased_since(session, kept.owner_id, said_at):
+            raise MemoryNotFoundError("erased_after_it_was_said")
+
+    return check
+
+
+def _was_asked_for(
+    candidate: NormalizedExtractionCandidate, request: ExtractionRequest
+) -> bool:
+    """Whether the person asked to remember just this: that is their yes. What else the same
+    message says is not covered by it."""
+
+    asked = [(start, end) for start, end, _ in asked_to_remember(request.user_message)]
+    said = [span for span in candidate.grounding_spans if span.message_id == request.message_id]
+    return bool(said) and all(
+        any(start <= span.start and span.end <= end for start, end in asked) for span in said
+    )
+
+
 _CREDENTIAL_WITHHELD = "credential_candidate_withheld"
+#: The person wants to be asked before anything new is kept, or this is about someone close.
+ASKS_FIRST = "person_is_asked_first"
+#: The person wants nothing kept but what they ask for, and this they did not.
+ONLY_WHEN_ASKED = "only_when_asked"
 _CREDENTIAL_CHECK_FAILED = "credential_check_failed"
 
 

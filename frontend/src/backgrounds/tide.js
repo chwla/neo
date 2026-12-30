@@ -1,7 +1,7 @@
 /**
  * Moonlit sea.
  *
- * The horizon sits low, so the water is behind the composer's glass and the sky
+ * The horizon sits low, so the water is behind the message box and the sky
  * is behind the conversation. The glitter is the whole picture: a wave only
  * shows the moon when it happens to be tilted the right way, so what is drawn is
  * noise raised until only its crests survive, inside a path that widens as it

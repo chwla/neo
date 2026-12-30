@@ -29,6 +29,7 @@ from app.api.routes.calendar import router as calendar_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.code_index import router as code_index_router
 from app.api.routes.command_sandbox import router as command_sandbox_router
+from app.api.routes.computer import router as computer_router
 from app.api.routes.context_memory import router as context_memory_router
 from app.api.routes.continuity import router as continuity_router
 from app.api.routes.evaluation import router as evaluation_router
@@ -68,6 +69,7 @@ from app.api.routes.test_runner import router as test_runner_router
 from app.api.routes.voice import router as voice_router
 from app.api.routes.web import router as web_router
 from app.api.routes.web_search import router as web_search_router
+from app.api.routes.workflows import router as workflows_router
 from app.api.routes.workspaces import router as workspaces_router
 from app.core import server_lock, shutdown
 from app.core.body_limits import BodySizeLimitMiddleware
@@ -120,6 +122,8 @@ from app.services.skills.store import initialize_skill_tables
 from app.services.tasks.store import initialize_task_tables
 from app.services.test_runner.store import initialize_test_runner_tables
 from app.services.web_search import initialize_web_search_tables
+from app.services.workflows.runner import start_workflow_runner
+from app.services.workflows.store import initialize_workflow_tables
 from app.services.workspace_orchestration import initialize_workspace_orchestration_tables
 
 _LOG = logging.getLogger(__name__)
@@ -128,7 +132,12 @@ _LOG = logging.getLogger(__name__)
 # profiles, registering, starting a guest, and unlocking are the sign-in steps, and
 # unlock/delete carry their own password check), plus the liveness and readiness
 # probes the container healthcheck calls.
-PUBLIC_API_PREFIXES = ("/api/account-profiles", "/api/health")
+PUBLIC_API_PREFIXES = (
+    "/api/account-profiles",
+    "/api/health",
+    # Called by a program Neo started, which shows a secret of its own (``computer/lend.py``).
+    "/api/computer/lent",
+)
 
 # Only the JSON APIs are gated. The SPA shell, /assets, the service worker and the
 # docs live outside these prefixes and stay public, or the app could never load far
@@ -139,6 +148,11 @@ PROTECTED_PREFIXES = ("/api", "/web")
 def _within(path: str, prefixes: tuple[str, ...]) -> bool:
     """Prefix match on whole path segments, so /api/health never matches /api/health-x."""
     return any(path == prefix or path.startswith(f"{prefix}/") for prefix in prefixes)
+
+
+#: Public like their neighbours, because signing in has to work without a profile. But these
+#: two act on the profile that is open: leaving a guest deletes everything it has.
+OF_THE_OPEN_PROFILE = {"/api/account-profiles/me", "/api/account-profiles/session/end"}
 
 
 def requires_authenticated_profile(path: str) -> bool:
@@ -279,6 +293,12 @@ class NoStoreMiddleware(BaseHTTPMiddleware):
         return response
 
 
+ANOTHER_PROFILE = (
+    "Neo is open for another profile in another tab, so nothing was changed. "
+    "Reload this page to go on."
+)
+
+
 class ProfileSessionMiddleware(BaseHTTPMiddleware):
     """Authenticate the account-profile session, then bind the request to its database.
 
@@ -300,6 +320,18 @@ class ProfileSessionMiddleware(BaseHTTPMiddleware):
                     status_code=401, content={"detail": "authenticated_profile_required"}
                 )
             return await call_next(request)
+        # All tabs share one session. A page still showing another profile must not change
+        # this one: "Forget everything" there meant the memories that are on that page.
+        shown = request.headers.get("x-neo-profile", "")
+        if (
+            shown and shown != str(session["id"])
+            and request.method not in {"GET", "HEAD"}
+            and (
+                requires_authenticated_profile(request.url.path)
+                or request.url.path in OF_THE_OPEN_PROFILE
+            )
+        ):  # fmt: skip
+            return JSONResponse(status_code=409, content={"detail": ANOTHER_PROFILE})
         bootstrap_csrf = (
             secrets.token_urlsafe(32)
             if request.method in {"GET", "HEAD"} and not request.cookies.get(CSRF_COOKIE)
@@ -409,6 +441,7 @@ def _claim_data_and_recover() -> None:
     delete_chatless_sessions()
     start_lease_sweep()
     start_reminder_sweep()
+    start_workflow_runner()
     _warm_embedded_searxng()
 
 
@@ -486,6 +519,7 @@ def create_app() -> FastAPI:
     app.include_router(notes_router, prefix="/api")
     app.include_router(tasks_router, prefix="/api")
     app.include_router(calendar_router, prefix="/api")
+    app.include_router(workflows_router, prefix="/api")
     app.include_router(research_router, prefix="/api")
     app.include_router(web_router)
     app.include_router(web_router, prefix="/api")
@@ -501,6 +535,7 @@ def create_app() -> FastAPI:
     app.include_router(patches_router, prefix="/api")
     app.include_router(repos_router, prefix="/api")
     app.include_router(code_index_router, prefix="/api")
+    app.include_router(computer_router, prefix="/api")
     app.include_router(command_sandbox_router, prefix="/api")
     app.include_router(context_memory_router, prefix="/api")
     app.include_router(symbols_router, prefix="/api")
@@ -514,6 +549,7 @@ def create_app() -> FastAPI:
     initialize_project_tables()
     initialize_task_tables()
     initialize_calendar_tables()
+    initialize_workflow_tables()
     initialize_agent_core_tables()
     initialize_bundle_tables()
     initialize_agent_framework_tables()

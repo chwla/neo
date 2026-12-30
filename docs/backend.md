@@ -119,7 +119,7 @@ Main setting groups (see the file for the full, commented list):
 | Gallery / vision | `gallery_*`, `vision_model` |
 | Voice | `voice_*` |
 | Integrations | `google_oauth_*`, `connector_master_key[_file]`, `integration_oauth_redirect_uri` |
-| External agents | `external_agents_enabled`, `*_bin`, timeouts, concurrency, `external_agent_allow_unsafe`, `codex_allow_refresh_token_handoff` |
+| External agents | `external_agents_enabled`, `*_bin`, timeouts, concurrency, `external_agent_allow_unsafe` |
 
 ## Request pipeline and security
 
@@ -279,8 +279,20 @@ Behaviours worth knowing:
 
 - **Provenance and supersession:** a memory records its source messages; new facts supersede
   old ones rather than overwrite them. Replacing a source is reversible during an edit.
-- **Tombstones:** deleting a memory (or its last supporting source) leaves a durable tombstone so
-  later extraction does not resurrect it.
+- **Tombstones:** forgetting a memory leaves a durable tombstone so later extraction does not
+  resurrect it. Deleting a chat only detaches it as a source: what was learned from it stays until
+  the person forgets it.
+- **The person's choices** (`choices`): on or off, how new memories are saved, and whether online
+  models and coding apps may see any. Both of those start off and are enforced where a request
+  leaves the computer (`outbound`), not where a prompt is built. A memory marked "only on this
+  computer" is never sent, whatever the switches say.
+- **Who reads a message for memories** (`factory`): a model on this computer when there is one,
+  else the online model that was asked anyway, or, after a yes, the coding app that was asked
+  (`coding_app_extraction`). The same grounding and policy checks follow every one of them.
+  A message left unread when Neo stopped is read later on this computer or by the AI it was
+  said to, never by another one.
+- **Categories, pins and end dates** live beside the records (`shelf`). Pinned memories, at most
+  eight short ones, go along with every message and take no room from what fits it. `keeping` does export, import and "forget everything".
 - **Encryption:** memory payloads are encrypted per profile (`local_crypto`, `keyring*`). A key
   ring writes with the newest key and reads with all; `keyring_migration` does offline,
   backed-up rotation.
@@ -288,12 +300,22 @@ Behaviours worth knowing:
   `maintenance`. An **outbox** with leases, retries and a dead-letter threshold keeps indexes
   in sync after commit; `memory_health` routes expose coverage, lag and dead letters, with
   alert thresholds in settings (`memory_alert_*`).
+- **Nothing fits is an answer.** Words of any script count, function words don't (`words`), and a
+  memory is close in meaning only if it is clearly closer to the question than neutral sentences
+  are (`strangers`).
 - **Recall** is hybrid (FTS + semantic + slot match + importance weights), capped by
   `memory_recall_max_records` / `_max_chars`, and untrusted memory text is serialised safely into
   prompts (`prompt.py`) with usage accounting of which IDs were actually used.
 - **What counts as the user's words** (`statements.py`): only what was typed. Quotes, pasted
   text, code and attached files are never read as statements or wishes. A memory must have the
   user in it; facts about someone else alone are kept only when asked for ("remember that ...").
+  A lasting one about somebody close ("my brother flies planes") waits for the user's yes,
+  whatever they chose for the rest (`close_one`), also in the other languages it knows family
+  words of. News, gossip, moods and somebody else's health do not.
+- **Private ones stay here** (`shelf.private`): somebody's health, a home address and the numbers
+  of accounts and papers, as far as `policy.classify_sensitivity` recognises them (English). An
+  AI on this computer gets one that fits (`sensitive_reader`); one elsewhere never does, whatever
+  the person allowed (`prompt.py` marks it, `outbound.py` takes it out).
 - **Answer preferences** ("always give distances in km") are the only memories a model is asked
   to follow, and only in chat. They go along with each message (`_saved_preferences` in
   `chat.py`), one that the message asks to do differently is left out (`set_aside`), and
@@ -441,14 +463,23 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   `.venv` included. If no allowed interpreter exists, every run is refused.
 - **External agents** (`services/external_agents/`) run Claude Code / Codex-style CLIs as
   executors via `run`, called by the agent worker in place of the internal loop. Components cover
-  detection, one-time validation (`validation`, `compat`), preflight, minimal credentials,
-  disclosure assembly (`disclosure`: the only place their input is built; the user previews and
+  detection, one-time validation (`validation`, `compat`), preflight, sign-in through the
+  program itself (`login`; Neo reads no token), the choice of a plan (`auto`), disclosure assembly (`disclosure`: the only place their input is built; the user previews and
   approves any earlier message), snapshots of what changed, and usage windows.
-- On **Linux, Windows and Docker** external CLIs refuse to run. Neo-side tooling still works
-  there with ordinary permissions and Git hardening, but is not OS-isolated: each command or
+- Claude Code and Codex run in **their own sandbox** (`own_sandbox.py`), which Neo configures for
+  each run and which replaces Neo's profile, because sandboxes do not nest. The others need
+  Neo's profile, so they refuse to run on **Linux, Windows and Docker**. Neo-side tooling still works there with ordinary permissions and Git hardening, but is not OS-isolated: each command or
   test run needs the person's approval. Anchored writes (`safe_fs`) work on all three --
   Windows through handle-relative opens in `_safe_fs_windows.py` -- so undo, patch apply,
   delivery and checkpoints behave the same everywhere.
+- **The computer's apps** (`services/computer/`): `host.py` is a small process of its own that
+  reads a window as a list of named controls and presses or types by number, through the
+  accessibility interface of each system (`drivers/mac.py`, `linux.py` for AT-SPI, `windows.py`
+  for UI Automation). It decides nothing. `policy.py` puts each step in a risk class,
+  the agent's permission resolver asks the person, `client.py` starts and ends the process, and
+  `service.py` holds the sign on the screen, Stop and the pause while the person uses the app.
+  A locked computer is left alone. `lend.py` and `bridge.py` offer the same tools, under the
+  same rules, to Claude Code and Codex for one run (MCP over stdio, a secret per run).
 - `services/disclosure/` labels data provenance and gates outbound disclosure.
   A private disclosure runs in a separate full copy and its changes need exact-diff review.
 

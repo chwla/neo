@@ -1,5 +1,5 @@
 /**
- * Which SYSTEM entries stay pinned in the sidebar.
+ * Which places stay listed in the side menu.
  *
  * A toggle per entry, saved to the profile database the moment it is flipped --
  * no Save button, because there is nothing here to get half-finished and
@@ -36,7 +36,7 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange }) {
       send: async (next) => (await api.updateSidebarNavConfig({ hidden: next })).hidden,
       onState: (value) => handlers.current.onHiddenChange(value),
       onError: () =>
-        handlers.current.setError("Could not save that. The sidebar is back to what was last saved."),
+        handlers.current.setError("Could not save that. The side menu is back to what was last saved."),
       initial: hidden,
     });
   }
@@ -59,9 +59,8 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange }) {
   return (
     <div className="sidebar-items-panel">
       <p className="dialog-caption">
-        Everything Neo can take you to from the sidebar's SYSTEM section. Turning one off
-        hides it from the list. It does not delete anything, and the screen stays reachable
-        from the command palette.
+        The places listed at the foot of the side menu. Switching one off only takes it off
+        the list. Nothing is deleted, and you can still open it from the search for commands.
       </p>
       {error ? <div className="appearance-error" role="alert">{error}</div> : null}
       <div className="chat-tools-list">
@@ -85,7 +84,7 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange }) {
                   /* The row's <strong> is not the control's label -- it sits in a
                      sibling -- so without this the checkbox is announced as an
                      unnamed one, seven times over. */
-                  aria-label={`Pin ${item.label} to the sidebar`}
+                  aria-label={`Show ${item.label} in the side menu`}
                 />
               </label>
             </div>
@@ -94,8 +93,8 @@ export default function SidebarItemsSettings({ hidden, onHiddenChange }) {
       </div>
       <p className="dialog-caption">
         {remaining === 0
-          ? "The SYSTEM section is hidden while nothing is pinned."
-          : `${remaining} of ${SYSTEM_NAV.length} pinned.`}
+          ? "None are listed, so the side menu shows only projects and chats."
+          : `${remaining} of ${SYSTEM_NAV.length} are listed.`}
       </p>
     </div>
   );

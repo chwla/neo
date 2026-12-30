@@ -82,11 +82,13 @@ def changes_since(session: Session, owner_id: str, said_at: datetime) -> Changes
         )
     )
     for kind, source, record_ids, committed in operations:
+        if kind == MemoryOperationKind.ERASE_PERMANENTLY.value:
+            # In the same second the order is not known, and nobody wants it back.
+            erased = erased or _second(committed) >= said
+            continue
         if _second(committed) <= said:
             continue
-        if kind == MemoryOperationKind.ERASE_PERMANENTLY.value:
-            erased = True
-        elif kind == MemoryOperationKind.ARCHIVE.value:
+        if kind == MemoryOperationKind.ARCHIVE.value:
             removed.extend(
                 tuple(row)
                 for row in session.execute(
@@ -98,3 +100,20 @@ def changes_since(session: Session, owner_id: str, said_at: datetime) -> Changes
         elif source == SourceKind.MANUAL_UI.value:
             newer.update(UUID(item) for item in record_ids or ())  # added or edited by hand
     return ChangesSince(frozenset(newer), tuple(removed), erased)
+
+
+def erased_since(session: Session, owner_id: str, said_at: datetime) -> bool:
+    """Whether something was erased for good after this was said, or in the same second."""
+
+    said = _second(said_at)
+    return any(
+        _second(committed) >= said
+        for committed in session.scalars(
+            select(MemoryOperation.committed_at).where(
+                MemoryOperation.owner_id == owner_id,
+                MemoryOperation.operation_kind == MemoryOperationKind.ERASE_PERMANENTLY.value,
+                MemoryOperation.committed_at.is_not(None),
+                MemoryOperation.committed_at >= said.replace(tzinfo=None),
+            )
+        )
+    )

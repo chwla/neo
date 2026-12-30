@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import get_settings
+from app.services.agent_core.types import EXTERNAL_EXECUTORS
 from app.services.disclosure.labels import Label, join, to_json
 
 ACTIVE_STATUSES = {"queued", "running", "waiting_approval"}
@@ -452,7 +453,9 @@ def get_session_by_request(client_request_id: str) -> dict | None:
         conn.close()
 
 
-def list_sessions(*, limit: int = 25, task_id: str | None = None) -> list[dict]:
+def list_sessions(
+    *, limit: int = 25, task_id: str | None = None, chat_id: str | None = None
+) -> list[dict]:
     conn = _connect()
     try:
         if task_id:
@@ -460,6 +463,12 @@ def list_sessions(*, limit: int = 25, task_id: str | None = None) -> list[dict]:
                 "SELECT * FROM workspace_agent_sessions WHERE task_id = ?"
                 " ORDER BY created_at DESC LIMIT ?",
                 (task_id, limit),
+            ).fetchall()
+        elif chat_id:
+            rows = conn.execute(
+                "SELECT * FROM workspace_agent_sessions WHERE chat_id = ?"
+                " ORDER BY created_at DESC LIMIT ?",
+                (chat_id, limit),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -523,10 +532,14 @@ def update_session(session_id: str, updates: dict) -> dict | None:
             clean[column] = json.dumps(clean.pop(key))
     clean["updated_at"] = now_iso()
     columns = ", ".join(f"{name} = ?" for name in clean)
+    # Stop can be pressed in the middle of a step. What the step says when it is done must not
+    # set the task going again.
+    going = clean.get("status") in {"queued", "running", "waiting_approval"}
+    over = " AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')" if going else ""
     conn = _connect()
     try:
         conn.execute(
-            f"UPDATE workspace_agent_sessions SET {columns} WHERE id = ?",
+            f"UPDATE workspace_agent_sessions SET {columns} WHERE id = ?{over}",
             [*clean.values(), session_id],
         )
         conn.commit()
@@ -769,11 +782,14 @@ def create_chat_for_session(
     try:
         # The effort is named rather than left to the column default: profiles
         # whose ``effort`` column was added while the default was "high" still
-        # carry that default, and a new conversation must start in Low.
+        # carry that default, and a new conversation must start in Low. The three
+        # maps are named for the same reason: a database made while the default of
+        # ``skill_overrides`` was wrong would put text there that nothing can read.
         chat = conn.execute(
             "INSERT INTO chats (title, project_id, archived, pinned, agent_mode,"
-            " disabled_tools, effort, created_at, updated_at) VALUES (?,?,0,0,?,?,?,?,?)",
-            (title[:160], None, "normal", "[]", "low", now, now),
+            " disabled_tools, skill_overrides, external_models, external_efforts, effort,"
+            " created_at, updated_at) VALUES (?,?,0,0,?,?,?,?,?,?,?,?)",
+            (title[:160], None, "normal", "[]", "{}", "{}", "{}", "low", now, now),
         )
         chat_id = int(chat.lastrowid or 0)
         conn.execute(
@@ -819,6 +835,16 @@ def create_chat_for_session(
 def set_anchor_session(message_id: int, session_id: str) -> None:
     """Point an anchor row at the run that fills it in."""
 
+    note_on_anchor(message_id, "agent_session_id", session_id)
+
+
+#: What memory did with the person's message, and what of it the task was told.
+_MEMORY_NOTES = ("memory_extraction", "memory_use", "memory_plan")
+
+
+def note_on_anchor(message_id: int, key: str, value: Any) -> None:
+    """Add one fact to what is kept beside an answer, and leave the others."""
+
     conn = _connect()
     try:
         row = conn.execute(
@@ -832,7 +858,7 @@ def set_anchor_session(message_id: int, session_id: str) -> None:
             metadata = {}
         if not isinstance(metadata, dict):
             metadata = {}
-        metadata["agent_session_id"] = session_id
+        metadata[key] = value
         conn.execute(
             "UPDATE chat_messages SET metadata_json = ? WHERE id = ?",
             (json.dumps(metadata, sort_keys=True), int(message_id)),
@@ -1093,6 +1119,18 @@ def update_anchor_message(message_id: int, fields: dict) -> None:
     columns = ", ".join(f"{name} = ?" for name in clean)
     conn = _connect()
     try:
+        if "metadata_json" in clean:
+            # What memory did with the person's message is written while the task still runs.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT metadata_json FROM chat_messages WHERE id = ?", (int(message_id),)
+            ).fetchone()
+            noted = _loads(row["metadata_json"], {}) if row else {}
+            kept = {key: noted[key] for key in _MEMORY_NOTES if key in noted}
+            if kept:
+                clean["metadata_json"] = json.dumps(
+                    {**kept, **_loads(clean["metadata_json"], {})}
+                )
         conn.execute(
             f"UPDATE chat_messages SET {columns} WHERE id = ?",
             [*clean.values(), int(message_id)],
@@ -1176,12 +1214,15 @@ def get_approval(approval_id: str) -> dict | None:
 
 
 def pending_approval(session_id: str) -> dict | None:
+    """What the run asks the person now. A run that is over asks nothing any more."""
+
     conn = _connect()
     try:
         row = conn.execute(
             "SELECT * FROM workspace_agent_approvals WHERE session_id = ? AND status = 'pending'"
-            " ORDER BY created_at LIMIT 1",
-            (session_id,),
+            " AND EXISTS (SELECT 1 FROM workspace_agent_sessions WHERE id = ? AND status NOT IN"
+            " ('completed', 'failed', 'cancelled', 'interrupted')) ORDER BY created_at LIMIT 1",
+            (session_id, session_id),
         ).fetchone()
         return _row_to_approval(row) if row else None
     finally:
@@ -1417,6 +1458,14 @@ def interrupt_abandoned_sessions(
         if only_stale:
             query += " AND (heartbeat_at IS NULL OR heartbeat_at < ?)"
             params = (_stale_before(),)
+        else:
+            # Neo's own run goes on after an answer, whenever that comes. Another program
+            # (Claude Code, Codex) was itself waiting for it, and ended with the process.
+            query += (
+                " OR (status = 'waiting_approval'"
+                f" AND executor IN ({', '.join('?' for _ in EXTERNAL_EXECUTORS)}))"
+            )
+            params = tuple(sorted(EXTERNAL_EXECUTORS))
         ids = [
             str(row["id"])
             for row in conn.execute(query, params).fetchall()
@@ -1428,7 +1477,7 @@ def interrupt_abandoned_sessions(
                 " SET status = 'interrupted', stop_reason = 'interrupted',"
                 "     error = ?, summary = COALESCE(summary, ?),"
                 "     completed_at = ?, updated_at = ?, worker_id = NULL, lease_token = NULL"
-                " WHERE id = ? AND status = 'running'",
+                " WHERE id = ? AND status IN ('running', 'waiting_approval')",
                 (INTERRUPTED_DETAIL, INTERRUPTED_DETAIL, now_iso(), now_iso(), session_id),
             )
         conn.commit()
@@ -1442,9 +1491,12 @@ def interrupt_abandoned_sessions(
 
 
 def recover_interrupted_sessions() -> int:
-    """Startup recovery for the database in context: every running row is abandoned."""
+    """Recovery for the database in context, when its profile is opened: every running row is
+    abandoned, except what this process runs already (a workflow starts without a sign-in)."""
 
-    return len(interrupt_abandoned_sessions(only_stale=False))
+    from app.services.agent_core import worker
+
+    return len(interrupt_abandoned_sessions(only_stale=False, keep=worker.active_ids()))
 
 
 def insert_file_snapshot(item: dict) -> None:

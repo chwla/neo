@@ -100,20 +100,23 @@ class ReliableWebSearchService:
                 or source
             )
             source = self._hydrate_source(source, request.fetch_sources)
-            store.upsert_cache(
-                {
-                    "canonical_url": source["canonical_url"],
-                    "title": source["title"],
-                    "domain": source["domain"],
-                    "fetched_text": source.get("fetched_text") or source["snippet"],
-                    "metadata": source.get("metadata", {}),
-                    "redaction_summary": source.get("redaction_summary", {}),
-                }
-            )
+            if source.get("fetched_text"):  # what a search engine says of a page is not the page
+                store.upsert_cache(
+                    {
+                        "canonical_url": source["canonical_url"],
+                        "title": source["title"],
+                        "domain": source["domain"],
+                        "fetched_text": source["fetched_text"],
+                        "metadata": source.get("metadata", {}),
+                        "redaction_summary": source.get("redaction_summary", {}),
+                    }
+                )
             sources.append(source)
         evidence = []
         for index, source in enumerate(sources, 1):
-            text = source.get("fetched_text") or source.get("snippet") or source.get("title") or ""
+            text = source.get("fetched_text") or ""
+            if not request.fetch_sources:  # nobody asked for the pages themselves
+                text = text or source.get("snippet") or source.get("title") or ""
             if text:
                 evidence.append(
                     store.add_evidence(

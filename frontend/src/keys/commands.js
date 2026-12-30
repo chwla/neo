@@ -313,6 +313,7 @@ export const COMMANDS = [
   { id: "nav.gallery", title: "Go to Gallery", section: "Navigation", keys: "", altKeys: "g i" },
   { id: "nav.files", title: "Go to Files", section: "Navigation", keys: "", altKeys: "g f" },
   { id: "nav.calendar", title: "Go to Calendar", section: "Navigation", keys: "", altKeys: "g d" },
+  { id: "nav.workflows", title: "Go to Workflows", section: "Navigation", keys: "", altKeys: "g w" },
   { id: "nav.memory", title: "Go to Memory", section: "Navigation", keys: "", altKeys: "g m" },
   { id: "nav.repos", title: "Go to Repositories", section: "Navigation", keys: "", altKeys: "g v" },
   { id: "nav.localModels", title: "Go to Local models", section: "Navigation", keys: "", altKeys: "g l" },

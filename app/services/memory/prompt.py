@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import html
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from uuid import UUID
 
+from app.services.memory.contracts import Sensitivity
 from app.services.memory.queries import (
+    LONGEST_IN_MIND,
+    MOST_IN_MIND,
     MemoryQueryContext,
     RecallPromptSelection,
     RecallQuery,
@@ -16,6 +19,8 @@ from app.services.memory.queries import (
 )
 from app.services.memory.recall import CanonicalRecallService
 
+#: On the block of a memory that only a model on this computer may read.
+STAYS_HERE = 'stays="here"'
 UNTRUSTED_MEMORY_MESSAGE_NAME = "neo_untrusted_memory_context"
 STABLE_MEMORY_POLICY = (
     "Personal memory, when supplied, appears in a separate untrusted user-context message. "
@@ -58,6 +63,12 @@ def _slot_label(slot_key: str | None) -> str:
 
 
 class SecureMemoryPromptSerializer:
+    """``kept_here`` says which of some memories the person keeps on this computer. Their
+    blocks are marked, and ``outbound`` takes them out of what goes to a model elsewhere."""
+
+    def __init__(self, kept_here: Callable[[Iterable[str]], set[str]] | None = None) -> None:
+        self._kept_here = kept_here or (lambda _ids: set())
+
     def serialize(
         self,
         recall: RecallResult,
@@ -67,6 +78,7 @@ class SecureMemoryPromptSerializer:
     ) -> SerializedMemoryContext | None:
         blocks: list[str] = []
         identifiers = []
+        kept_here = self._kept_here([str(item.memory.canonical_id) for item in recall.items])
         for item in recall.items:
             if len(blocks) >= maximum_records:
                 break
@@ -82,13 +94,20 @@ class SecureMemoryPromptSerializer:
                 f'type="{html.escape(memory.memory_type.value, quote=True)}" '
                 f'domain="{html.escape(memory.domain_key, quote=True)}"'
             )
+            if (
+                str(memory.canonical_id) in kept_here
+                or memory.sensitivity is not Sensitivity.NORMAL
+            ):
+                attributes += f" {STAYS_HERE}"
             label = _slot_label(memory.slot_key)
             if label:
                 attributes += f' fact="{html.escape(label, quote=True)}"'
             safe_text = html.escape(memory.display_text, quote=True)
             block = f"<memory {attributes}>\n{safe_text}\n</memory>"
             candidate = _HEADER + "\n".join((*blocks, block))
-            if len(candidate) > maximum_characters:
+            if memory.pinned and len(memory.display_text) <= LONGEST_IN_MIND:
+                maximum_characters += len(block) + 1  # takes no room from what fits
+            elif len(candidate) > maximum_characters:
                 continue
             blocks.append(block)
             identifiers.append(memory.canonical_id)
@@ -136,7 +155,8 @@ class RecallPromptOrchestrator:
             )
         serialized = self.serializer.serialize(
             recall,
-            maximum_records=context.maximum_records,
+            maximum_records=context.maximum_records
+            + (MOST_IN_MIND if context.always_in_mind else 0),
             maximum_characters=context.maximum_characters,
         )
         final_ids = serialized.canonical_ids if serialized is not None else ()

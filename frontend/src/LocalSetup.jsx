@@ -8,8 +8,10 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { api } from "./api.js";
+import { Progress } from "./LocalModels.jsx";
 import { localAi, placed, progressOf, size, timeLeft } from "./localAi.js";
-import { Bar, ImportDialog, LicenceDialog, SpeedCheck, Warnings } from "./localAiParts.jsx";
+import { ImportDialog, LicenceDialog, SpeedCheck, Warnings } from "./localAiParts.jsx";
+import Icon from "./WorkspaceIcon.jsx";
 import "./localAi.css";
 
 export const CHOICES = [
@@ -18,7 +20,7 @@ export const CHOICES = [
   { id: "best", label: "Best quality", about: "The most capable model that runs well here." },
 ];
 
-/** The cards to show: one, two, three or none, whatever this computer allows. */
+/** The choices to show: one, two, three or none, whatever this computer allows. */
 export function cardsOf(catalogue) {
   const byId = new Map((catalogue?.models || []).map((model) => [model.id, model]));
   const cards = CHOICES
@@ -33,23 +35,33 @@ function goodAt(model) {
   return good.length ? `${good.join(", ")}.` : "";
 }
 
-function Card({ card, checked, onPick }) {
+function Choice({ card, checked, onPick }) {
   const { model } = card;
   return (
-    <label className={`la-choice la-choice-${card.id}${checked ? " on" : ""}`}>
+    <label className={`la-choice${checked ? " on" : ""}`}>
       <input type="radio" name="la-choice" value={card.id} checked={checked} onChange={onPick} />
-      <span className="la-choice-label">{card.label}</span>
-      {card.id === "balanced" && !card.only ? <span className="la-choice-flag">{placed("Recommended for this computer")}</span> : null}
-      <span className="la-choice-about">{card.about}</span>
+      <span>
+        <strong>{card.label}</strong>
+        {card.id === "balanced" && !card.only ? <em>{placed("Recommended for this computer")}</em> : null}
+        <small>{card.about}</small>
+      </span>
+      <b>{model.store_id ? "Already here" : size(model.download_bytes)}</b>
+    </label>
+  );
+}
+
+/** What the chosen one is like: one at a time, so the choice itself stays a short list. */
+function About({ model }) {
+  return (
+    <div className="la-about">
       <dl className="la-facts">
-        <div><dt>Download</dt><dd>{model.store_id ? "Already here" : size(model.download_bytes)}</dd></div>
-        <div><dt>Memory</dt><dd>{model.memory_gb.toFixed(1)} GB while in use</dd></div>
-        <div><dt>Speed</dt><dd>{model.plain.speed} <em>(estimate)</em></dd></div>
         <div><dt>Good for</dt><dd>{goodAt(model)}</dd></div>
+        <div><dt>Speed</dt><dd>{model.plain.speed} <em>(estimate)</em></dd></div>
+        <div><dt>Memory</dt><dd>{model.memory_gb.toFixed(1)} GB while in use</dd></div>
+        <div><dt>Model</dt><dd>{model.name}</dd></div>
       </dl>
       <Warnings model={model} most={4} />
-      <span className="la-choice-name">{model.name}</span>
-    </label>
+    </div>
   );
 }
 
@@ -116,46 +128,45 @@ function Choose({ status, catalogue, error, reload, onLibrary, onProviders, onCl
 
   return (
     <>
-      <h1 className="la-title">Set up Neo&apos;s AI</h1>
+      <h1>Set up Neo&apos;s AI</h1>
       <p className="la-lead">
-        {placed("It runs on this computer, so your chats stay here.")}{" "}
+        The AI is what writes Neo&apos;s answers. {nothing || status.problem ? null : placed("This one runs on this computer, so your chats stay here.")}{" "}
         {cards.length ? placed(catalogue.machine.summary) : null}
       </p>
       {catalogue?.memory.note ? <p className="la-note">{placed(catalogue.memory.note)}</p> : null}
 
       {status.problem ? (
-        <section className="la-none">
+        <section className="la-pick">
           <h2>{placed("Neo's AI cannot run on this computer")}</h2>
           <p>{status.problem}</p>
         </section>
       ) : error ? (
-        <section className="la-none" role="alert">
+        <section className="la-pick" role="alert">
           <h2>{placed("Neo could not check this computer")}</h2>
           <p>{error}</p>
           <button type="button" className="neo-button" onClick={reload}>Try again</button>
         </section>
       ) : !catalogue ? (
-        <p className="la-checking" role="status">{placed(slow ? "Still checking this computer…" : "Checking this computer…")}</p>
+        <p className="la-checking" role="status">{placed(slow ? "Still checking this computer" : "Checking this computer")}</p>
       ) : cards.length ? (
-        <form onSubmit={(event) => { event.preventDefault(); start(card.model); }}>
-          <fieldset className={`la-choices la-choices-${cards.length}`}>
-            <legend className="la-sr">Choose a model</legend>
+        <form className="la-pick" onSubmit={(event) => { event.preventDefault(); start(card.model); }}>
+          <fieldset>
+            <legend>{cards.length === 1 ? "The one that suits this computer" : "Which one should Neo use?"}</legend>
             {cards.map((item) => (
-              <Card key={item.id} card={item} checked={item === card} onPick={() => setPicked(item.id)} />
+              <Choice key={item.id} card={item} checked={item === card} onPick={() => setPicked(item.id)} />
             ))}
           </fieldset>
+          <About model={card.model} />
           <div className="la-start">
-            <button type="submit" className="neo-button primary la-main" disabled={busy || !card.model.setup.enough}>
-              {busy ? "Starting…" : cards.length === 1 ? `Set up ${card.model.name}` : `Set up ${card.label}`}
+            <Totals model={card.model} />
+            {problem ? <p className="la-problem" role="alert">{problem}</p> : null}
+            <button type="submit" className="neo-button primary" disabled={busy || !card.model.setup.enough}>
+              {busy ? "Starting" : card.model.setup.download ? "Download and set up" : "Set it up"}
             </button>
-            <div>
-              <Totals model={card.model} />
-              {problem ? <p className="la-problem" role="alert">{problem}</p> : null}
-            </div>
           </div>
         </form>
       ) : (
-        <section className="la-none">
+        <section className="la-pick">
           <h2>{placed(nothing?.title || "There is no model to suggest")}</h2>
           <p>{placed(nothing?.detail || "")}</p>
           <p>You can use a cloud provider or Ollama instead, add a model file of your own, or look at all the
@@ -170,14 +181,18 @@ function Choose({ status, catalogue, error, reload, onLibrary, onProviders, onCl
       )}
 
       {here.length && !status.problem ? (
-        <section className="la-here">
+        <section className="la-section">
           <h2>{placed("Already on this computer")}</h2>
-          {here.map((model) => (
-            <div key={model.id}>
-              <span>{model.name}</span>
-              <button type="button" className="neo-button" disabled={busy} onClick={() => start(model)}>Use it</button>
-            </div>
-          ))}
+          <ul className="la-items">
+            {here.map((model) => (
+              <li key={model.id} className="la-item">
+                <div className="la-item-main"><strong>{model.name}</strong></div>
+                <div className="la-item-actions">
+                  <button type="button" className="neo-button" aria-label={`Use ${model.name}`} disabled={busy} onClick={() => start(model)}>Use it</button>
+                </div>
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
 
@@ -197,11 +212,13 @@ function Choose({ status, catalogue, error, reload, onLibrary, onProviders, onCl
   );
 }
 
+/** One stage: done with a check, the present one with the dot of what is live, the rest open. */
 function Step({ name, state, children }) {
   return (
-    <li className={`la-step la-step-${state}`}>
-      <span className="la-step-name">{name}</span>
-      <span className="la-step-state">{children}</span>
+    <li className={state}>
+      {state === "done" ? <Icon name="check" /> : <i aria-hidden="true" />}
+      <span>{name}</span>
+      <small>{children}</small>
     </li>
   );
 }
@@ -256,27 +273,28 @@ function GettingReady({ state, onClose }) {
 
   return (
     <>
-      <h1 className="la-title">{heading}</h1>
+      <h1>{heading}</h1>
       {/* Milestones only: a screen reader is not read every percent. */}
       <p className="la-lead" role="status">{line}</p>
       {failed || kept ? null : (
         <>
-          <Bar percent={trying ? 100 : progress.percent} label="Setting up" />
+          <p className="la-percent" aria-hidden="true">{trying ? 100 : progress.percent}%</p>
+          <Progress percent={trying ? 100 : progress.percent} label="Setting up" />
           <p className="la-figures">
             {trying ? null : (
               <>
                 <span>{size(progress.done)} of {size(progress.total)}</span>
                 {progress.state === "working" && progress.speed ? <span>{size(progress.speed)} a second</span> : null}
                 {progress.state === "working" ? <span>{timeLeft(progress.secondsLeft)}</span> : null}
-                {reconnecting ? <span>Reconnecting…</span> : null}
+                {reconnecting ? <span>Reconnecting</span> : null}
               </>
             )}
           </p>
-          <ul className="la-steps">
+          <ul className="la-stages">
             <Step name="Neo's AI software" state={progress.engineHere ? "done" : "now"}>
               {progress.engineHere ? "Done" : status.install?.state === "running" ? "Downloading" : "Waiting"}
             </Step>
-            <Step name={name} state={progress.installed ? "done" : "now"}>
+            <Step name={name} state={progress.installed ? "done" : progress.engineHere ? "now" : "later"}>
               {progress.installed ? "Done"
                 : item?.state === "verifying" ? "Checking the download is complete"
                   : item?.state === "downloading" ? `${progress.percent}%`
@@ -348,20 +366,24 @@ function Ready({ outcome, onChat }) {
   const remarks = new Set(features.filter((feature) => feature.state === "ready" && feature.why).map((feature) => feature.why));
   return (
     <>
-      <h1 className="la-title">Neo is ready</h1>
+      <h1>Neo is ready</h1>
       <p className="la-lead" role="status">{outcome.name} {placed("answered a test message on this computer.")}</p>
-      <ul className="la-steps">
+      <ul className="la-stages">
         {features.map((feature) => (
-          <li key={feature.feature} className={`la-step la-ready-${feature.state}`}>
-            <span className="la-step-name">{feature.name}</span>
-            <span className="la-step-state">{READINESS[feature.state]}{feature.state !== "ready" ? <small>{placed(`${feature.why} ${feature.fix}`.trim())}</small> : null}</span>
+          <li key={feature.feature} className={feature.state === "ready" ? "done" : "short"}>
+            {feature.state === "ready" ? <Icon name="check" /> : <i aria-hidden="true" />}
+            <span>
+              {feature.name}
+              {feature.state !== "ready" ? <em>{placed(`${feature.why} ${feature.fix}`.trim())}</em> : null}
+            </span>
+            <small>{READINESS[feature.state]}</small>
           </li>
         ))}
       </ul>
       {[...remarks].map((remark) => <p key={remark} className="la-small">{placed(remark)}</p>)}
       <p className="la-small">Web answers and Research send your search words to a search service. {placed("The AI itself stays on this computer.")}</p>
       <div className="la-buttons">
-        <button type="button" className="neo-button primary la-main" autoFocus onClick={onChat}>Start chatting</button>
+        <button type="button" className="neo-button primary" autoFocus onClick={onChat}>Start chatting</button>
         <SpeedCheck />
       </div>
     </>
@@ -395,7 +417,7 @@ export default function LocalSetup({ onLibrary, onProviders, onClose }) {
     if (localAi.get().outcome?.result === "ready") localAi.seen();
   }, []);
 
-  if (!state.status) return <main className="ws-panel la"><p className="la-checking" role="status">Loading…</p></main>;
+  if (!state.status) return <main className="ws-panel la"><p className="la-checking" role="status">Loading</p></main>;
   return (
     <main className="ws-panel la">
       <div className="la-inner">

@@ -185,26 +185,38 @@ export function parseNeoTimestamp(value) {
   return Date.parse(normalized);
 }
 
-/** Wall-clock time on the bubble, in the viewer's zone, the way a messaging app stamps one. */
-export function formatMessageTime(value) {
-  const parsed = parseNeoTimestamp(value);
-  if (Number.isNaN(parsed)) {
-    return null;
-  }
+/** A time of day, written the way the viewer's own clock shows it. */
+export function formatClock(date) {
   // One formatter for every bubble: `toLocaleTimeString` with these options
   // builds an equivalent one on each call. Created on first use, so the zone
   // and locale are the viewer's at that moment, as before.
-  timeFormat ??= new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
-  return timeFormat.format(new Date(parsed));
+  timeFormat ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+  return timeFormat.format(date);
 }
 let timeFormat = null;
+
+/** Wall-clock time on the bubble, in the viewer's zone, the way a messaging app stamps one. */
+export function formatMessageTime(value) {
+  const parsed = parseNeoTimestamp(value);
+  return Number.isNaN(parsed) ? null : formatClock(new Date(parsed));
+}
+
+/** "gemma4:latest" as a person would say it, "Gemma 4". The version stays when it says something. */
+export function modelTitle(id) {
+  const [name, tag] = String(id || "").split("/").pop().split(":");
+  return `${name}${tag && tag !== "latest" ? ` ${tag}` : ""}`
+    .replace(/([a-z]{3,})(\d)/gi, "$1 $2")
+    .split(/[-_\s]+/)
+    .map((word) => (/^(gpt|oss|glm|\d[\d.]*[bm]|e\d+b)$/i.test(word) ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)))
+    .join(" ");
+}
 
 export function formatResponseKind(message) {
   const labels = {
     connector: "Connector",
     direct_memory: "Memory",
-    internal_action: "Neo action",
-    local_datetime: "Local date & time",
+    internal_action: "Neo",
+    local_datetime: "This computer's clock",
     structured_currency: "Currency",
     structured_weather: "Weather",
     web_search: "Web search",
@@ -212,14 +224,13 @@ export function formatResponseKind(message) {
     calendar_proposal_reask: "Calendar",
     calendar_clarification: "Calendar",
     calendar_read: "Calendar",
+    computer_offer: "Your computer",
   };
   if (message.response_kind && labels[message.response_kind]) {
     return labels[message.response_kind];
   }
   if (message.model_name) {
-    return message.provider_name
-      ? `${message.provider_name} / ${message.model_name}`
-      : message.model_name;
+    return modelTitle(message.model_name);
   }
   return message.response_kind ? message.response_kind.replaceAll("_", " ") : null;
 }

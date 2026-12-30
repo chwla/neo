@@ -30,7 +30,8 @@ services:
     # The image reaches Ollama on the host at host.docker.internal. Docker Desktop
     # (macOS, Windows) defines that name; Docker Engine on Linux does not, so it is
     # mapped to the host gateway here -- the same thing the README's `docker run`
-    # does with --add-host. Without it Ollama is unreachable on Linux.
+    # does with --add-host. On Linux, Ollama also has to listen on Docker's address:
+    # docs/setup.md, "Reaching Ollama from the container".
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

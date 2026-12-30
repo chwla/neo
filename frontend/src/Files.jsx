@@ -3,12 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import ArtifactsPanel from "./ArtifactsPanel.jsx";
 import PatchApplications from "./PatchApplications.jsx";
+import { size } from "./fileSize.js";
 import Icon from "./WorkspaceIcon.jsx";
-
-function size(value) {
-  if (value < 1024) return `${value} B`;
-  return `${(value / 1024).toFixed(1)} KB`;
-}
+import "./workspace.css";
 
 function shortTime(iso) {
   if (!iso) return "";
@@ -19,6 +16,8 @@ function shortTime(iso) {
 
 export default function Files({ initialFileId = null }) {
   const [files, setFiles] = useState([]);
+  // Until the first answer nothing is known, so nothing is called empty.
+  const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState(null);
   const [links, setLinks] = useState([]);
   const [query, setQuery] = useState("");
@@ -57,7 +56,7 @@ export default function Files({ initialFileId = null }) {
     const ticket = ++latestLoad.current;
     const shown = view.current;
     const data = await api.filesList({ q: shown.query, extension: shown.extension, trashed: shown.inTrash });
-    if (ticket === latestLoad.current) setFiles(data.files || []);
+    if (ticket === latestLoad.current) { setFiles(data.files || []); setLoaded(true); }
   }, []);
 
   async function open(fileId) {
@@ -142,78 +141,80 @@ export default function Files({ initialFileId = null }) {
       });
       setArtifactRefresh((value) => value + 1);
       setNotice(data.artifact.artifact_type === "patch_proposal"
-        ? "Patch proposal created for review. It has not been applied."
-        : "A review analysis was created because a reliable diff was not available.");
+        ? "The suggestion is ready below. The file has not been changed."
+        : "Neo could not write a change it can rely on, so it wrote a review instead.");
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
 
   const extensions = [...new Set(files.map((item) => item.extension).filter(Boolean))].sort();
+  const filtered = Boolean(query || extension);
+  // Nothing added yet: the first step stands in the middle, as the one button.
+  const bare = loaded && !inTrash && !filtered && files.length === 0;
   const name = selected ? selected.metadata?.relative_path || selected.display_name : "";
   // A file in Trash can be read, restored or deleted, nothing else.
   const TABS = inTrash ? [["preview", "Preview", null]] : [
     ["preview", "Preview", null],
     ["summary", "Summary", null],
     ["links", "Links", links.length],
-    ["patch", "Patch", null],
+    ["patch", "Suggest a change", null],
   ];
 
   return (
-    <div className="ws">
+    <div className={`ws${files.length || filtered || selected ? "" : " is-bare"}`}>
       <aside className="ws-rail">
         <header className="ws-rail-head">
           <div className="ws-rail-top">
-            <span className="ws-rail-count">
-              {files.length} file{files.length === 1 ? "" : "s"}{inTrash ? " in Trash" : ""}
-            </span>
+            <h1 className="ws-rail-title">{inTrash ? "Trash" : "Files"}</h1>
             <button className="ws-action" type="button" aria-pressed={inTrash} onClick={() => showTrash(!inTrash)}>
-              <Icon name={inTrash ? "file" : "trash"} />
+              <Icon name={inTrash ? "back" : "trash"} />
               {inTrash ? "Back to Files" : "Trash"}
             </button>
           </div>
-          <h1 className="ws-rail-title">{inTrash ? "Trash" : "Files"}</h1>
           <input ref={input} type="file" hidden onChange={upload} />
           {inTrash ? (
-            <button className="ws-primary danger" type="button" disabled={busy || files.length === 0} onClick={emptyTrash}>
+            <button className="neo-button danger" type="button" disabled={busy || files.length === 0} onClick={emptyTrash}>
               <Icon name="trash" />
               Empty Trash
             </button>
-          ) : (
-            <button className="ws-primary" type="button" disabled={busy} onClick={() => input.current?.click()}>
-              <Icon name="upload" />
-              Upload file
+          ) : bare || (!loaded && !error) ? null : (
+            /* With a file open the work is in that file, so adding another steps back. */
+            <button className={`neo-button${selected ? "" : " primary"}`} type="button" disabled={busy} onClick={() => input.current?.click()}>
+              <Icon name="plus" />
+              Add a file
             </button>
           )}
           {notice && !selected && <p className="ws-help" role="status">{notice}</p>}
         </header>
 
-        <div className="ws-filters">
-          <div className="ws-search">
-            <Icon name="search" />
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search names and text"
-              aria-label="Search files"
-            />
-            {query && (
-              <button className="ws-search-clear" type="button" onClick={() => setQuery("")} aria-label="Clear search">
-                ×
-              </button>
-            )}
+        {files.length || filtered ? (
+          <div className="ws-filters">
+            <div className="ws-search">
+              <Icon name="search" />
+              <input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search names and text"
+                aria-label="Search files"
+              />
+              {query && (
+                <button className="ws-search-clear" type="button" onClick={() => setQuery("")} aria-label="Clear search">
+                  <Icon name="close" />
+                </button>
+              )}
+            </div>
+            <div className="ws-filter-row">
+              <select value={extension} onChange={(event) => setExtension(event.target.value)} aria-label="Filter by type">
+                <option value="">All kinds</option>
+                {extensions.map((item) => <option key={item}>{item}</option>)}
+              </select>
+            </div>
           </div>
-          <div className="ws-filter-row">
-            <select value={extension} onChange={(event) => setExtension(event.target.value)} aria-label="Filter by type">
-              <option value="">All file types</option>
-              {extensions.map((item) => <option key={item}>{item}</option>)}
-            </select>
-          </div>
-        </div>
+        ) : null}
 
+        {files.length ? <p className="ws-count">{files.length} file{files.length === 1 ? "" : "s"}</p> : null}
         <div className="ws-list">
           {files.length === 0 ? (
-            <div className="ws-list-empty">
-              <p>{query || extension ? "No files match." : inTrash ? "Trash is empty." : "No files yet."}</p>
-            </div>
+            filtered && loaded ? <div className="ws-list-empty"><p>No file matches.</p></div> : null
           ) : files.map((item) => (
             <button
               type="button"
@@ -225,9 +226,9 @@ export default function Files({ initialFileId = null }) {
                 <span className="ws-row-title">{item.metadata?.relative_path || item.display_name}</span>
                 <time className="ws-row-time">{shortTime(item.updated_at)}</time>
               </span>
-              <span className="ws-row-meta">
-                <span className="ws-badge mute">{item.extension || "file"}</span>
-                <span className="ws-row-more">{size(item.size_bytes)}</span>
+              <span className="ws-facts">
+                <span>{(item.extension || "file").replace(/^\./, "").toUpperCase()}</span>
+                <span>{size(item.size_bytes)}</span>
               </span>
             </button>
           ))}
@@ -237,27 +238,42 @@ export default function Files({ initialFileId = null }) {
       <section className="ws-main">
         {!selected ? (
           <div className="ws-blank">
-            <div className="ws-blank-mark"><Icon name="file" /></div>
-            <h2>No file open</h2>
-            <p>Pick a file to read its text, review its summary, or draft a review-only patch proposal.</p>
-            <button className="ws-primary" type="button" onClick={() => input.current?.click()}>
-              <Icon name="upload" />
-              Upload file
-            </button>
-            {error && <div className="ws-error">{error}</div>}
+            {!loaded ? null : bare ? (
+              <>
+                <h2>No files yet</h2>
+                <p>Add a document or some code, and Neo can show you what is in it, sum it up and suggest changes. Neo keeps a copy of its own.</p>
+                <button className="neo-button primary" type="button" disabled={busy} onClick={() => input.current?.click()}>
+                  <Icon name="plus" />
+                  Add a file
+                </button>
+              </>
+            ) : inTrash ? (
+              <>
+                <h2>{files.length || filtered ? "Choose a file" : "Trash is empty"}</h2>
+                <p>{files.length || filtered
+                  ? "You can read it, put it back, or delete it for good."
+                  : "A file you delete waits here until you restore it or empty Trash."}</p>
+              </>
+            ) : (
+              <>
+                <h2>Choose a file</h2>
+                <p>Neo shows you what is in it, sums it up and can suggest changes.</p>
+              </>
+            )}
+            {error && <div className="ws-error" role="alert">{error}</div>}
           </div>
         ) : (
           <>
             <div className="ws-toolbar">
               <div className="ws-toolbar-state">
                 <span className="ws-toolbar-title">{name}</span>
-                <span className="ws-meta">{selected.mime_type || "Unknown type"}</span>
-                <span className="ws-meta">{size(selected.size_bytes)}</span>
+                <span>{selected.mime_type || "Unknown kind"}</span>
+                <span>{size(selected.size_bytes)}</span>
               </div>
               {inTrash ? (
                 <div className="ws-toolbar-actions">
                   <button className="ws-action" type="button" onClick={restore}>
-                    <Icon name="file" />
+                    <Icon name="restore" />
                     Restore
                   </button>
                   <button className="ws-action danger" type="button" onClick={purge}>
@@ -300,7 +316,7 @@ export default function Files({ initialFileId = null }) {
                   <section className="ws-section">
                     {selected.extracted_text
                       ? <pre className="ws-pre">{selected.extracted_text}</pre>
-                      : <p className="ws-empty-line">Preview is not supported for this file type.</p>}
+                      : <p className="ws-empty-line">Neo cannot show this kind of file here.{inTrash ? "" : " Download it to open it."}</p>}
                   </section>
                 )}
 
@@ -314,25 +330,27 @@ export default function Files({ initialFileId = null }) {
                         disabled={busy || !selected.extracted_text}
                         onClick={summarize}
                       >
-                        <Icon name="sparkle" />
-                        {selected.summary ? "Regenerate" : "Summarize"}
+                        <Icon name="describe" />
+                        {selected.summary ? "Sum it up again" : "Sum it up"}
                       </button>
                     </div>
                     {selected.summary
                       ? <p className="ws-help">{selected.summary}</p>
-                      : <p className="ws-empty-line">No summary yet.</p>}
+                      : <p className="ws-empty-line">{selected.extracted_text
+                        ? "No summary yet."
+                        : "Neo cannot read the text of this kind of file, so there is nothing to sum up."}</p>}
 
                     {selected.metadata?.source === "local_repo" && (
                       <>
                         <div className="ws-section-head">
-                          <h3 className="ws-section-title">Repository source</h3>
+                          <h3 className="ws-section-title">Where it comes from</h3>
                         </div>
-                        <div className="ws-tiles">
-                          <div className="ws-tile"><strong>Repo</strong><span>{selected.metadata.repo_name || selected.metadata.repo_id}</span></div>
-                          <div className="ws-tile"><strong>Path</strong><span>{selected.metadata.relative_path}</span></div>
-                          <div className="ws-tile"><strong>Original</strong><span>{selected.metadata.original_path}</span></div>
-                          <div className="ws-tile"><strong>SHA-256</strong><span>{selected.sha256}</span></div>
-                        </div>
+                        <dl className="ws-origin">
+                          <dt>Repository</dt><dd>{selected.metadata.repo_name || selected.metadata.repo_id}</dd>
+                          <dt>Path</dt><dd>{selected.metadata.relative_path}</dd>
+                          <dt>Original</dt><dd>{selected.metadata.original_path}</dd>
+                          <dt>SHA-256</dt><dd>{selected.sha256}</dd>
+                        </dl>
                       </>
                     )}
                   </section>
@@ -341,18 +359,18 @@ export default function Files({ initialFileId = null }) {
                 {tab === "links" && (
                   <section className="ws-section">
                     <div className="ws-section-head">
-                      <h3 className="ws-section-title">Linked to</h3>
+                      <h3 className="ws-section-title">Used in</h3>
                     </div>
                     {links.length ? (
                       <div className="ws-tiles">
                         {links.map((link) => (
                           <div className="ws-tile" key={link.id}>
                             <strong>{link.title || link.target_id}</strong>
-                            <span className="ws-badge mute">{link.link_type}</span>
+                            <span>{link.link_type}</span>
                           </div>
                         ))}
                       </div>
-                    ) : <p className="ws-empty-line">Not attached to a project, task or note yet.</p>}
+                    ) : <p className="ws-empty-line">No project, task or note uses this file yet.</p>}
                   </section>
                 )}
 
@@ -360,17 +378,18 @@ export default function Files({ initialFileId = null }) {
                   <>
                     <section className="ws-section">
                       <div className="ws-section-head">
-                        <h3 className="ws-section-title">Create patch proposal</h3>
+                        <h3 className="ws-section-title">Suggest a change</h3>
                       </div>
                       <p className="ws-help">
-                        Creates a review-only unified diff artifact. It will not modify this file.
+                        Say what should be different. Neo writes the change down for you to look at, and
+                        leaves the file as it is.
                       </p>
                       <textarea
                         className="ws-textarea"
                         value={patchObjective}
                         onChange={(event) => setPatchObjective(event.target.value)}
-                        placeholder="Describe the proposed change"
-                        aria-label="Patch objective"
+                        placeholder="For example: shorten the introduction to three sentences"
+                        aria-label="What should be different"
                       />
                       <div className="ws-field-row">
                         <label className="ws-field">
@@ -389,14 +408,14 @@ export default function Files({ initialFileId = null }) {
                         </label>
                       </div>
                       <button
-                        className="ws-primary"
+                        className="neo-button primary"
                         type="button"
                         disabled={busy || !patchObjective.trim() || !selected.extracted_text}
                         onClick={proposePatch}
                       >
-                        Create patch proposal
+                        Write the suggestion
                       </button>
-                      {notice && <div className="ws-notice">{notice}</div>}
+                      {notice && <div className="ws-notice" role="status">{notice}</div>}
                     </section>
 
                     <ArtifactsPanel
@@ -416,7 +435,7 @@ export default function Files({ initialFileId = null }) {
                   </>
                 )}
 
-                {error && <div className="ws-error">{error}</div>}
+                {error && <div className="ws-error" role="alert">{error}</div>}
               </div>
             </div>
           </>

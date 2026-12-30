@@ -1,0 +1,99 @@
+/* Memory (.memory-*): the window with what Neo remembers. Loaded with it, not with the app. */
+
+/* One height for every part, so the window holds still when another one is chosen. */
+.neo-dialog.memory-dialog { display: flex; width: min(940px, 100%); height: min(720px, calc(100vh - 56px)); flex-direction: column; overflow: hidden; padding-bottom: 0; }
+.memory-dialog > * { flex: none; }
+.memory-dialog .memory-lead { margin: -8px 0 16px; font-size: 14px; }
+.memory-dialog > .neo-error { margin: 0 0 14px; }
+.memory-dialog > .memory-sides { display: grid; min-height: 0; flex: 1; grid-template-columns: 196px minmax(0, 1fr); margin: 0 -24px; border-top: 1px solid var(--neo-line-bright); }
+
+.memory-quiet { min-height: 32px; border: 0; border-radius: 6px; background: transparent; padding: 0 8px; color: var(--neo-fg-3); font: 500 13px var(--neo-font-text); text-decoration: underline; text-decoration-color: var(--neo-fg-11); text-decoration-thickness: 1px; text-underline-offset: 3px; transition: background .12s ease, color .12s ease; }
+.memory-quiet:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); transition-duration: 0s; }
+.memory-lead .memory-quiet { min-height: 24px; padding: 0 2px; font-size: 14px; }
+
+/* The index: words and numbers, the way the front of a book has them. */
+.memory-index { overflow-y: auto; border-right: 1px solid var(--neo-line-bright); padding: 12px 12px 20px 16px; }
+.memory-dialog .memory-index h3 { margin: 18px 8px 4px; color: var(--neo-fg-9); font-size: 12px; font-weight: 500; }
+.memory-place { display: flex; width: 100%; min-height: 32px; align-items: center; gap: 8px; border: 0; border-radius: 6px; background: transparent; padding: 0 8px; color: var(--neo-fg-4); font: 13px var(--neo-font-text); text-align: left; transition: background .12s ease, color .12s ease; }
+.memory-place span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-dialog .memory-place small { color: inherit; font-size: 12px; font-variant-numeric: tabular-nums; }
+.memory-place.is-empty, .memory-place.is-new { color: var(--neo-fg-9); }
+.memory-place:hover { background: var(--neo-lift-a04); color: var(--neo-fg-1); transition-duration: 0s; }
+.memory-place[aria-current] { background: var(--neo-lift-a10); color: var(--neo-fg-1); font-weight: 600; transition-duration: 0s; }
+.memory-place .ws-icon { width: 13px; height: 13px; flex: none; }
+.memory-index input { width: 100%; min-height: 32px; padding: 4px 8px; font-size: 13px; }
+
+.memory-list { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
+.memory-bar, .memory-find, .memory-chosen { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 24px 0; }
+.memory-dialog .memory-bar h3 { margin: 0; font-size: 16px; }
+.memory-bar > .neo-button { margin-left: auto; }
+.memory-own, .memory-own form { display: flex; align-items: center; gap: 4px; }
+.memory-own input { width: 170px; min-height: 34px; padding: 4px 10px; }
+.memory-find input { min-width: 120px; min-height: 34px; flex: 1; padding: 4px 12px; font-size: 13px; }
+.memory-find select, .memory-chosen select { min-height: 34px; padding: 0 12px; font-size: 13px; }
+.memory-chosen span { color: var(--neo-fg-6); font-size: 13px; font-variant-numeric: tabular-nums; }
+.memory-chosen .danger { margin-left: auto; }
+
+.memory-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: 14px 24px 24px; }
+.memory-record { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 14px; border-top: 1px solid var(--neo-line-bright); padding: 13px 0; }
+.memory-record > input[type="checkbox"] { width: 16px; height: 16px; margin: 4px 0 0; }
+.memory-record-main { min-width: 0; flex: 1; }
+.memory-record-main > p:first-child { margin: 0; color: var(--neo-fg-1); font-size: 15px; line-height: 1.55; overflow-wrap: anywhere; }
+.memory-dialog .memory-facts { display: flex; flex-wrap: wrap; gap: 0 14px; margin: 2px 0 0; color: var(--neo-fg-9); font-size: 12px; overflow-wrap: anywhere; }
+.memory-record > .memory-quiet { margin: -4px -8px 0 0; text-decoration: none; }
+.memory-more { margin-top: 14px; }
+
+.memory-form { flex-basis: 100%; margin-top: 12px; }
+.memory-form select, .memory-form input[type="date"] { min-height: 36px; padding: 6px 12px; }
+.memory-new { margin: 0 0 20px; border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 16px 18px; }
+.memory-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; gap: 14px; margin: 12px 0; }
+.memory-dialog .memory-check { display: flex; min-height: 32px; align-items: center; gap: 10px; color: var(--neo-fg-4); font-size: 13px; }
+.memory-check input { width: 16px; height: 16px; flex: none; margin: 0; }
+.memory-form .memory-last { margin-left: auto; }
+.memory-earlier, .memory-refused { margin-top: 10px; color: var(--neo-fg-6); font-size: 13px; }
+.memory-earlier ul, .memory-refused ul { margin: 4px 0 0; padding-left: 18px; }
+
+.memory-waiting { margin: 0 0 20px; border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 14px 18px 6px; }
+.memory-request { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--neo-line-bright); padding: 10px 0; }
+.memory-dialog .memory-request p { min-width: 0; flex: 1; margin: 0; color: var(--neo-fg-1); font-size: 14px; overflow-wrap: anywhere; }
+
+.memory-empty { max-width: 56ch; border-top: 1px solid var(--neo-line-bright); padding: 18px 0; }
+.memory-dialog .memory-empty strong { color: var(--neo-fg-1); font-size: 14px; font-weight: 600; }
+.memory-dialog .memory-empty p { margin: 4px 0 0; font-size: 14px; line-height: 1.6; }
+
+/* How it works */
+.memory-choices { display: grid; max-width: 640px; gap: 22px; }
+.memory-choices section, .memory-choices fieldset { min-width: 0; margin: 0; border: 0; padding: 0; }
+.memory-choices fieldset:disabled { opacity: .55; }
+.memory-choices legend, .memory-dialog .memory-choices h3 { margin: 0 0 4px; padding: 0; color: var(--neo-fg-1); font: 600 14px var(--neo-font-text); }
+.memory-dialog .memory-way { display: flex; align-items: flex-start; gap: 12px; border-top: 1px solid var(--neo-line-bright); padding: 11px 0; color: var(--neo-fg-6); font-size: 13px; line-height: 1.5; cursor: pointer; }
+.memory-way:first-of-type { border-top: 0; }
+.memory-way input { width: 16px; height: 16px; flex: none; margin: 2px 0 0; }
+.memory-way strong { display: block; color: var(--neo-fg-2); font-size: 14px; font-weight: 500; }
+.memory-dialog .stg-row-text p, .memory-dialog .memory-plain { max-width: 62ch; margin: 0; color: var(--neo-fg-7); font-size: 13px; line-height: 1.5; }
+.memory-dialog .memory-plain + .memory-plain { margin-top: 10px; }
+.memory-dialog .stg-row + .memory-plain { margin-top: 6px; }
+.memory-copies { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.memory-copies .danger { margin-left: auto; }
+.memory-sure { margin-top: 14px; border: 1px solid var(--neo-danger-line); border-radius: 10px; background: var(--neo-danger-bg); padding: 14px 18px; }
+.memory-dialog .memory-sure p { margin: 0; color: var(--neo-fg-2); font-size: 14px; }
+
+@media (max-width: 720px) {
+  .neo-dialog.memory-dialog { height: calc(100vh - 20px); height: calc(100dvh - 20px); }
+  .memory-dialog .memory-lead { margin: 4px 0 12px; }
+  .memory-dialog > .memory-sides { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); margin: 0 -16px; }
+  /* The index becomes one row to slide along. */
+  .memory-index { display: flex; overflow: auto hidden; align-items: center; gap: 4px; border-right: 0; border-bottom: 1px solid var(--neo-line-bright); padding: 8px 12px; scrollbar-width: none; }
+  .memory-index h3 { display: none; }
+  .memory-place { width: auto; flex: none; }
+  .memory-place.is-empty:not([aria-current]) { display: none; }
+  .memory-index form { flex: none; width: 170px; }
+  .memory-bar, .memory-find, .memory-chosen { padding: 12px 16px 0; }
+  .memory-scroll { padding: 12px 16px 20px; }
+  .memory-find input, .memory-find select, .memory-chosen select, .memory-index input, .memory-own input { font-size: 16px; }
+  .memory-copies .danger { margin-left: 0; }
+  .memory-find > .memory-quiet { margin-left: -8px; }
+}
+@media (pointer: coarse) {
+  .memory-place, .memory-quiet, .memory-find input, .memory-find select, .memory-chosen select, .memory-dialog .memory-check { min-height: 44px; }
+}

@@ -102,6 +102,12 @@ _EXPLICIT_WEB_COMMAND = re.compile(
 )
 
 
+def is_explicit_web_command(query: str) -> bool:
+    """Whether the words themselves already ask for a web search."""
+
+    return bool(_EXPLICIT_WEB_COMMAND.search(query or ""))
+
+
 #: Longer than this, a message is treated as carrying material beyond a single
 #: request. Generous for a question, short for anything pasted.
 _SINGLE_REQUEST_MAX_CHARS = 280
@@ -297,8 +303,15 @@ _ROUTE_LINES: dict[str, str] = {
         "or time."
     ),
     "weather": "- weather: the user wants current or forecast weather conditions for a place.",
+    "computer": (
+        "- computer: the user tells you to do something in an app on their own computer, such "
+        "as open it, look something up in it, write or change something in it, or set a timer. "
+        "Not when they ask how to do it themselves, or only want a text from you."
+    ),
 }
 ROUTER_ROUTES: tuple[str, ...] = tuple(_ROUTE_LINES)
+#: Without the person's apps, which only a chat with someone in front of it can use.
+_CHAT_ROUTES = tuple(route for route in ROUTER_ROUTES if route != "computer")
 
 #: Schematic examples: placeholders stand for whatever the user actually says.
 #: Concrete prompts live in the tests, never here, so the router learns the
@@ -328,11 +341,17 @@ _ROUTE_EXAMPLES: dict[str, str] = {
         "USER: <asks about conditions outside in a named place>\n"
         'JSON: {"route":"weather","query":"","place":"<the place>"}'
     ),
+    "computer": (
+        "USER: <tells you to do something in a named app on their computer>\n"
+        'JSON: {"route":"computer","query":"","place":""}\n'
+        "USER: <asks how something is done in an app, or asks you to write a text>\n"
+        'JSON: {"route":"direct","query":"","place":""}'
+    ),
 }
 
 
 def route_decision_prompt(
-    routes: tuple[str, ...] | list[str] = ROUTER_ROUTES, *, today: str | None = None
+    routes: tuple[str, ...] | list[str] = _CHAT_ROUTES, *, today: str | None = None
 ) -> str:
     """The router's system prompt, listing only the routes that can run.
 
@@ -451,6 +470,12 @@ JSON: {"location": "<the place name, capitalised>"}
 """
 
 _WEATHER_LOCATION_JSON = re.compile(r"\{\s*\"location\".*?\}", re.DOTALL)
+
+
+def asks_for_a_text(query: str) -> bool:
+    """"Write a poem about music", "Translate this": done with words alone."""
+
+    return bool(_QUICK_LOCAL_TASK.search(request_text(query)))
 
 
 class SearchIntentResolver:
@@ -741,7 +766,7 @@ class SearchIntentResolver:
         previous: ResolvedSearchIntent | None = None,
         timezone: str | None = None,
         locale: str | None = None,
-        routes: tuple[str, ...] | list[str] = ROUTER_ROUTES,
+        routes: tuple[str, ...] | list[str] = _CHAT_ROUTES,
         query_label: Label | None = None,
     ) -> ResolvedSearchIntent:
         """Stage B: one fast, non-reasoning model call chooses the capability.

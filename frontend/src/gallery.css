@@ -1,0 +1,135 @@
+/* Gallery (.gal). Loaded with that page, not with the app. The pictures get the page; what
+   Neo knows about one of them is a sheet beside it, and the picture itself opens full size
+   (ImageLightbox.jsx). Buttons and fields are the app's own. */
+
+.gal { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; height: 100vh; height: 100dvh; min-width: 0; flex: 1; overflow: hidden; background: var(--neo-bg); }
+.gal.has-panel { grid-template-columns: minmax(0, 1fr) 380px; }
+.gal-main { position: relative; display: flex; min-width: 0; flex-direction: column; overflow: hidden; }
+.gal-head { display: grid; gap: 14px; padding: 56px 40px 16px; }
+.gal-top { display: flex; align-items: baseline; gap: 12px; }
+.gal h1 { margin: 0; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); }
+.gal-top p { margin: 0; color: var(--neo-fg-9); font-size: 13px; font-variant-numeric: tabular-nums; }
+.gal-top .neo-button { align-self: center; margin-left: auto; }
+
+.gal-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gal-tools select { min-height: 34px; padding: 0 12px; color: var(--neo-fg-3); font-size: 13px; }
+.gal-search { position: relative; display: flex; min-width: 0; flex: 1 1 300px; align-items: center; }
+/* Beside an open picture there is no room for all in one line: the search takes the first. */
+.gal.has-panel .gal-search { flex-basis: 100%; }
+.gal-search > .ws-icon { position: absolute; left: 12px; width: 15px; height: 15px; color: var(--neo-fg-9); pointer-events: none; }
+.gal-search input { width: 100%; min-height: 34px; padding: 6px 38px 6px 36px; font-size: 14px; text-overflow: ellipsis; }
+.gal-search .gal-icon { position: absolute; right: 1px; }
+.gal-search kbd { position: absolute; right: 12px; color: var(--neo-fg-9); font: 13px var(--neo-font-data); pointer-events: none; }
+.gal-icon { display: grid; width: 32px; height: 32px; flex: none; place-items: center; border: 0; border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-9); transition: background .12s ease, color .12s ease; }
+.gal-icon:hover:not(:disabled) { background: var(--neo-lift-a08); color: var(--neo-fg-1); transition-duration: 0s; }
+.gal-icon .ws-icon { width: 15px; height: 15px; }
+.gal-pinned[aria-pressed="true"] { background: var(--neo-lift-a10); color: var(--neo-fg-1); transition-duration: 0s; }
+.gal-size { display: flex; gap: 2px; border: 1px solid var(--neo-control); border-radius: 6px; padding: 2px; }
+.gal-size button, .gal-tags button, .gal-tag { min-height: 28px; border: 0; border-radius: 6px; background: transparent; color: var(--neo-fg-9); font-size: 13px; transition: background .12s ease, color .12s ease; }
+.gal-size button { display: grid; width: 32px; place-items: center; padding: 0; }
+.gal-size .ws-icon { width: 15px; height: 15px; }
+.gal-size button:hover, .gal-tags button:hover, .gal-tag:hover { color: var(--neo-fg-1); transition-duration: 0s; }
+.gal-size button[aria-pressed="true"], .gal-tags button[aria-pressed="true"] { background: var(--neo-lift-a10); color: var(--neo-fg-1); transition-duration: 0s; }
+.gal-tags { display: flex; flex-wrap: wrap; gap: 2px; margin-left: -10px; }
+.gal-tags button { min-height: 32px; padding: 0 10px; }
+.gal-tags small { margin-left: 3px; color: var(--neo-fg-9); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gal-window { margin: 0; color: var(--neo-fg-6); font-size: 13px; }
+.gal .composer-usage-warning { margin: 0; }
+
+/* -- the pictures waiting for a description ------------------------------------------------ */
+.gal-queue { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 16px; border-radius: 6px; background: var(--neo-lift-a06); padding: 10px 14px; }
+.gal-queue-text { display: grid; gap: 2px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.gal-queue-text strong { color: var(--neo-fg-1); font-weight: 600; font-variant-numeric: tabular-nums; }
+.gal-queue-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.gal-queue-bar { grid-column: 1 / -1; height: 3px; overflow: hidden; border-radius: 6px; background: var(--neo-line-bright); }
+.gal-queue-bar > span { display: block; height: 100%; background: var(--neo-accent); transform-origin: left; }
+
+/* -- the pictures --------------------------------------------------------------------------- */
+.gal-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: 4px 40px 48px; }
+.gal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); align-content: start; gap: 24px 16px; }
+.gal-grid.compact { grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 10px; }
+.gal-skeleton { aspect-ratio: 4 / 3; border-radius: 6px; background: var(--neo-panel); }
+.gal-card { position: relative; display: grid; align-content: start; gap: 8px; }
+.gal-card-shot { position: relative; display: block; overflow: hidden; width: 100%; border: 1px solid var(--neo-line); border-radius: 6px; background: var(--neo-panel); padding: 0; line-height: 0; transition: border-color .14s ease, transform .14s ease, box-shadow .14s ease; }
+.gal-card-shot img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
+.gal-card-shot:hover { border-color: var(--neo-fg-9); transform: translateY(-2px); box-shadow: 0 10px 24px var(--neo-shadow-a50); transition-duration: 0s, .14s, .14s; }
+.gal-card.is-active .gal-card-shot { border-color: var(--neo-fg-1); box-shadow: 0 0 0 1px var(--neo-fg-1); transition-duration: 0s, .14s, 0s; }
+.gal-flag { position: absolute; bottom: 8px; left: 8px; border-radius: 6px; background: var(--neo-panel); padding: 3px 8px; color: var(--neo-fg-6); font-size: 12px; line-height: 1.4; }
+.gal-card-pin { position: absolute; top: 8px; right: 8px; display: grid; width: 32px; height: 32px; place-items: center; border: 0; border-radius: 6px; background: var(--neo-panel); padding: 0; color: var(--neo-fg-6); opacity: 0; transition: opacity .12s ease; }
+.gal-card:hover .gal-card-pin, .gal-card-pin:focus-visible, .gal-card-pin.on { opacity: 1; transition-duration: 0s; }
+.gal-card-pin:hover, .gal-card-pin.on { color: var(--neo-fg-1); transition-duration: 0s; }
+.gal-card-foot { display: grid; gap: 1px; }
+.gal-card-name { overflow: hidden; color: var(--neo-fg-2); font-size: 14px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.gal-card-meta { color: var(--neo-fg-9); font-size: 12px; }
+.gal-grid.compact .gal-card-foot { display: none; }
+:is(.gal-flag, .gal-state).pending { color: var(--neo-warn-text); }
+:is(.gal-flag, .gal-state).failed { color: var(--neo-danger-text); }
+
+/* -- none, or none that match. The empty gallery is the place to drop pictures on. ---------- */
+.gal-empty { display: grid; justify-items: start; gap: 10px; padding: 24px 0; }
+.gal-empty.is-place { min-height: min(360px, 50vh); align-content: center; justify-items: center; border: 1px dashed var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 40px 24px; text-align: center; }
+.gal-empty h2 { margin: 0; color: var(--neo-fg-1); font: 600 18px/1.3 var(--neo-font-display); }
+.gal-empty p { margin: 0 0 8px; max-width: 52ch; color: var(--neo-fg-6); font-size: 14px; line-height: 1.6; }
+.gal-empty small { color: var(--neo-fg-9); font-size: 13px; }
+.gal-main.is-dropping::after { content: ""; position: absolute; inset: 10px; z-index: 5; border: 2px dashed var(--neo-accent); border-radius: 10px; pointer-events: none; }
+.gal-dropzone { position: absolute; top: 50%; left: 50%; z-index: 6; transform: translate(-50%, -50%); border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-object); padding: 16px 24px; color: var(--neo-fg-1); font-size: 16px; font-weight: 600; pointer-events: none; }
+
+/* -- one picture ----------------------------------------------------------------------------- */
+.gal-panel { display: flex; min-width: 0; flex-direction: column; overflow: hidden; border-left: 1px solid var(--neo-line-bright); background: var(--neo-sheet); }
+.gal-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 12px 4px; }
+.gal-panel-nav { display: flex; align-items: center; gap: 4px; color: var(--neo-fg-9); font-size: 13px; font-variant-numeric: tabular-nums; }
+.gal-panel-body { min-height: 0; flex: 1; overflow-y: auto; padding: 8px 20px 20px; }
+.gal-preview { position: relative; display: block; overflow: hidden; width: 100%; border: 1px solid var(--neo-line-bright); border-radius: 6px; background: var(--neo-well); padding: 0; line-height: 0; }
+.gal-preview img { display: block; width: 100%; max-height: 300px; object-fit: contain; }
+.gal-preview-zoom { position: absolute; right: 8px; bottom: 8px; display: grid; width: 32px; height: 32px; place-items: center; border-radius: 6px; background: var(--neo-panel); color: var(--neo-fg-3); opacity: 0; }
+.gal-preview:hover .gal-preview-zoom, .gal-preview:focus-visible .gal-preview-zoom { opacity: 1; }
+.gal-panel-title { margin: 16px 0 2px; color: var(--neo-fg-1); font: 600 18px/1.3 var(--neo-font-display); overflow-wrap: anywhere; }
+.gal-facts { display: flex; flex-wrap: wrap; gap: 0 14px; color: var(--neo-fg-9); font-size: 13px; }
+.gal-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.gal-section { margin-top: 22px; border-top: 1px solid var(--neo-line-bright); padding-top: 14px; }
+.gal-section h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 6px; color: var(--neo-fg-1); font: 600 14px/1.5 var(--neo-font-text); }
+.gal-state { color: var(--neo-fg-9); font-size: 12px; font-style: normal; font-weight: 400; }
+.gal-caption { margin: 0; color: var(--neo-fg-3); font-size: 14px; line-height: 1.6; white-space: pre-line; }
+.gal-hint, .gal-problem { margin: 6px 0 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
+.gal-section h3 + .gal-hint { margin-top: 0; }
+.gal-problem { color: var(--neo-danger-text); }
+.gal-taglist { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.gal-tag { background: var(--neo-lift-a08); padding: 0 10px; color: var(--neo-fg-3); }
+.gal-link { border: 0; background: transparent; padding: 4px 0; color: var(--neo-fg-3); font: 13px var(--neo-font-text); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
+.gal-link:hover { color: var(--neo-fg-1); text-decoration-color: currentColor; }
+.gal-ocr, .gal-id { display: block; overflow: auto; margin: 6px 0 0; border-radius: 6px; background: var(--neo-well); padding: 10px 12px; color: var(--neo-fg-3); font: 12px/1.6 var(--neo-font-data); overflow-wrap: anywhere; white-space: pre-wrap; }
+.gal-ocr { max-height: 240px; }
+.gal-appearances { margin: 0; padding: 0; list-style: none; }
+.gal-appearances li { display: flex; align-items: baseline; gap: 12px; padding: 3px 0; color: var(--neo-fg-3); font-size: 13px; }
+.gal-appearances small { color: var(--neo-fg-9); font-size: 12px; }
+.gal-appearances .gal-link { margin-left: auto; }
+.gal-field { display: grid; gap: 5px; margin-top: 12px; color: var(--neo-fg-9); font-size: 13px; font-weight: 500; }
+.gal-field :is(input, textarea) { min-height: 34px; padding: 7px 10px; font-size: 14px; font-weight: 400; line-height: 1.5; resize: vertical; }
+.gal-panel-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; border-top: 1px solid var(--neo-line-bright); padding: 12px 20px; }
+.gal-panel-foot p { flex-basis: 100%; margin: 0; color: var(--neo-fg-3); font-size: 13px; line-height: 1.5; }
+
+@media (max-width: 1100px) { .gal.has-panel { grid-template-columns: minmax(0, 1fr) 320px; } }
+@media (max-width: 840px) {
+  .gal, .gal.has-panel { grid-template-columns: minmax(0, 1fr); }
+  .gal-panel { position: fixed; inset: 0; z-index: 120; border-left: 0; }
+}
+/* On a phone the tools scroll away with the pictures; there is no room to keep them. */
+@media (max-width: 640px) {
+  .gal-main { display: block; overflow-y: auto; }
+  .gal-head { padding: 24px 16px 16px; }
+  .gal-scroll { overflow: visible; padding: 4px 16px 40px; }
+  .gal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 12px; }
+  .gal-grid.compact { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .gal-search { flex-basis: 100%; }
+  .gal-search kbd { display: none; }
+  .gal-tools select { flex: 1 1 130px; }
+  .gal-tools :is(input, select), .gal-field :is(input, textarea) { font-size: 16px; }
+  .gal-queue { grid-template-columns: minmax(0, 1fr); }
+}
+/* Nothing to point with: the pin cannot wait to be pointed at. */
+@media (hover: none) { .gal-card-pin, .gal-preview-zoom { opacity: 1; } }
+@media (pointer: coarse) {
+  .gal-tools :is(input, select), .gal-field input, .gal-tags button, .gal-tag, .gal-link, .gal .composer-notice-action { min-height: 44px; }
+  .gal-icon, .gal-card-pin { width: 44px; height: 44px; }
+  .gal-size button { width: 44px; min-height: 44px; }
+}

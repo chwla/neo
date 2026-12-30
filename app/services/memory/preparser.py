@@ -28,6 +28,7 @@ from app.services.memory.statements import (
     asked_to_remember,
     hedged,
     may_state_something,
+    of_someone_close,
     own_words,
     sentences,
 )
@@ -536,7 +537,9 @@ def preparse(request: ExtractionRequest) -> PreparseResult:
             reason="message_carries_other_text",
         )
     requested = asked_to_remember(text)
-    if not requested and all(about_someone_else(item.text) for item in sentences(own)):
+    if not requested and all(
+        about_someone_else(item.text) and of_someone_close(item) is None for item in sentences(own)
+    ):
         return PreparseResult(
             kind=PreparseKind.IGNORE,
             reason="third_party_subject",

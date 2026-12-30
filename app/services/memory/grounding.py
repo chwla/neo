@@ -16,7 +16,7 @@ from app.services.memory.model_schema import (
     ModelSourceSpan,
     SubjectHint,
 )
-from app.services.memory.recall import lexical_tokens
+from app.services.memory.words import lexical_tokens
 
 
 def _nfkc(value: str) -> str:

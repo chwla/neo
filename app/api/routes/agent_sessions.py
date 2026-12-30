@@ -64,7 +64,9 @@ def create_session(payload: SessionCreate):
     from app.services.external_agents.preflight import preflight
 
     try:
-        preflight(payload.executor, handoff=None, repo_id=payload.repo_id)
+        preflight(
+            payload.executor, handoff=None, repo_id=payload.repo_id, mode=payload.mode or "normal"
+        )
     except Exception as exc:
         _raise(exc)
     try:

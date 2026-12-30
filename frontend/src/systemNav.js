@@ -17,16 +17,17 @@
  */
 
 export const SYSTEM_NAV = [
-  { id: "memory", label: "Memory", description: "Durable personal context" },
-  { id: "research", label: "Research", description: "Sources and research sessions" },
-  { id: "notes", label: "Notes", description: "Saved working notes" },
+  { id: "memory", label: "Memory", description: "What Neo remembers about you" },
+  { id: "research", label: "Research", description: "Bigger questions, answered with sources" },
+  { id: "notes", label: "Notes", description: "Your notes, and notes Neo saved" },
   { id: "calendar", label: "Calendar", description: "Your schedule, and what Neo has added to it" },
-  { id: "gallery", label: "Gallery", description: "Images Neo has seen" },
-  { id: "localModels", label: "Local Models", description: "Models installed on this computer" },
+  { id: "workflows", label: "Workflows", description: "Routines Neo repeats for you, by a click or on a schedule" },
+  { id: "gallery", label: "Gallery", description: "Pictures you gave Neo or it made" },
+  { id: "localModels", label: "Local Models", description: "AI models installed on this computer" },
   {
     id: "compareModels",
     label: "Compare Models",
-    description: "Run one workload through several models side by side",
+    description: "Ask several AI models the same thing, side by side",
   },
 ];
 

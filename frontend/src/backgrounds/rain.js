@@ -100,11 +100,11 @@ export default {
 
       frame(ctx, dt) {
         const { isLight } = colours;
-        //: Deliberately quiet. Rain covers the whole panel at once, so the
-        //: per-drop alpha that reads as weather is far below what a handful of
-        //: jellyfish can carry, and Vivid still has to leave the transcript
-        //: the brightest thing on screen.
-        const lift = (isLight ? 1.5 : 1) * alpha;
+        //: Rain covers the whole panel at once, so the per-drop alpha that reads
+        //: as weather is below what a handful of jellyfish can carry. No words
+        //: lie over it (they have a sheet of their own), so it only has to stay
+        //: weather, not stay out of the way.
+        const lift = (isLight ? 1.5 : 2.4) * alpha;
 
         if (!streak) buildStreak(ctx);
         ctx.strokeStyle = streak;

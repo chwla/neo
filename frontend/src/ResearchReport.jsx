@@ -6,8 +6,8 @@ import Icon from "./WorkspaceIcon.jsx";
 
 /*
  * A research report, read the way a person reads one: the answer first, findings as prose
- * with citation pills that open their sources, the sources as cards, and the method folded
- * away at the end. The report stays Neo's own Markdown (it is also what a saved note holds);
+ * with small numbers that open their sources, the sources as a numbered list, and the method
+ * folded away at the end. The report stays Neo's own Markdown (it is also what a saved note holds);
  * this only decides how each part of it is shown.
  */
 
@@ -23,7 +23,7 @@ const KIND = {
   "unverified evidence": "appendix",
 };
 
-/* Strength labels the writer puts beside a finding. Most fold into the citation pill. */
+/* Strength labels the writer puts beside a finding. Most fold into the source mark. */
 const FOLDED = {
   "limited support": "Limited support: the cited passages back this only in part, or the evidence is dated.",
   "partly supported": "Partly supported: the cited passages back this only in part.",
@@ -138,28 +138,27 @@ export function parseSources(body) {
   return sources;
 }
 
-function citePill(numbers, label, sources) {
-  const first = sources.get(numbers[0]);
-  const name = first?.host || `Source ${numbers[0]}`;
+/* A word and the mark that follows it. */
+const HELD_MARK = /([^\s<>]{1,24})\s+(<button type="button" class="rs-cite[^>]*>[^<]*<\/button>)/g;
+
+/** The mark after a statement: the numbers its sources have in the list below. */
+function citeMark(numbers, label) {
   const note = FOLDED[label] || FLAGGED[label] || "";
   const weak = Boolean(FOLDED[label]);
-  const flag = FLAGGED[label]
-    ? `<span class="rs-flag">${escapeHtml(label)}</span>`
-    : "";
-  const more = numbers.length > 1 ? `<span class="rs-cite-more">+${numbers.length - 1}</span>` : "";
-  const pill = `<button type="button" class="rs-cite${weak ? " weak" : ""}"`
+  const mark = `<button type="button" class="rs-cite${weak ? " weak" : ""}"`
     + ` data-cite="${numbers.join(",")}" data-note="${escapeHtml(note)}"`
-    + ` aria-label="Sources ${numbers.join(", ")}">`
-    + `<span class="rs-cite-host">${escapeHtml(name)}</span>${more}</button>`;
-  // A flag never wraps away from the citation it qualifies.
-  return flag ? ` <span class="rs-cite-group">${flag}${pill}</span>` : ` ${pill}`;
+    + ` aria-label="${numbers.length > 1 ? "Sources" : "Source"} ${numbers.join(", ")}${weak ? `, ${escapeHtml(label)}` : ""}">`
+    + `${numbers.join(", ")}</button>`;
+  return FLAGGED[label]
+    ? ` <span class="rs-cite-group"><span class="rs-flag">${escapeHtml(label)}</span>${mark}</span>`
+    : ` ${mark}`;
 }
 
 /* Older reports wrote "_italic_", which the shared renderer leaves as literal underscores. */
 const UNDERSCORE_EM = /(^|[\s>(])_([^_<>\n]+?)_(?=$|[\s<.,;:!?)])/g;
 
-/** Rendered Markdown with citations as pills, tables scrollable, comparisons as cards. */
-function sectionHtml(body, kind, sources) {
+/** Rendered Markdown with citations as marks, tables scrollable, comparisons side by side. */
+function sectionHtml(body, kind) {
   let html = renderMarkdown(body);
   // Older reports headed the query's own findings with the planner's name for them.
   const anchor = "<h3>The question as asked</h3>";
@@ -174,25 +173,27 @@ function sectionHtml(body, kind, sources) {
     html = html
       // The name sits on its own line, so whatever followed it (a colon, or a dash in
       // older reports) goes.
-      .replace(/<li><strong>([^<]+)<\/strong>\s*(?:\p{Pd}|:)?\s*/gu, '<li><strong class="rs-cmp-name">$1</strong>')
+      .replace(/<li><strong>([^<]+?):?<\/strong>\s*(?:\p{Pd}|:)?\s*/gu, '<li><strong class="rs-cmp-name">$1</strong>')
       .replace(/<p><strong>Takeaway:<\/strong>\s*/g, '<p class="rs-takeaway"><strong>Takeaway</strong>');
   }
   return html
     .replace(CITE_RUN, (_match, label, run) => {
       const numbers = [...new Set(run.match(/\d+/g).map(Number))];
-      return citePill(numbers, label || "", sources);
+      return citeMark(numbers, label || "");
     })
     .replace(LONE_LABEL, (_match, emLabel, underscored) => {
       const label = emLabel || underscored;
       return FLAGGED[label] ? ` <span class="rs-flag">${escapeHtml(label)}</span>` : "";
     })
-    .replace(UNDERSCORE_EM, "$1<em>$2</em>");
+    .replace(UNDERSCORE_EM, "$1<em>$2</em>")
+    // A mark never starts a line alone: it is held to the word before it.
+    .replace(HELD_MARK, '<span class="rs-cite-group">$1$2</span>');
 }
 
 function CitationPopover({ state, sources, onEnter, onLeave }) {
   const ref = useRef(null);
 
-  // Placed under the pill, or above it when there is no room below; kept on screen.
+  // Placed under the mark, or above it when there is no room below; kept on screen.
   useLayoutEffect(() => {
     const node = ref.current;
     if (!node || !state) return;
@@ -227,7 +228,9 @@ function CitationPopover({ state, sources, onEnter, onLeave }) {
             <span className="rs-cite-n">{number}</span>
             <span className="rs-cite-body">
               <strong>{source?.title || `Source ${number}`}</strong>
-              <span>{[source?.host, source?.detail].filter(Boolean).join(" · ")}</span>
+              <span className="rs-facts">
+                {[source?.host, source?.detail].filter(Boolean).map((fact) => <span key={fact}>{fact}</span>)}
+              </span>
             </span>
           </>
         );
@@ -245,32 +248,22 @@ function CitationPopover({ state, sources, onEnter, onLeave }) {
   );
 }
 
-function SourceCards({ sources }) {
+function SourceList({ sources }) {
   return (
     <ol className="rs-srclist">
-      {[...sources.values()].map((source) => {
-        const inner = (
-          <>
-            <span className="rs-src-n">{source.n}</span>
-            <span className="rs-src-body">
-              <strong>{source.title}</strong>
-              <span>{[source.host, source.detail].filter(Boolean).join(" · ")}</span>
+      {[...sources.values()].map((source) => (
+        <li key={source.n} id={`rs-src-${source.n}`}>
+          <span className="rs-src-n">{source.n}</span>
+          <span className="rs-src-body">
+            {source.url
+              ? <a className="rs-out" href={source.url} target="_blank" rel="noreferrer noopener">{source.title}</a>
+              : <span>{source.title}</span>}
+            <span className="rs-facts">
+              {[source.host, source.detail].filter(Boolean).map((fact) => <span key={fact}>{fact}</span>)}
             </span>
-          </>
-        );
-        return (
-          <li key={source.n} id={`rs-src-${source.n}`}>
-            {source.url ? (
-              <a className="rs-srccard" href={source.url} target="_blank" rel="noreferrer noopener">
-                {inner}
-                <Icon name="external" />
-              </a>
-            ) : (
-              <span className="rs-srccard">{inner}</span>
-            )}
-          </li>
-        );
-      })}
+          </span>
+        </li>
+      ))}
     </ol>
   );
 }
@@ -301,13 +294,13 @@ export default function ResearchReport({ markdown }) {
       ...appendix.map((section) => `### ${section.title}\n\n${section.body}`),
     ].filter(Boolean).join("\n\n");
     return {
-      summary: summary ? sectionHtml(summary.body, "summary", sources) : "",
-      body: body.map((section) => ({ ...section, html: sectionHtml(section.body, section.kind, sources) })),
-      about: aboutBody ? sectionHtml(aboutBody, "about", sources) : "",
+      summary: summary ? sectionHtml(summary.body, "summary") : "",
+      body: body.map((section) => ({ ...section, html: sectionHtml(section.body, section.kind) })),
+      about: aboutBody ? sectionHtml(aboutBody, "about") : "",
       // A report with no recognised sections (a hand-edited one, say) still renders whole.
-      fallback: report.sections.length ? "" : sectionHtml(report.head, "body", sources),
+      fallback: report.sections.length ? "" : sectionHtml(report.head, "body"),
     };
-  }, [report, sources]);
+  }, [report]);
 
   const [pop, setPop] = useState(null);
   const hideTimer = useRef(null);
@@ -319,14 +312,14 @@ export default function ResearchReport({ markdown }) {
     hideTimer.current = window.setTimeout(() => setPop((value) => (value?.pinned ? value : null)), 180);
   }, []);
 
-  const openFor = useCallback((pill, pinned) => {
+  const openFor = useCallback((mark, pinned) => {
     window.clearTimeout(hideTimer.current);
     setPop({
-      pill,
+      mark,
       pinned,
-      numbers: pill.dataset.cite.split(",").map(Number),
-      note: pill.dataset.note || "",
-      rect: pill.getBoundingClientRect(),
+      numbers: mark.dataset.cite.split(",").map(Number),
+      note: mark.dataset.note || "",
+      rect: mark.getBoundingClientRect(),
     });
   }, []);
 
@@ -353,39 +346,39 @@ export default function ResearchReport({ markdown }) {
 
   useEffect(() => () => window.clearTimeout(hideTimer.current), []);
 
-  // The pill the popover belongs to reads as pressed, for pointer and screen reader alike.
+  // The mark the popover belongs to reads as pressed, for pointer and screen reader alike.
   useEffect(() => {
-    const pill = pop?.pill;
-    if (!pill) return undefined;
-    pill.setAttribute("aria-expanded", "true");
-    return () => pill.setAttribute("aria-expanded", "false");
-  }, [pop?.pill]);
+    const mark = pop?.mark;
+    if (!mark) return undefined;
+    mark.setAttribute("aria-expanded", "true");
+    return () => mark.setAttribute("aria-expanded", "false");
+  }, [pop?.mark]);
 
-  const pillOf = (event) => event.target.closest?.(".rs-cite");
+  const markOf = (event) => event.target.closest?.(".rs-cite");
 
   return (
     <div
       ref={containerRef}
       className="rs-report"
       onMouseOver={(event) => {
-        const pill = pillOf(event);
-        if (pill && pill !== pop?.pill) openFor(pill, false);
-        else if (pill) cancelHide();
+        const mark = markOf(event);
+        if (mark && mark !== pop?.mark) openFor(mark, false);
+        else if (mark) cancelHide();
       }}
       onMouseOut={(event) => {
-        const pill = pillOf(event);
-        if (pill && !pill.contains(event.relatedTarget)) scheduleHide();
+        const mark = markOf(event);
+        if (mark && !mark.contains(event.relatedTarget)) scheduleHide();
       }}
       onFocus={(event) => {
-        const pill = pillOf(event);
-        if (pill && pill !== pop?.pill) openFor(pill, false);
+        const mark = markOf(event);
+        if (mark && mark !== pop?.mark) openFor(mark, false);
       }}
       onClick={(event) => {
-        const pill = pillOf(event);
-        if (!pill) return;
+        const mark = markOf(event);
+        if (!mark) return;
         event.preventDefault();
-        if (pop?.pill === pill && pop.pinned) setPop(null);
-        else openFor(pill, true);
+        if (pop?.mark === mark && pop.pinned) setPop(null);
+        else openFor(mark, true);
       }}
     >
       {parts.summary && (
@@ -403,11 +396,8 @@ export default function ResearchReport({ markdown }) {
 
       {sources.size > 0 && (
         <section className="rs-sec rs-sec-sources">
-          <h2>
-            Sources
-            <em>{sources.size}</em>
-          </h2>
-          <SourceCards sources={sources} />
+          <h2>Sources</h2>
+          <SourceList sources={sources} />
         </section>
       )}
 
@@ -415,7 +405,7 @@ export default function ResearchReport({ markdown }) {
         <details className="rs-about" id="rs-about">
           <summary>
             <span>About this research</span>
-            <small>Confidence, method and limits</small>
+            <small>How sure Neo is, how it worked, and what is missing</small>
             <Icon name="next" />
           </summary>
           <div className="rs-about-body rs-prose" dangerouslySetInnerHTML={{ __html: parts.about }} />

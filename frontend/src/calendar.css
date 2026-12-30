@@ -1,0 +1,83 @@
+/* Calendar (.cal). Loaded with that page, not with the app. The month is one object with
+   lines between the days; the chosen day and what comes after it stand beside it. */
+
+.cal.ws-panel .cal-inner { width: 100%; max-width: 1120px; margin: 0 auto; padding-top: 24px; }
+.cal-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.cal h1 { margin: 0; color: var(--neo-fg-1); font: 600 22px/1.3 var(--neo-font-display); }
+.cal h2 { margin: 0; color: var(--neo-fg-1); font: 600 16px/34px var(--neo-font-display); }
+.cal h3 { margin: 28px 0 4px; color: var(--neo-fg-9); font: 500 13px/1.5 var(--neo-font-text); }
+.cal .cal-inner > .neo-error { margin-top: 16px; }
+.cal-columns { display: grid; grid-template-columns: minmax(0, 1fr) 300px; align-items: start; gap: 40px; margin-top: 16px; }
+
+/* -- the month --------------------------------------------------------------------------- */
+.cal-month-head { display: flex; align-items: center; margin: 0 0 10px -9px; }
+.cal-month-head h2 { margin-left: 8px; }
+.cal-step { display: grid; width: 34px; height: 34px; place-items: center; border: 0; border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-6); transition: background .12s ease, color .12s ease; }
+.cal-step:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); transition-duration: 0s; }
+.cal-step .ws-icon { width: 16px; height: 16px; }
+/* The lines are the ground showing between the days. */
+.cal-month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--neo-control); border-radius: 10px; background: var(--neo-line-bright); }
+.cal-weekday { background: var(--neo-object); padding: 8px 10px; color: var(--neo-fg-9); font-size: 12px; }
+/* Six weeks fill what the window leaves, so the whole month is seen at once. */
+.cal-cell { display: grid; min-height: clamp(62px, calc((100vh - 310px) / 6), 116px); align-content: start; gap: 2px; overflow: hidden; border: 0; background: var(--neo-object); padding: 5px 8px 5px 5px; color: var(--neo-fg-3); text-align: left; transition: background .12s ease, color .12s ease; }
+.cal-cell.is-outside { background: var(--neo-bg); color: var(--neo-fg-10); }
+.cal-cell:hover { background: color-mix(in srgb, var(--neo-ink) 6%, var(--neo-object)); transition-duration: 0s; }
+.cal-cell.is-selected { background: color-mix(in srgb, var(--neo-ink) 10%, var(--neo-object)); box-shadow: inset 0 0 0 1px var(--neo-fg-9); color: var(--neo-fg-1); transition-duration: 0s; }
+.cal-cell:focus-visible { outline-offset: -2px; }
+.cal-cell-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.cal-date { display: grid; min-width: 24px; height: 24px; place-items: center; border-radius: 50%; font-size: 13px; font-variant-numeric: tabular-nums; }
+.cal-cell[aria-current] .cal-date { background: var(--neo-accent); color: var(--neo-on-accent); font-weight: 600; }
+.cal-more { color: var(--neo-fg-9); font-size: 12px; white-space: nowrap; }
+.cal-cell.is-selected .cal-more { color: var(--neo-fg-6); }
+.cal-mark { overflow: hidden; padding-left: 5px; font-size: 12px; line-height: 17px; text-overflow: ellipsis; white-space: nowrap; }
+.cal-mark::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--neo-fg-9); vertical-align: 1px; }
+/* Added by Neo, which the list beside the month says in words. */
+.cal-mark.by-neo::before { background: var(--neo-info); }
+
+/* -- the chosen day ---------------------------------------------------------------------- */
+.cal-day > p { margin: 6px 0 0; color: var(--neo-fg-6); font-size: 14px; line-height: 1.55; }
+.cal-day > .cal-hint { margin-top: 20px; color: var(--neo-fg-9); font-size: 13px; }
+.cal-events { margin: 0; padding: 0; list-style: none; }
+.cal-events > li + li { border-top: 1px solid var(--neo-line-bright); }
+.cal-event { display: grid; width: calc(100% + 20px); grid-template-columns: 82px minmax(0, 1fr); align-items: baseline; gap: 10px; margin: 0 -10px; border: 0; border-radius: 6px; background: transparent; padding: 10px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.45; text-align: left; transition: background .12s ease, color .12s ease; }
+.cal-event:hover { background: var(--neo-lift-a06); transition-duration: 0s; }
+.cal-event-when { font-variant-numeric: tabular-nums; }
+.cal-event-what { display: grid; min-width: 0; gap: 2px; }
+.cal-event strong { color: var(--neo-fg-1); font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.cal-event small { display: flex; flex-wrap: wrap; gap: 0 12px; color: var(--neo-fg-9); font-size: 12px; overflow-wrap: anywhere; }
+.cal-add { display: inline-flex; min-height: 34px; align-items: center; gap: 8px; margin: 8px 0 0 -10px; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-3); font-size: 13px; font-weight: 500; transition: background .12s ease, color .12s ease; }
+.cal-add:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); transition-duration: 0s; }
+
+/* -- one event, being written ------------------------------------------------------------ */
+.cal-form { display: grid; gap: 14px; }
+.cal-form :is(input:not([type="checkbox"]), select) { padding: 6px 12px; }
+.neo-dialog .cal-form label > input.cal-title { min-height: 44px; font-size: 16px; }
+.cal-form .cal-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.cal-form fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 2px 0; border: 0; padding: 0; }
+.cal-form legend { margin-bottom: 8px; padding: 0; color: var(--neo-fg-9); font-size: 13px; font-weight: 500; }
+.cal-form .dialog-actions { margin-top: 4px; }
+.cal-form .dialog-actions .danger { margin-left: auto; }
+.cal-days { display: flex; flex-wrap: wrap; gap: 4px; }
+.cal-days button { min-width: 46px; height: 34px; border: 1px solid var(--neo-control); border-radius: 6px; background: transparent; padding: 0 8px; color: var(--neo-fg-6); font-size: 13px; transition: background .12s ease, color .12s ease; }
+.cal-days button:hover { color: var(--neo-fg-1); transition-duration: 0s; }
+.cal-days button[aria-pressed="true"] { border-color: var(--neo-fg-3); background: var(--neo-fg-3); color: var(--neo-bg); font-weight: 600; transition-duration: 0s; }
+
+@media (max-width: 1000px) {
+  .cal-columns { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+}
+@media (max-width: 640px) {
+  .ws-panel.cal { padding: 4px 16px 40px; }
+  /* A name does not fit in a seventh of a phone: a dot for each event, the names below. */
+  .cal-cell { min-height: 54px; justify-items: center; padding: 5px 2px; }
+  .cal-weekday { padding: 8px 0; text-align: center; }
+  .cal-more { display: none; }
+  .cal-mark { width: 6px; height: 6px; padding: 0; font-size: 0; line-height: 0; }
+  .cal-mark::before { margin: 0; vertical-align: top; }
+  .cal-form .cal-pair { grid-template-columns: minmax(0, 1fr); }
+  .cal-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+  .cal-days button { min-width: 0; padding: 0; }
+}
+@media (pointer: coarse) {
+  .cal-step { width: 44px; height: 44px; }
+  .cal-add, .cal-event, .cal-days button { min-height: 44px; }
+}

@@ -15,7 +15,7 @@
     } else { "x86_64-pc-windows-msvc", "4e1278ede866be6c0bf32d2f466cc6de7a9fb399ecf20c9ce2d186e52424be47" }
 
     function Get-File($Source, $Path) {
-        if ($Source -like "http*") { Invoke-WebRequest -UseBasicParsing -Uri $Source -OutFile $Path } else { Copy-Item -LiteralPath $Source -Destination $Path }
+        if ($Source -like "http*") { Invoke-WebRequest -UseBasicParsing -TimeoutSec 100 -Uri $Source -OutFile $Path } else { Copy-Item -LiteralPath $Source -Destination $Path }
     }
     # .NET's own, here and for the zip: started from PowerShell 7 by way of another program,
     # Windows PowerShell finds 7's modules in place of its own, and has no Get-FileHash.
@@ -74,8 +74,13 @@
         [IO.File]::WriteAllLines((Join-Path $New "neo.cmd"), $Lines, [Text.Encoding]::ASCII)
         Move-Item -Force -LiteralPath (Join-Path $New "neo.cmd") -Destination (Join-Path $Root "neo.cmd")
         $App = $null
-        # The version before this one stays: a Neo that is still running loads files from it.
-        Get-ChildItem -Directory -Path $Root -Filter "app-*" | Where-Object { $_.Name -ne $Folder } | Sort-Object Name -Descending | Select-Object -Skip 1 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        # A Neo that is still running loads files from its own version, so none is removed then.
+        # The version before this one stays in any case.
+        $Data = if ($Env:NEO_DATA_DIR) { $Env:NEO_DATA_DIR } else { Join-Path $Root "data" }
+        Push-Location -LiteralPath (Join-Path $Root $Folder)
+        try { & $PythonExe -m app.core.server_lock $Data } finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) { Write-Host "Neo is still running. Close it and start it again to use the new version." }
+        else { Get-ChildItem -Directory -Path $Root -Filter "app-*" | Where-Object { $_.Name -ne $Folder } | Sort-Object Name -Descending | Select-Object -Skip 1 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
 
         if (-not $Env:NEO_INSTALL_ROOT) {
             try {

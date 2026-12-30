@@ -1,0 +1,266 @@
+"""Running a vendor's own program with its own sign-in, held by its own sandbox.
+
+Neo used to put each engine inside Neo's sandbox. That sandbox denies the engine its
+sign-in, so Neo had to read the token and hand it over -- which the vendors do not
+allow, and which only ever worked on macOS. Here the program runs as the person
+installed it and signs in as it always does. Neo reads no token, keeps none and passes
+none on.
+
+What holds the commands a model runs is the sandbox each program brings. Neither is
+strict enough by default: a command under Codex's ``workspace-write`` can read the whole
+disk, Codex's sign-in file included. So every run states what it needs:
+
+* a command may read and write the project, and read what the system needs to run it;
+* it may not read the person's other files, any sign-in, or Neo's storage;
+* it has no network, so nothing it reads can be sent anywhere;
+* the program refuses to start when its sandbox cannot.
+
+Sandboxes do not nest, so this is instead of Neo's, never inside it.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+from app.core.config import get_settings
+from app.services import isolation
+from app.services.external_agents import detect
+from app.services.isolation.roots import overlaps_protected, roots
+
+_LOG = logging.getLogger(__name__)
+
+#: Bumped when a change here alters what a run may do, so that an engine checked under
+#: the old rules is checked again.
+RULES_VERSION = 1
+
+#: Engines with a sandbox of their own that Neo has checked.
+SUPPORTED = frozenset({"claude_code", "codex"})
+
+#: Claude Code's file tools are not inside its sandbox, and it has none on Windows. There
+#: it may read and edit the project and run nothing.
+_NO_SHELL = ("Bash", "PowerShell", "Monitor")
+
+
+#: What an engine's sandbox makes in a project and leaves there empty.
+_LEFT_BEHIND = (".claude", ".codex", ".agents")
+
+
+def supports(executor: str) -> bool:
+    return executor in SUPPORTED
+
+
+def _private_places() -> list[str]:
+    """What no command may read, whichever engine runs it."""
+
+    home = Path.home()
+    names = (".claude", ".claude.json", ".codex", ".gemini", ".cursor", ".antigravity")
+    places = [home / name for name in names]
+    places += [home / "Library" / "Keychains", home / ".local" / "share" / "keyrings"]
+    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        if os.environ.get(name):
+            places.append(Path(os.environ[name]).expanduser())
+    for spec in detect.SPECS.values():  # and where the person told Neo that it is
+        if where := str(getattr(get_settings(), spec.home_setting or "", "") or "").strip():
+            places.append(Path(where).expanduser())
+    places.append(roots().data_root)
+    return sorted({str(place) for place in places})
+
+
+def claude_settings(workspace: Path, *, read_only: bool) -> dict:
+    private = _private_places()
+    # The project may itself be inside Neo's storage, where Neo keeps the ones it cloned.
+    files: dict = {"denyRead": private, "allowRead": [str(workspace)]}
+    if read_only:
+        files["denyWrite"] = [str(workspace)]
+    return {
+        "sandbox": {
+            "enabled": sys.platform != "win32",
+            "failIfUnavailable": True,
+            "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": True,
+            "filesystem": files,
+            "network": {"allowedDomains": [], "strictAllowlist": True},
+        },
+        "permissions": {
+            "blockReadsOutsideWorkingDirectories": True,
+            "deny": [
+                f"Read(/{place}/**)"
+                for place in private
+                if not workspace.is_relative_to(place)
+            ],
+        },
+    }
+
+
+def claude_arguments(workspace: Path, folder: Path, *, read_only: bool) -> list[str]:
+    """Claude Code's extra arguments. Only these settings count: not the person's hooks,
+    plugins and servers, which would run outside the sandbox."""
+
+    target = folder / "claude-settings.json"
+    target.write_text(json.dumps(claude_settings(workspace, read_only=read_only)), "utf-8")
+    return ["--settings", str(target), "--setting-sources", "", "--strict-mcp-config"]
+
+
+def claude_blocked_tools() -> list[str]:
+    return list(_NO_SHELL) if sys.platform == "win32" else []
+
+
+def _program_folders() -> list[str]:
+    """Where the programs a project needs are installed: git, Python, Node and the like.
+
+    Codex's ``:minimal`` covers the system's own folders only. A folder in the person's home
+    counts when it is one a tool manager uses, never the home folder or anything else in it.
+    """
+
+    home = Path.home()
+    fixed = [
+        "/opt/homebrew", "/usr/local", "/opt/local", "/snap", "/nix/store",
+        "/Library/Developer", "/Library/Frameworks", "/Applications/Xcode.app",
+    ]
+    managed = [
+        ".nvm", ".pyenv", ".rbenv", ".asdf", ".volta", ".bun", ".deno", ".cargo/bin", ".rustup",
+        ".local/bin", ".local/share/uv", ".local/share/mise", ".local/share/fnm", "go/bin",
+    ]
+    if sys.platform == "win32":
+        fixed = [os.environ.get(name, "") for name in ("ProgramFiles", "ProgramFiles(x86)")]
+        managed += ["AppData/Local/Programs", "AppData/Roaming/npm", "scoop"]
+    folders = [Path(name) for name in fixed if name] + [home / name for name in managed]
+    return [str(folder) for folder in folders if folder.is_dir()]
+
+
+def codex_arguments(*, read_only: bool) -> list[str]:
+    """Codex's extra arguments: a profile that names what may be read, in place of
+    ``workspace-write``, which only limits what may be written."""
+
+    rules = ['":minimal"="read"']
+    rules += [f'{json.dumps(folder)}="read"' for folder in _program_folders()]
+    rules.append('":workspace_roots"={"."="' + ("read" if read_only else "write") + '"}')
+    return [
+        "--ignore-user-config",
+        "-c",
+        'default_permissions="neo"',
+        "-c",
+        "permissions.neo.filesystem={" + ", ".join(rules) + "}",
+        "-c",
+        "permissions.neo.network={enabled=false}",
+    ]
+
+
+def environment(executor: str) -> dict[str, str]:
+    """What a run's environment needs besides the usual. Codex's commands cannot read the
+    person's Git settings, and Git stops when it finds settings it may not read."""
+
+    return {"GIT_CONFIG_GLOBAL": os.devnull} if executor == "codex" else {}
+
+
+def _descendants(pid: int) -> list[int]:
+    """Everything a process started. Engines give a command its own process group, so
+    ending the engine's group alone leaves the command running."""
+
+    try:
+        listing = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10, check=True
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children: dict[int, list[int]] = {}
+    for line in listing.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and all(part.isdigit() for part in parts):
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found: list[int] = []
+    waiting = [pid]
+    while waiting:
+        for child in children.get(waiting.pop(), []):
+            if child not in found:
+                found.append(child)
+                waiting.append(child)
+    return found
+
+
+def stop_tree(pid: int) -> None:
+    """End a run and everything it started."""
+
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False
+        )
+        return
+    for member in [*reversed(_descendants(pid)), pid]:
+        try:
+            os.kill(member, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            continue
+
+
+def _remove_if_empty(folder: Path) -> None:
+    """Remove a folder that holds nothing but empty folders. A file in it stays, and so
+    does everything around it."""
+
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    inside = sorted(folder.rglob("*"), key=lambda path: len(path.parts), reverse=True)
+    if any(path.is_symlink() or not path.is_dir() for path in inside):
+        return
+    for path in [*inside, folder]:
+        try:
+            path.rmdir()
+        except OSError:
+            return
+
+
+def run(
+    argv: list[str],
+    *,
+    workspace: Path,
+    env: dict[str, str],
+    profile_id: str,
+    timeout: float,
+    stdin_text: str | None,
+    on_line,
+    is_cancelled=None,
+    is_waiting=None,
+) -> isolation.RunResult:
+    """Start the program and follow it to the end."""
+
+    refusal = overlaps_protected(workspace, roots(), profile_id=profile_id)
+    if refusal is not None:
+        raise isolation.IsolationRefused(
+            f"This folder cannot be opened by an agent: {refusal}. Pick a project "
+            "folder outside Neo's own storage."
+        )
+    new = [workspace / name for name in _LEFT_BEHIND if not (workspace / name).exists()]
+    try:
+        return isolation.follow(
+            argv,
+            cwd=str(workspace),
+            env=env,
+            timeout=timeout,
+            stdin_text=stdin_text,
+            on_line=on_line,
+            is_cancelled=is_cancelled,
+            is_waiting=is_waiting,
+            stop_tree=stop_tree,
+        )
+    finally:
+        for folder in new:
+            _remove_if_empty(folder)
+
+
+__all__ = [
+    "RULES_VERSION",
+    "claude_arguments",
+    "claude_blocked_tools",
+    "claude_settings",
+    "codex_arguments",
+    "environment",
+    "run",
+    "stop_tree",
+    "supports",
+]

@@ -118,8 +118,12 @@ def main() -> None:
         assert second.wait(30) == 0 and "already running" in said, said
 
         # An update while Neo runs: the running one goes on, the data stays.
-        assert neo.install().returncode == 0 and len(neo.versions()) == 2, neo.versions()
-        assert "alive" in get(PORT, "/api/health/live")
+        # However many come, the files of the one that runs stay until it is closed.
+        for count in (2, 3):
+            done = neo.install()
+            assert done.returncode == 0 and len(neo.versions()) == count, neo.versions()
+            assert "still running" in done.stdout, done.stdout
+        assert app.is_dir() and "alive" in get(PORT, "/api/health/live")
         stop(first, PORT)
         updated, _ = neo.start()
         assert "kept" in get(PORT, "/api/account-profiles"), "the profile was lost in the update"
