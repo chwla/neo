@@ -22,6 +22,7 @@ record stale, and the engine is refused until someone validates it again.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -112,6 +113,7 @@ def validate(executor: str) -> ValidationResult:
     """Run one benign task through the full path, and record the result."""
 
     from app.services import isolation
+    from app.services.external_agents.service import _sandbox_arguments
 
     spec = detect.spec(executor)
     if spec is None:
@@ -155,20 +157,17 @@ def validate(executor: str) -> ValidationResult:
                 disabled_tools=(
                     own_sandbox.claude_blocked_tools() if executor == "claude_code" else []
                 ),
-                sandbox_args=(
-                    own_sandbox.claude_arguments(repo, home, read_only=False)
-                    if executor == "claude_code"
-                    else own_sandbox.codex_arguments(read_only=False)
-                    if own
-                    else []
-                ),
+                sandbox_args=_sandbox_arguments(executor, repo, home, "normal", home),
                 model=None,
                 effort=None,
                 unsafe=False,
             )
         )
         checks["prompt_off_argv"] = OBJECTIVE not in "\0".join(plan.argv)
-        checks["prompt_on_stdin"] = plan.stdin_text == OBJECTIVE
+        # As it is, or as the text of a message in JSON.
+        checks["prompt_on_stdin"] = any(
+            text in (plan.stdin_text or "") for text in (OBJECTIVE, json.dumps(OBJECTIVE)[1:-1])
+        )
         if not checks["prompt_on_stdin"]:
             return ValidationResult(
                 executor,
@@ -190,9 +189,9 @@ def validate(executor: str) -> ValidationResult:
         )
         if own:
             result = own_sandbox.run(
-                plan.argv,
+                own_sandbox.held(executor, plan.argv, workspace=repo, home=home, read_only=False),
                 workspace=repo,
-                env={**env, **own_sandbox.environment(executor)},
+                env={**env, **own_sandbox.environment(executor, home)},
                 profile_id="validation",
                 timeout=float(TIMEOUT_SECONDS),
                 stdin_text=plan.stdin_text,

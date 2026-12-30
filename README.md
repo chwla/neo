@@ -86,7 +86,9 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   when you press Stop, press Esc twice (not on Linux) or lock the screen.
 - **Workflows**: say in plain words what should happen, look at the steps Neo makes of it, and
   run them when you like or on a schedule. Each run is a chat you can read and answer.
-- **Your own Claude Code, Codex and other coding plans**: pick one, or choose Automatic and Neo
+- **Write ahead**: send the next messages while Neo is still busy. They go out one after the
+  other; change, reorder or remove them, or press "Send now" to bring one into what is running.
+- **Your own Claude Code, Codex, Antigravity and other coding plans**: pick one, or choose Automatic and Neo
   gives each task to the plan with the most room left, moves on when one runs out, and falls
   back to its own model. You sign in with each program itself; Neo never sees the sign-in.
 - An optional built-in engine (llama.cpp's `llama-server`, off by default; validated on Apple
@@ -126,7 +128,8 @@ applies the result themselves.
 External coding CLIs have a separate boundary. Claude Code and Codex run as you installed
 them, with your own sign-in and inside their own sandbox, which Neo sets for each run: the
 project and nothing else of yours, no network for the commands they run, and no start if the
-sandbox cannot. Neo reads no token and passes none on. Other CLIs run under Neo's per-run
+sandbox cannot. Antigravity (macOS only) reads and edits the project in a barrier of Neo's and
+runs no commands. Neo reads no token and passes none on. Other CLIs run under Neo's per-run
 Seatbelt policy, on macOS only. Each gets the current task, its scoped workspace, and any
 earlier message or note the user explicitly previews and approves. A private disclosure runs
 in a separate full copy and its changes require exact-diff review before delivery.
@@ -385,6 +388,7 @@ row that says "supported" has that capability working the same way on every plat
 | AUTO mode edits files unattended (managed copy and live folder) | supported | supported | supported | supported |
 | Commands and test runs sandboxed | Seatbelt | **no**: each run needs your approval | **no**: each run needs your approval | **no**: each run needs your approval |
 | Claude Code and Codex, in their own sandbox | supported | preview | preview; Claude Code edits files but runs no commands | **no** (not in the image) |
+| Antigravity, which edits files but runs no commands | supported | **refused** | **refused** | **no** (not in the image) |
 | Other coding CLIs, in Neo's sandbox | supported | **refused** (no validated sandbox) | **refused** (no validated sandbox) | **refused** |
 | Using the apps on your computer | supported (macOS asks you to allow "Neo Helper") | preview; under Wayland no keys in other apps | preview; not programs that run as administrator | **no** (a container cannot reach them) |
 | Built-in engine (opt-in) | Apple Silicon: Metal or processor (validated, below); Intel: processor (preview) | preview: x86-64 processor or Vulkan; arm64 processor | preview: x86-64 processor or Vulkan | preview: processor only |

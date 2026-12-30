@@ -40,6 +40,7 @@ import heapq
 import json
 import logging
 import os
+import re
 import stat
 import threading
 import time
@@ -412,7 +413,47 @@ def _codex_usage() -> dict[str, Any]:
 # Assembly
 # ---------------------------------------------------------------------------
 
-_READERS = {"claude_code": _claude_usage, "codex": _codex_usage}
+#: "Gemini Models", "Weekly Limit Remaining", "100%" and when it starts again, with tabs.
+_ANTIGRAVITY_LEFT = re.compile(r"^(\d+(?:\.\d+)?)\s*%$")
+
+
+def _antigravity_usage() -> dict[str, Any]:
+    """What ``agy usage`` answers. It asks Google, so unlike the other two this is live.
+
+    Its models are counted in two groups, each with a week and five hours of its own. It says
+    what is left; Neo shows what is used.
+    """
+
+    nothing = {"windows": [], "observed_at": None, "source": None}
+    binary = detect.resolve_binary("antigravity")
+    result = detect._run([binary, "usage", "--json"], detect.ANTIGRAVITY) if binary else None
+    try:
+        said = json.loads(result.stdout).get("response") if result is not None else None
+    except (ValueError, AttributeError):
+        said = None
+    windows = []
+    for line in str(said or "").splitlines():
+        parts = [part.strip() for part in line.split("\t")]
+        left = _ANTIGRAVITY_LEFT.match(parts[2]) if len(parts) >= 3 else None
+        if left is None:
+            continue
+        title = f"{parts[0]}: {re.sub(r' remaining$', '', parts[1], flags=re.I).lower()}"
+        window = _window(
+            re.sub(r"[^a-z0-9]+", "_", f"{parts[0]} {parts[1]}".lower()).strip("_"),
+            title,
+            max(0.0, 100.0 - float(left.group(1))),
+            parts[3] if len(parts) > 3 else None,
+        )
+        if window is not None:
+            windows.append({**window, "group": parts[0]})
+    if not windows:
+        return {**nothing, "reason": "Antigravity did not say how much is left"}
+    return {"windows": windows, "observed_at": time.time(), "source": "cli", "reason": None}
+
+
+_READERS = {
+    "claude_code": _claude_usage, "codex": _codex_usage, "antigravity": _antigravity_usage,
+}
 
 #: Why an engine with no reader has none. An engine absent from ``_READERS`` gets
 #: an empty row either way; this is the difference between a panel that looks
@@ -422,11 +463,6 @@ _NO_USAGE_REASON = {
     # read the browser session, which is precisely the boundary this module
     # exists on the right side of -- so Neo says where to look instead.
     "cursor": "Cursor publishes usage only to its web dashboard -- cursor.com/dashboard",
-    # Antigravity does cache quotas on disk; `/usage` is documented as checking
-    # "your quotas on disk and from the backend service". The file has not been
-    # located yet because the CLI is not installed on any machine this has run
-    # on, so there is nothing to read rather than nothing to read *from*.
-    "antigravity": "Antigravity usage is not readable yet -- its quota cache has not been located",
 }
 
 

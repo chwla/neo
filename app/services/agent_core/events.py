@@ -19,6 +19,9 @@ from __future__ import annotations
 #: queued turn has no run yet -- that is the whole point of the state.
 QUEUED = "turn.queued"
 RUN_STARTED = "run.started"
+#: The messages a chat still has waiting are other ones than before. About the chat and not
+#: about a turn, so it belongs to none.
+WAITING_CHANGED = "waiting.changed"
 CHUNK = "chunk"
 #: The whole answer so far, replacing what came before rather than extending it.
 #: Only the chat path emits this -- it is how a reply that had to be validated
@@ -31,6 +34,8 @@ TODO_UPDATED = "todo.updated"
 TOOL_CALL = "tool.call"
 TOOL_RESULT = "tool.result"
 APPROVAL_REQUIRED = "approval.required"
+#: What the person added while the run was working, at the step before which it was read.
+SAID = "user.said"
 EVIDENCE_RECORDED = "evidence.recorded"
 RUN_COMPLETED = "run.completed"
 RUN_FAILED = "run.failed"

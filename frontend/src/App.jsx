@@ -13,7 +13,7 @@ import { OPEN_MEMORY } from "./memoryStatus.js";
 import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
 import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
-import { IDLE, useChatStreams } from "./chatStream.js";
+import { IDLE, isTurn, useChatStreams } from "./chatStream.js";
 import { setGenerating, setPerformanceMode } from "./performance.js";
 import BackgroundTurnToast, { shouldNotify } from "./BackgroundTurnToast.jsx";
 import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer } from "./MobileShell.jsx";
@@ -38,6 +38,7 @@ import { useCommandHandlers, useKeyboardEngine, useScopes } from "./keys/useComm
 import WorkspaceIcon from "./WorkspaceIcon.jsx";
 import CalendarProposalCard from "./CalendarProposalCard.jsx";
 import OwnListCard from "./OwnListCard.jsx";
+import WaitingMessages from "./WaitingMessages.jsx";
 import ReminderToast from "./ReminderToast.jsx";
 import GalleryImages from "./GalleryImages.jsx";
 import ImageLightbox from "./ImageLightbox.jsx";
@@ -157,6 +158,7 @@ const NEW_CHAT_GUARD_KEY = "new-chat";
 const NEW_CHAT_TARGET = Symbol("new chat");
 
 const EMPTY_SIDEBAR = { projects: [], chats: [] };
+const NOTHING_AHEAD = { chatId: null, messages: [], held: null };
 
 function errorMessage(error) {
   if (!error) {
@@ -1666,13 +1668,13 @@ function resetPhrase(epochSeconds) {
 }
 
 /** Attaching files reads the same in both modes, so it is written once. */
-function AttachFilesAction({ attaching, disabled, onPick }) {
+function AttachFilesAction({ attaching, onPick }) {
   return (
     <button
       type="button"
       className="composer-menu-action chat-attach-button"
       onClick={onPick}
-      disabled={disabled || attaching}
+      disabled={attaching}
       title="Add files"
       aria-label="Add files"
     >
@@ -1767,7 +1769,7 @@ function DictationMeter({ dictation }) {
   );
 }
 
-function DictateButton({ available, reason, message, recording, busy, disabled, onDictate, onSetUp }) {
+function DictateButton({ available, reason, message, recording, busy, onDictate, onSetUp }) {
   /* The control always does something. Every unavailable state that a person can fix
      routes to the settings screen instead of being greyed out, because a disabled
      control that never says why is the thing the old menu entry got wrong. Only a
@@ -1795,7 +1797,7 @@ function DictateButton({ available, reason, message, recording, busy, disabled, 
       className={`send-button chat-dictate-button${recording ? " is-recording" : ""}`}
       onClick={needsSetUp ? onSetUp : onDictate}
       data-preload={needsSetUp ? "voice" : undefined}
-      disabled={disabled || busy || inert}
+      disabled={busy || inert}
       /* The idle tooltip explains the feature; once it is running the tooltip has to
          say what pressing it does now, or it describes the button you are no longer
          looking at. Unavailable states say why instead, which is the more useful
@@ -1903,6 +1905,8 @@ const OPENINGS = [
  * and under it what the next turn will be on the left, who answers and send on
  * the right.
  */
+const NOW_KEYS = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || "") ? "⌘ Enter" : "Ctrl+Enter";
+
 /**
  * Memoized: NeoApp hands it stable handler wrappers (`composerActions`) and
  * memoized derived values, so it re-renders for what it shows -- the draft, the
@@ -1911,7 +1915,6 @@ const OPENINGS = [
 export const ChatComposer = memo(function ChatComposer({
   //: Nothing said yet: the box stands in the scene and offers ways to begin.
   home = false,
-  disabled,
   value,
   onChange,
   onSubmit,
@@ -1975,7 +1978,16 @@ export const ChatComposer = memo(function ChatComposer({
   generating = false,
   onStop,
   stopping = false,
-  steering = false,
+  //: What was written ahead while Neo works: { messages, held }, or null.
+  ahead = null,
+  //: What "send now" does to what is running, in words.
+  nowMeans = "",
+  onSubmitNow,
+  onAheadChange,
+  onAheadRemove,
+  onAheadNow,
+  onAheadFirst,
+  onAheadGo,
   onCompactConversation,
   compacting = false,
   onComposerReady,
@@ -2340,11 +2352,24 @@ export const ChatComposer = memo(function ChatComposer({
             </button>
           </div>
         ) : null}
+        {ahead?.messages.length ? (
+          <WaitingMessages
+            messages={ahead.messages}
+            held={ahead.held}
+            working={generating}
+            nowMeans={nowMeans}
+            onChange={onAheadChange}
+            onRemove={onAheadRemove}
+            onNow={onAheadNow}
+            onFirst={onAheadFirst}
+            onGo={onAheadGo}
+          />
+        ) : null}
         <form className="chat-input-form" onSubmit={onSubmit}>
           {home && mode !== "agent" && !value.trim() ? (
             <div className="composer-openings" role="group" aria-label="Ways to begin">
               {OPENINGS.map(([label, text]) => (
-                <button type="button" key={label} disabled={disabled} onClick={() => begin(text)}>{label}</button>
+                <button type="button" key={label} onClick={() => begin(text)}>{label}</button>
               ))}
             </div>
           ) : null}
@@ -2353,14 +2378,13 @@ export const ChatComposer = memo(function ChatComposer({
             value={value}
             onChange={(event) => onChange(event.target.value)}
             placeholder={
-              steering
-                ? "Add to the task Neo is doing"
+              generating
+                ? "Write the next message"
                 : mode === "agent"
                   ? "What should Neo do?"
                   : "Message Neo"
             }
             rows={1}
-            disabled={disabled}
             onFocus={onComposerFocus}
             onKeyDown={(event) => {
               /* Dictation owns both keys while it runs. Escape cancels it rather
@@ -2386,7 +2410,9 @@ export const ChatComposer = memo(function ChatComposer({
               }
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
+                // With Command or Ctrl it does not wait its turn: it is for what is running now.
+                if (generating && (event.metaKey || event.ctrlKey)) onSubmitNow?.(event);
+                else event.currentTarget.form?.requestSubmit();
               }
             }}
             /* Ctrl+V is how a screenshot actually arrives. Without this the
@@ -2447,7 +2473,7 @@ export const ChatComposer = memo(function ChatComposer({
                       <label className="agent-chip">
                         <span className="agent-chip-label">Folder</span>
                         <select value={selectedRepoId} onChange={(event) => onRepoChange(event.target.value)}
-                          disabled={disabled} aria-label="Folder for this task"
+                          aria-label="Folder for this task"
                           title="The folder tasks in this chat work on. Without one Neo can still search, look things up and remember.">
                           <option value="">None</option>
                           {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
@@ -2456,7 +2482,7 @@ export const ChatComposer = memo(function ChatComposer({
                       <label className="agent-chip">
                         <span className="agent-chip-label">Permission</span>
                         <select value={agentMode} onChange={(event) => onAgentModeChange(event.target.value)}
-                          disabled={disabled} aria-label="Permission">
+                          aria-label="Permission">
                           <option value="plan">Only make a plan</option>
                           <option value="normal">Ask first</option>
                           <option value="auto">Do it without asking</option>
@@ -2465,7 +2491,7 @@ export const ChatComposer = memo(function ChatComposer({
                       <label className="agent-chip">
                         <span className="agent-chip-label">Done by</span>
                         <select value={executor} onChange={(event) => onExecutorChange(event.target.value)}
-                          disabled={disabled} aria-label="Done by"
+                          aria-label="Done by"
                           title="Who does the tasks in this chat. A coding app appears here once you have signed in to it in Settings, and runs on your own subscription in the chosen folder.">
                           {/* Only engines that would actually run the next turn.
                               Picking one here is a switch and nothing else -- no
@@ -2508,7 +2534,6 @@ export const ChatComposer = memo(function ChatComposer({
                             <select
                               value={externalModel}
                               onChange={(event) => onExternalModelChange?.(event.target.value)}
-                              disabled={disabled}
                               aria-label="Select engine model"
                               title="Which model this engine runs on. The first entry is the one its own CLI configuration is set to."
                             >
@@ -2523,7 +2548,6 @@ export const ChatComposer = memo(function ChatComposer({
                             <select
                               value={externalEffort}
                               onChange={(event) => onExternalEffortChange?.(event.target.value)}
-                              disabled={disabled}
                               aria-label="Select engine effort"
                               title="How hard this engine reasons before answering. The first entry is the level its own CLI configuration is set to."
                             >
@@ -2538,7 +2562,7 @@ export const ChatComposer = memo(function ChatComposer({
                       <label className="agent-chip">
                         <span className="agent-chip-label">Role</span>
                         <select value={selectedAgentDefinitionId} onChange={(event) => onAgentDefinitionChange(event.target.value)}
-                          disabled={disabled} aria-label="Role">
+                          aria-label="Role">
                           <option value="general">General</option>
                           {agentDefinitions.filter((agent) => agent.name !== "general").map((agent) => <option key={agent.id} value={agent.id}>{agent.display_name || agent.name}</option>)}
                         </select>
@@ -2570,7 +2594,7 @@ export const ChatComposer = memo(function ChatComposer({
                           setMenuOpen(false);
                           onOpenFolder?.();
                         }}
-                        disabled={disabled || folderAttaching}
+                        disabled={folderAttaching}
                         title="Open a folder on this computer. The agent edits it directly."
                         aria-label={folderAttaching ? "Opening a folder" : "Open a folder"}
                       >
@@ -2578,7 +2602,6 @@ export const ChatComposer = memo(function ChatComposer({
                       </button>
                       <AttachFilesAction
                         attaching={attaching}
-                        disabled={disabled}
                         onPick={() => {
                           setMenuOpen(false);
                           attachInputRef.current?.click();
@@ -2596,7 +2619,6 @@ export const ChatComposer = memo(function ChatComposer({
                            govern Neo's own turns in this chat, and a dead control
                            would misrepresent that. What changes is the label, so
                            the limit is stated rather than discovered. */
-                        disabled={disabled}
                         title={
                           toolTogglesApply
                             ? "Choose which tools the agent can use in this chat, or add a new one."
@@ -2614,7 +2636,6 @@ export const ChatComposer = memo(function ChatComposer({
                           setMenuOpen(false);
                           onOpenSkillsPanel?.();
                         }}
-                        disabled={disabled}
                         title="Choose which skills agent turns in this chat can use, or add a new one."
                         aria-label="Skills"
                       >
@@ -2628,7 +2649,6 @@ export const ChatComposer = memo(function ChatComposer({
                             setMenuOpen(false);
                             onOpenDisclosurePicker?.();
                           }}
-                          disabled={disabled}
                         >
                           <span>Add from Neo…</span>
                         </button>
@@ -2638,13 +2658,13 @@ export const ChatComposer = memo(function ChatComposer({
                           onClick={() => {
                             setMenuOpen(false);
                             onOpenDisclosureGrants?.();
-                          }} disabled={disabled}>
+                          }}>
                           Review shared context
                         </button>
                       ) : null}
                       {externalEngine && disclosureSource ? (
                         <button type="button" className="composer-menu-action"
-                          onClick={onClearDisclosure} disabled={disabled}>
+                          onClick={onClearDisclosure}>
                           Remove shared {disclosureSource.kind === "note"
                             ? `note ${disclosureSource.title}` : `message #${disclosureSource.id}`}
                         </button>
@@ -2666,7 +2686,6 @@ export const ChatComposer = memo(function ChatComposer({
                             setMenuOpen(false);
                             onOpenUsagePanel?.();
                           }}
-                          disabled={disabled}
                           title="How much of your coding app subscription is used."
                           aria-label="Usage"
                         >
@@ -2675,7 +2694,7 @@ export const ChatComposer = memo(function ChatComposer({
                       ) : null}
                       <CompactConversationAction
                         compacting={compacting}
-                        disabled={disabled}
+                        disabled={generating}
                         onCompact={() => {
                           setMenuOpen(false);
                           onCompactConversation?.();
@@ -2686,7 +2705,6 @@ export const ChatComposer = memo(function ChatComposer({
                     <>
                       <AttachFilesAction
                         attaching={attaching}
-                        disabled={disabled}
                         onPick={() => {
                           setMenuOpen(false);
                           attachInputRef.current?.click();
@@ -2694,7 +2712,7 @@ export const ChatComposer = memo(function ChatComposer({
                       />
                       <CompactConversationAction
                         compacting={compacting}
-                        disabled={disabled}
+                        disabled={generating}
                         onCompact={() => {
                           setMenuOpen(false);
                           onCompactConversation?.();
@@ -2713,7 +2731,7 @@ export const ChatComposer = memo(function ChatComposer({
               {mode === "chatbot" ? (
                 <label className="chat-answer-style">
                   <select value={effort} onChange={(event) => onEffortChange(event.target.value)}
-                    disabled={disabled} aria-label="Choose answer style"
+                    aria-label="Choose answer style"
                     title={effortTooltip(effortAlwaysReasons)}>
                     <option value="low">Quick answer</option>
                     <option value="high">Detailed answer</option>
@@ -2727,7 +2745,6 @@ export const ChatComposer = memo(function ChatComposer({
                 <select
                   value={llmId || ""}
                   onChange={(event) => onLlmChange(event.target.value)}
-                  disabled={disabled}
                   aria-label="Choose which AI answers"
                 >
                   {[["On this computer", true], ["Online, sent to another service", false]].map(([label, here]) => {
@@ -2770,19 +2787,26 @@ export const ChatComposer = memo(function ChatComposer({
                     <rect x="7" y="7" width="10" height="10" rx="1.5" />
                   </svg>
                 </button>
-              ) : dictating || !value.trim() ? (
+              ) : null}
+              {/* While something runs, words in the box get a send of their own beside Stop. */}
+              {generating ? (value.trim() ? (
+                <NeoButton type="submit" className="send-button"
+                  aria-label="Send when Neo is done"
+                  title={`Goes out when Neo is done. ${NOW_KEYS} sends it right away.`}>
+                  <SubmitArrowIcon />
+                </NeoButton>
+              ) : null) : dictating || !value.trim() ? (
                 <DictateButton
                   available={voice?.available}
                   reason={voice?.reason}
                   message={voice?.message}
                   recording={dictation?.recording}
                   busy={dictation?.busy}
-                  disabled={disabled}
                   onDictate={onDictate}
                   onSetUp={onOpenVoiceSettings}
                 />
               ) : (
-                <NeoButton type="submit" className="send-button" disabled={disabled}
+                <NeoButton type="submit" className="send-button"
                   aria-label="Send message" title="Send message">
                   <SubmitArrowIcon />
                 </NeoButton>
@@ -3385,6 +3409,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     });
   }, []);
 
+  // The turn an event ended, and not one that has followed it since.
+  const endTurnFor = useCallback((chatId, event) => {
+    setTurns((current) => {
+      if (!current.has(chatId) || !isTurn(current.get(chatId), event)) return current;
+      const next = new Map(current);
+      next.delete(chatId);
+      return next;
+    });
+  }, []);
+
   // One guard per chat, not one for the app. Held in refs, not state, so a second
   // click in the same tick is refused before React can re-render the disabled
   // button -- but a click in a *different* chat was never the double-click this
@@ -3401,6 +3435,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const lastAutoCompactedRef = useRef(new Map());
 
   const [messages, setMessages] = useState([]);
+  // What is written ahead in the chat on screen. The server owns the list and answers every
+  // change with all of it; the number keeps a slow answer from bringing back an older one.
+  const [ahead, setAhead] = useState(NOTHING_AHEAD);
+  const aheadSeqRef = useRef({ asked: 0, shown: 0 });
+  const startingRef = useRef(null);
+  const showAhead = useCallback((chatId, list, asked = ++aheadSeqRef.current.asked) => {
+    if (asked < aheadSeqRef.current.shown) return;
+    aheadSeqRef.current.shown = asked;
+    setAhead(list?.messages?.length ? { chatId, messages: list.messages, held: list.held } : NOTHING_AHEAD);
+  }, []);
   // The whole loaded chat's token spend, for the Context Window popover -- every
   // message shows the same session-wide figure, regardless of which one you open
   // it from.
@@ -4024,6 +4068,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
     setActiveChat(mergeServerChat(thread.chat));
     setMessages(thread.messages);
+    showAhead(thread.chat.id, thread.waiting);
     // Same tick as the messages, so anything it clears goes in the same render.
     options.onApplied?.(thread);
     setSelectedProjectId(thread.chat.project_id);
@@ -4041,11 +4086,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     // live stream is the fresher source, and it has been running the whole time
     // -- overwriting its entry with a REST snapshot would rewind the timer on a
     // chat that never stopped.
+    // A message written ahead starts right behind the turn before it, so the one that is
+    // known here may already be over: Stop has to reach the one that runs.
     const known = turnsRef.current.get(thread.chat.id);
+    const another = (id) => !known || !isTurn(known, { generation_id: id });
     if (runningTurn) {
-      if (!known) {
+      if (another(runningTurn.agent.session.id)) {
         setTurnFor(thread.chat.id, {
           kind: "agent",
+          generationId: null,
+          stopping: false,
           sessionId: runningTurn.agent.session.id,
           startedAt: parseNeoTimestamp(runningTurn.agent.session.started_at) || Date.now(),
         });
@@ -4054,9 +4104,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
     const generation = await api.activeChatGeneration(thread.chat.id).catch(() => null);
     if (generation) {
-      if (!known) {
+      if (another(generation.id)) {
         setTurnFor(thread.chat.id, {
           kind: "chat",
+          sessionId: null,
+          stopping: false,
           generationId: generation.id,
           startedAt:
             parseNeoTimestamp(generation.started_at || generation.created_at) || Date.now(),
@@ -4066,7 +4118,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       setTurnFor(thread.chat.id, null);
     }
     return thread;
-  }, [mergeServerChat, setTurnFor]);
+  }, [mergeServerChat, setTurnFor, showAhead]);
 
   // A proposal's resolution is server state now, so the transcript only needs
   // the stamped metadata swapped in. Patching the one message keeps the scroll
@@ -4156,6 +4208,18 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const turnEndRef = useRef(null);
   const { streams, clear: clearStream } = useChatStreams({
     onTurnEnd: (chatId, event) => turnEndRef.current?.(chatId, event),
+    onWaiting: (chatId, event) => {
+      if (event.sent) refreshSidebar().catch(() => {});
+      if (chatId !== streamChatIdRef.current) return;
+      // One that went out is a message of the conversation now, and a turn of its own.
+      if (event.sent) loadChat(chatId, { history: "none", intent: "refresh" }).catch(() => {});
+      else {
+        const asked = ++aheadSeqRef.current.asked;
+        api.waitingMessages(chatId).then((list) => {
+          if (streamChatIdRef.current === chatId) showAhead(chatId, list, asked);
+        }).catch(() => {});
+      }
+    },
     onWorkflow: (chatId, event) => {
       // The workflow page shows this itself.
       if (activeView === "workflows" && !document.hidden) return;
@@ -4231,7 +4295,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             // the reply is actually in the thread, so the pane never blanks.
             onApplied: (applied) => {
               const last = applied.messages?.[applied.messages.length - 1];
-              if (last?.role === "assistant") clearStream(chatId);
+              const there = last?.role === "assistant" || (event?.message_id
+                && applied.messages?.some((message) => message.id === event.message_id));
+              if (there) clearStream(chatId, event);
             },
           })
           : await api.getChat(chatId);
@@ -4240,14 +4306,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       } catch (error) {
         if (visible) setStatusError(`Could not reload the chat: ${errorMessage(error)}`);
       }
-      setTurnFor(chatId, null);
+      endTurnFor(chatId, event);
       guardFor(chatId).release();
       // Dropped here at the latest: until the transcript above holds the turn,
       // this buffer is the only copy of what it said, and clearing it earlier
       // would blank the pane for the moment in between. A visible chat whose
       // reply landed was already cleared with it (`onApplied`); this covers the
       // rest, and clearing twice is a no-op.
-      clearStream(chatId);
+      clearStream(chatId, event);
       if (
         !event?.workflow
         && shouldNotify({
@@ -4264,7 +4330,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       loadChat,
       refreshSidebar,
       maybeAutoCompact,
-      setTurnFor,
+      endTurnFor,
       guardFor,
       clearStream,
       pushTurnNotice,
@@ -4746,6 +4812,22 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
   }
 
+  /** What goes with a message besides its words, as the chat is set right now. */
+  function sendContext(chat, mode, imageIds) {
+    return {
+      ...browserChatContext(),
+      memoryEnabled,
+      memoryIncognito,
+      mode,
+      repoId: chat.repo_id ?? null,
+      agentMode: chat.agent_mode ?? null,
+      agentDefinitionId: chat.agent_definition_id ?? null,
+      executor: chat.executor ?? null,
+      effort: chat.effort ?? null,
+      imageIds,
+    };
+  }
+
   async function sendPrompt(prompt, turnMode = "chat", imageIds = [], onUnsent = null) {
     // `sending` catches a send started by another flow (a rerun, or a generation resumed
     // after reload). It cannot catch a second click in the same tick, because it only
@@ -4813,6 +4895,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
 
     let chatId = activeChat?.id ?? null;
     let startedAt = null;
+    let started = () => {};
+    startingRef.current = new Promise((resolve) => { started = resolve; });
     try {
       const chat = activeChat ?? (await createActiveChat(selectedProjectId, { resetMessages: false }));
       chatId = chat.id;
@@ -4828,18 +4912,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         prompt,
         selectedLlmId || null,
         requestId,
-        {
-          ...browserChatContext(),
-          memoryEnabled,
-          memoryIncognito,
-          mode: turnMode,
-          repoId: chat.repo_id ?? null,
-          agentMode: chat.agent_mode ?? null,
-          agentDefinitionId: chat.agent_definition_id ?? null,
-          executor: chat.executor ?? null,
-          effort: chat.effort ?? null,
-          imageIds,
-        },
+        sendContext(chat, turnMode, imageIds),
       );
       if (result.agent_session_id) {
         if (selectedSource) setSharedChatMessage(null);
@@ -4855,6 +4928,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         refreshSidebar().catch(() => {});
       } else {
         setTurnFor(chatId, { kind: "chat", generationId: result.generation.id });
+        // A new chat is in the side list from its first message on, not from its first answer.
+        if (!activeChat) refreshSidebar().catch(() => {});
       }
     } catch (error) {
       // The user may have switched chats during the round trip, and marking the
@@ -4878,6 +4953,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       // A send that succeeded is released again by `handleTurnEnd`; releasing a
       // guard twice is harmless, leaving one held forever is not.
       guard.release();
+      started();
     }
   }
 
@@ -4952,34 +5028,75 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
   }
 
-  async function handleSendMessage(event) {
+  /** Keep a message for after what is running, or with ``now`` bring it into that. */
+  async function writeAhead(prompt, imageIds, now, onUnsent) {
+    const chat = activeChat;
+    if (sharedChatMessage?.chatId === chat.id) {
+      onUnsent();
+      setStatusError("What you share with a message needs your OK first, so send it once Neo is done.");
+      return;
+    }
+    const key = createRequestId();
+    const mode = chatMode === "agent" ? "agent" : "chat";
+    const asked = ++aheadSeqRef.current.asked;
+    setStatusError("");
+    setAhead((current) => ({
+      chatId: chat.id,
+      held: current.chatId === chat.id ? current.held : null,
+      messages: [...(current.chatId === chat.id ? current.messages : []), { id: key, prompt, mode, image_ids: imageIds, sending: true }],
+    }));
+    const show = (list) => {
+      if (streamChatIdRef.current === chat.id) showAhead(chat.id, list, asked);
+      return list;
+    };
+    try {
+      // Behind the one before it, also when that is still on its way to Neo.
+      await startingRef.current;
+      const list = show(await api.addWaiting(chat.id, prompt, selectedLlmId || null, key, sendContext(chat, mode, imageIds)));
+      if (now && list.messages.some((message) => message.id === key)) await changeAhead((id) => api.waitingNow(id, key));
+    } catch (error) {
+      setAhead((current) => ({ ...current, messages: current.messages.filter((message) => message.id !== key) }));
+      onUnsent();
+      setStatusError(`${errorMessage(error)}. Your message was not sent, but it was kept.`);
+    }
+  }
+
+  /** Change the list of the chat on screen, and show what the server made of it. */
+  async function changeAhead(change) {
+    const chatId = activeChat?.id;
+    if (!chatId) return;
+    const asked = ++aheadSeqRef.current.asked;
+    try {
+      const list = await change(chatId);
+      if (streamChatIdRef.current === chatId) showAhead(chatId, list, asked);
+    } catch (error) {
+      setStatusError(errorMessage(error));
+      api.waitingMessages(chatId).then((list) => {
+        if (streamChatIdRef.current === chatId) showAhead(chatId, list);
+      }).catch(() => {});
+    }
+  }
+
+  async function changeAheadWords(id, prompt) {
+    await changeAhead(async (chatId) => {
+      try {
+        return await api.changeWaiting(chatId, id, prompt);
+      } catch (error) {
+        // It went out while it was being changed: the new words are not thrown away.
+        if (error.status === 404) setComposerValue((current) => current || prompt);
+        throw error;
+      }
+    });
+  }
+
+  async function handleSendMessage(event, now = false) {
     event.preventDefault();
     const prompt = composerValue.trim();
     if (!prompt) {
       return;
     }
     const outgoing = promptWithAttachments(prompt);
-    // Typing while a run is working steers it rather than queueing a second
-    // turn: the correction lands before the agent's next decision, which is the
-    // whole point of being able to say something mid-run.
-    if (steeringSessionId) {
-      const attachmentsBeforeSend = chatAttachments;
-      const imagesBeforeSend = chatImages;
-      setComposerValue("");
-      setChatAttachments([]);
-      setChatImages([]);
-      setAttachError("");
-      try {
-        await api.sendAgentMessage(steeringSessionId, outgoing);
-      } catch (error) {
-        setComposerValue(prompt);
-        setChatAttachments(attachmentsBeforeSend);
-        setChatImages(imagesBeforeSend);
-        setStatusError(`Could not send that to the agent: ${errorMessage(error)}`);
-      }
-      return;
-    }
-    if (sending) {
+    if (sending && !activeChat?.id) {
       return;
     }
     const imageIds = chatImages.map((item) => item.id);
@@ -4989,11 +5106,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setChatAttachments([]);
     setChatImages([]);
     setAttachError("");
-    await sendPrompt(outgoing, chatMode === "agent" ? "agent" : "chat", imageIds, () => {
+    const putBack = () => {
       setComposerValue(prompt);
       setChatAttachments(attachmentsBeforeSend);
       setChatImages(imagesBeforeSend);
-    });
+    };
+    // Something is running here: this one waits for it, or steers it.
+    if (sending) await writeAhead(outgoing, imageIds, now, putBack);
+    else await sendPrompt(outgoing, chatMode === "agent" ? "agent" : "chat", imageIds, putBack);
   }
 
   /** Persist a composer chip onto the chat it belongs to. */
@@ -5219,13 +5339,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
     return byMessage;
   }, [messages, agentLive]);
-  // A run that is working takes what you type as steering, not as a new turn.
-  // One waiting on approval does not: it is waiting on a decision, and the
-  // buttons are the answer.
-  const steeringSessionId =
-    activeTurn?.kind === "agent" && live.sessionStatus !== "waiting_approval"
-      ? activeTurn.sessionId
-      : null;
+  // What "send now" does to what is running: only Neo's own agent can take words in between.
+  const nowMeans = activeTurn?.kind !== "agent"
+    ? "Stops this answer, keeps what is written, and sends this right away"
+    : (live.executor || chatExecutor) === "neo"
+      ? "Neo reads this at its next step"
+      : `Stops ${senderName(live.executor || chatExecutor)}, which then goes on with this`;
   // Only a plain reply gets the pending bubble; an agent turn has a row of its
   // own to draw into, so a second placeholder would be the same turn twice.
   // One object per change of what it shows, and the text split once rather
@@ -5433,6 +5552,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
 
   // The composer's handlers, the same arrangement as the sidebar's below.
   const composerActions = useStableActions({
+    onSubmitNow: (event) => handleSendMessage(event, true),
+    onAheadChange: changeAheadWords,
+    onAheadRemove: (id) => changeAhead((chatId) => api.removeWaiting(chatId, id)),
+    onAheadNow: (id) => changeAhead((chatId) => api.waitingNow(chatId, id)),
+    onAheadFirst: (id) => changeAhead((chatId) => api.orderWaiting(chatId, [id])),
+    onAheadGo: () => changeAhead((chatId) => api.waitingGo(chatId)),
     onDictate: () => dictation.toggle(),
     onOpenVoiceSettings: () => openSettings("voice"),
     onStop: handleStopGeneration,
@@ -5727,7 +5852,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
              being steered is still a run someone may want to cancel outright. */
           generating={sending && Boolean(activeTurn)}
           stopping={stopping}
-          steering={Boolean(steeringSessionId)}
+          ahead={ahead.chatId !== null && ahead.chatId === activeChatId ? ahead : null}
+          nowMeans={nowMeans}
           attachments={chatAttachments}
           images={chatImages}
           attaching={attachingFiles}
@@ -5736,7 +5862,6 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onChange={setComposerValue}
           /* Never disabled by a missing workspace: an agent turn without one
              runs with the folder tools withheld rather than being refused. */
-          disabled={sending && !steeringSessionId}
           llms={llms}
           llmId={switching?.id || selectedLlmId}
           mode={chatMode}

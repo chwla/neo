@@ -168,7 +168,7 @@ def _merge_meta(session_id: str, executor: str, patch: dict[str, Any]) -> None:
 
 
 def _sandbox_arguments(
-    executor: str, root: Path, folder: Path | None, mode: str
+    executor: str, root: Path, folder: Path | None, mode: str, home: Path
 ) -> list[str]:
     """What puts this engine's own sandbox in charge of one run."""
 
@@ -176,6 +176,8 @@ def _sandbox_arguments(
         return own_sandbox.claude_arguments(root, folder, read_only=mode == "plan")
     if executor == "codex":
         return own_sandbox.codex_arguments(read_only=mode == "plan")
+    if own_sandbox.supports(executor):
+        return own_sandbox.antigravity_arguments(home, read_only=mode == "plan")
     return []
 
 
@@ -810,8 +812,15 @@ def run_step(
     run_files = _thread_state_dir(
         _active_profile_id(), executor, f"settings:{session.id}"
     ) if own else None
+    # Per-thread state, so an engine keeps its own transcripts and caches where no
+    # other profile or thread can read them, and the user's real ~/.claude and
+    # ~/.codex stay denied outright.
+    thread_home = _thread_state_dir(
+        _active_profile_id(), executor,
+        f"session:{session.id}" if approved is not None else _neo_thread_scope(session),
+    )
     lending = run_files is not None and lend.possible(executor, resolved_mode)
-    sandbox_args = _sandbox_arguments(executor, root, run_files, resolved_mode)
+    sandbox_args = _sandbox_arguments(executor, root, run_files, resolved_mode, thread_home)
     if lending:
         sandbox_args += lend.arguments(executor, run_files)
         prompt = f"{prompt}\n\n{lend.GUIDE}"
@@ -840,6 +849,10 @@ def run_step(
         )
     )
     argv, translate = plan.argv, plan.translate
+    if own:
+        argv = own_sandbox.held(
+            executor, argv, workspace=root, home=thread_home, read_only=resolved_mode == "plan"
+        )
     if plan.session_id:
         # Recorded before the process starts, so a run that dies before saying
         # anything can still be resumed.
@@ -869,13 +882,6 @@ def run_step(
         for event in produced:
             _apply(session_id, executor, event, collected, source_label=source_label)
 
-    # Per-thread state, so an engine keeps its own transcripts and caches where no
-    # other profile or thread can read them, and the user's real ~/.claude and
-    # ~/.codex stay denied outright.
-    thread_home = _thread_state_dir(
-        _active_profile_id(), executor,
-        f"session:{session.id}" if approved is not None else _neo_thread_scope(session),
-    )
     if approved is not None:
         labels.raise_label(
             f"thread:{_active_profile_id()}:{executor}:{session.id}", payload.label
@@ -885,7 +891,7 @@ def run_step(
         home_dir=str(getattr(settings, spec.home_setting, "") or ""),
     )
     if own:
-        child_env.update(own_sandbox.environment(executor))
+        child_env.update(own_sandbox.environment(executor, thread_home))
     else:
         child_env["HOME"] = str(thread_home)
     timeout = float(settings.external_agent_timeout_seconds)

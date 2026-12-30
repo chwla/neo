@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.services import waiting
 from app.services.agent_core import delivery, journal, store, worker
 from app.services.agent_core.permissions import grant_matches
 from app.services.agent_core.types import (
@@ -473,17 +474,30 @@ class AgentCoreService:
     def add_message(self, session_id: str, payload: MessageCreate) -> AgentSession:
         """Steer a run mid-flight.
 
-        The message is appended to the transcript the next iteration reads, so a
-        correction lands before the agent's next decision rather than after it.
+        The run reads the message before its next step, so a correction lands before the
+        agent's next decision rather than after it. In a chat it waits in the chat's own list
+        until then: a run that ends first leaves it there, and it goes out as the next message.
         """
+
+        from app.services.agent_core.types import EXTERNAL_EXECUTORS
 
         session = self.get(session_id)
         if session.status in TERMINAL_STATUSES:
             raise AgentCoreValidationError("This run has already finished.")
-        store.append_message(session_id, {
-            "role": "user", "content": payload.content.strip(),
-            "source_label": public(f"user_input:{session_id}"),
-        })
+        if session.executor in EXTERNAL_EXECUTORS:
+            raise AgentCoreValidationError(
+                "This one takes no message while it works. Queue it in the chat, or stop the run."
+            )
+        said = payload.content.strip()
+        if session.chat_id is not None:
+            waiting.hand_to(
+                waiting.add(session.chat_id, {"prompt": said, "mode": "agent"}), session_id
+            )
+        else:
+            store.append_message(session_id, {
+                "role": "user", "content": said,
+                "source_label": public(f"user_input:{session_id}"),
+            })
         # A session waiting on approval must not be restarted here: the loop would
         # resume without executing the approved call, silently dropping it. The
         # message is queued and the approval decision picks it up.

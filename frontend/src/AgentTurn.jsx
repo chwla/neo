@@ -62,8 +62,8 @@ export const ENDINGS = {
 };
 
 /**
- * The model streams its narration in chunks. One bubble per chunk would shred a
- * paragraph across a dozen bubbles, so consecutive text runs are merged and only
+ * The model narrates in passages. One bubble for each would shred what it says
+ * across a dozen bubbles, so consecutive text runs are merged and only
  * a tool call breaks the run -- which is what the chat transcript would look
  * like if the agent were answering there.
  */
@@ -81,7 +81,9 @@ function groupEntries(entries) {
         ...previous,
         ...entry,
         id: previous.id,
-        content: previous.content + entry.content,
+        // Every one is a finished passage, so the next begins a paragraph of its own
+        // unless it brings a space along.
+        content: previous.content + (/\s$/.test(previous.content) || /^\s/.test(entry.content) ? "" : "\n\n") + entry.content,
         total_tokens: (previous.total_tokens || 0) + (entry.total_tokens || 0) || undefined,
         duration_ms: (previous.duration_ms || 0) + (entry.duration_ms || 0) || undefined,
       };
@@ -150,7 +152,9 @@ function entryFromToolCall(row) {
  */
 function traceEntries(run, liveEntries) {
   if (liveEntries?.length) return groupEntries(liveEntries);
-  return (run?.tool_calls || []).map(entryFromToolCall);
+  const calls = (run?.tool_calls || []).map((row) => ({ ...entryFromToolCall(row), at: row.created_at }));
+  const said = (run?.said || []).map((row) => ({ ...row, kind: "user", id: `said-${row.created_at}`, at: row.created_at }));
+  return said.length ? [...calls, ...said].sort((a, b) => String(a.at).localeCompare(String(b.at))) : calls;
 }
 
 function AgentBubble({ role, text, html, markdown, entry, onCopy, extraActions, sender = "Neo" }) {
@@ -396,6 +400,8 @@ function TodoPanel({ items }) {
 function entryFromEvent(event) {
   if (event.type === "chunk" && event.content) return { ...event, kind: "text", id: event.seq };
   if (event.type === "tool.call") return { ...event, kind: "tool", id: event.call_id };
+  // What the person added while it worked, at the step before which it was read.
+  if (event.type === "user.said") return { ...event, kind: "user", id: `said-${event.seq ?? event.created_at}` };
   // A chain hands work from one engine to the next inside a single turn. The
   // divider is the only thing that makes that visible, and it rides the same
   // event stream as everything else rather than needing a second channel.
@@ -493,6 +499,8 @@ export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, pat
   const answer = active ? null : lastAssistantEntry(steps);
   const traceSteps = answer ? steps.filter((entry) => entry !== answer) : steps;
   const showSteps = active || traceOpen;
+  // Part of the conversation, so they stay when the steps are folded away.
+  const said = showSteps ? [] : steps.filter((entry) => entry.kind === "user");
   // Files and commands can be checked, and a run that changed some without a check says so.
   // An answer, a note or a step in an app cannot, and calling those unverified only alarms.
   const used = steps.filter((entry) => entry.kind === "tool");
@@ -532,7 +540,9 @@ export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, pat
             <AgentWorkingBubble sender={engine} statusText={run.liveStatusText} />
           ) : null}
         </div>
-      ) : null}
+      ) : said.map((entry) => (
+        <AgentBubble key={entry.id} role="user" text={entry.content} entry={entry} onCopy={copyText} />
+      ))}
 
       {approval ? <ApprovalCard approval={approval} busy={busy} onDecide={onDecide} /> : null}
       {outcome ? (

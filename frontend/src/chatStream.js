@@ -15,6 +15,46 @@ const TERMINAL_EVENTS = new Set([
 //: backgrounded reply is not paying a render per quarter second either.
 const BACKSTOP_MS = 250;
 
+//: How long the next turn of a chat waits for the last one to be in the transcript. A
+//: message that was written ahead starts within milliseconds of the end before it, and its
+//: first event would clear the answer that is still being read from there. Bounded, so a
+//: slow reload never holds back a reply.
+const SETTLE_MS = 1500;
+
+/**
+ * What of these records may be shown now, chat by chat.
+ *
+ * `behind` holds, for every chat whose turn has just ended, what came after that end. The
+ * caller takes a chat out of it once the ended turn is in the transcript.
+ */
+export function takeTurns(events, behind) {
+  const batch = [];
+  const ended = [];
+  const lists = [];
+  for (const event of events) {
+    const later = behind.get(event.chat_id);
+    if (later) {
+      later.push(event);
+    } else if (event.type === "waiting.changed") {
+      lists.push(event);
+    } else {
+      batch.push(event);
+      if (TERMINAL_EVENTS.has(event.type) && event.chat_id) {
+        ended.push(event);
+        behind.set(event.chat_id, []);
+      }
+    }
+  }
+  return { batch, ended, lists };
+}
+
+/** Whether an event is about the turn this state describes. Unknown on either side is a yes. */
+export function isTurn(state, event) {
+  const own = state?.generationId || state?.sessionId;
+  const about = event?.generation_id || event?.agent_session_id;
+  return !own || !about || own === about;
+}
+
 /**
  * The live state of whichever turn a chat is currently producing.
  *
@@ -164,7 +204,7 @@ export function applyEvents(streams, events) {
  * other request in the app. The log's sequence is profile-wide, so a single
  * cursor orders all of them and each record says which chat it belongs to.
  */
-export function useChatStreams({ onTurnEnd, onWorkflow } = {}) {
+export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting } = {}) {
   const [streams, setStreams] = useState(() => new Map());
   // null means "server, you decide" -- and it answers on the stream itself.
   const cursorRef = useRef(null);
@@ -172,10 +212,13 @@ export function useChatStreams({ onTurnEnd, onWorkflow } = {}) {
   endRef.current = onTurnEnd;
   const workflowRef = useRef(onWorkflow);
   workflowRef.current = onWorkflow;
+  const waitingRef = useRef(onWaiting);
+  waitingRef.current = onWaiting;
 
-  const clear = useCallback((chatId) => {
+  /** Drop a turn's live state. With the event that ended it, a turn that followed is kept. */
+  const clear = useCallback((chatId, ended) => {
     setStreams((current) => {
-      if (!current.has(chatId)) return current;
+      if (!current.has(chatId) || !isTurn(current.get(chatId), ended)) return current;
       const next = new Map(current);
       next.delete(chatId);
       return next;
@@ -210,6 +253,7 @@ export function useChatStreams({ onTurnEnd, onWorkflow } = {}) {
      * back. Whichever fires first flushes and cancels the other.
      */
     let queue = [];
+    const behind = new Map();
     let frame = 0;
     let backstop = 0;
     let serverStopping = false;
@@ -220,21 +264,37 @@ export function useChatStreams({ onTurnEnd, onWorkflow } = {}) {
       frame = 0;
       backstop = 0;
       if (cancelled || !queue.length) return;
-      const batch = queue;
+      const { batch, ended, lists } = takeTurns(queue, behind);
       queue = [];
-      setStreams((current) => applyEvents(current, batch));
-      for (const event of batch) {
-        if (TERMINAL_EVENTS.has(event.type) && event.chat_id) {
-          // The caller decides when to drop the buffer: a background chat's text
-          // has to survive until its transcript has been reloaded, or switching
-          // to it would show an empty pane for a turn that just finished.
-          //
-          // After the batch is applied rather than as the event arrives, so the
-          // text a turn ended with is in the map before anything is told the turn
-          // is over.
-          endRef.current?.(event.chat_id, event);
-        }
-      }
+      if (batch.length) setStreams((current) => applyEvents(current, batch));
+      for (const event of lists) waitingRef.current?.(event.chat_id, event);
+      // The caller decides when to drop the buffer: a background chat's text
+      // has to survive until its transcript has been reloaded, or switching
+      // to it would show an empty pane for a turn that just finished.
+      //
+      // After the batch is applied rather than as the event arrives, so the
+      // text a turn ended with is in the map before anything is told the turn
+      // is over.
+      for (const event of ended) settle(event);
+    }
+
+    async function settle(event) {
+      let timer = 0;
+      await Promise.race([
+        (async () => endRef.current?.(event.chat_id, event))().catch(() => {}),
+        new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_MS); }),
+      ]);
+      clearTimeout(timer);
+      const later = behind.get(event.chat_id) || [];
+      behind.delete(event.chat_id);
+      if (cancelled || !later.length) return;
+      queue = [...later, ...queue];
+      schedule();
+    }
+
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(flush);
+      if (!backstop) backstop = setTimeout(flush, BACKSTOP_MS);
     }
 
     function apply(event) {
@@ -256,8 +316,7 @@ export function useChatStreams({ onTurnEnd, onWorkflow } = {}) {
         return;
       }
       queue.push(event);
-      if (!frame) frame = requestAnimationFrame(flush);
-      if (!backstop) backstop = setTimeout(flush, BACKSTOP_MS);
+      schedule();
     }
 
     async function connect() {

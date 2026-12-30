@@ -46,6 +46,7 @@ const SOURCE_LABEL = {
   cli_cache: "from the CLI's own usage cache",
   run: "from the last run through Neo",
   session_log: "from the CLI's last recorded session",
+  cli: "from the CLI, just now",
 };
 
 const ACCOUNT_ROWS = [

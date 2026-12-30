@@ -31,13 +31,12 @@ from app.services.isolation.roots import roots
 
 _LOG = logging.getLogger(__name__)
 
-#: The sign-in each CLI offers, as argv after the binary. Antigravity documents no
-#: command for it: signing in happens when it is first started.
+#: The sign-in each CLI offers, as argv after the binary.
 LOGIN_ARGV: dict[str, list[str]] = {
     "claude_code": ["auth", "login"],
     "codex": ["login"],
     "cursor": ["login"],
-    "antigravity": [],
+    "antigravity": ["login"],
 }
 
 #: The same thing as a person would type it.
@@ -45,7 +44,7 @@ LOGIN_COMMAND: dict[str, str] = {
     "claude_code": "claude auth login",
     "codex": "codex login",
     "cursor": "cursor-agent login",
-    "antigravity": "agy",
+    "antigravity": "agy login",
 }
 
 #: How long Neo keeps asking. The window stays the person's: it is never closed by Neo.

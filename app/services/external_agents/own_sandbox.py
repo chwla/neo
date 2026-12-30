@@ -16,6 +16,11 @@ disk, Codex's sign-in file included. So every run states what it needs:
 * the program refuses to start when its sandbox cannot.
 
 Sandboxes do not nest, so this is instead of Neo's, never inside it.
+
+Antigravity is the exception. Its sandbox can be left by the command it holds, so it is not
+relied on: the whole program runs behind a barrier of Neo's (``held``), signs in through the
+Mac's keychain as it always does, and may start no other program at all. It reads and edits
+the project and runs nothing. Only macOS has such a barrier, so only there does it run.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -31,6 +37,7 @@ from pathlib import Path
 from app.core.config import get_settings
 from app.services import isolation
 from app.services.external_agents import detect
+from app.services.isolation.policy import RunPolicy, build_profile
 from app.services.isolation.roots import overlaps_protected, roots
 
 _LOG = logging.getLogger(__name__)
@@ -40,7 +47,7 @@ _LOG = logging.getLogger(__name__)
 RULES_VERSION = 1
 
 #: Engines with a sandbox of their own that Neo has checked.
-SUPPORTED = frozenset({"claude_code", "codex"})
+SUPPORTED = frozenset({"claude_code", "codex", "antigravity"})
 
 #: Claude Code's file tools are not inside its sandbox, and it has none on Windows. There
 #: it may read and edit the project and run nothing.
@@ -52,7 +59,17 @@ _LEFT_BEHIND = (".claude", ".codex", ".agents")
 
 
 def supports(executor: str) -> bool:
+    if executor == "antigravity" and sys.platform != "darwin":
+        return False
     return executor in SUPPORTED
+
+
+def runs_commands(executor: str) -> bool:
+    """Whether a task that has to build or test something can be done with it here."""
+
+    return executor != "antigravity" and not (
+        executor == "claude_code" and sys.platform == "win32"
+    )
 
 
 def _private_places() -> list[str]:
@@ -152,11 +169,116 @@ def codex_arguments(*, read_only: bool) -> list[str]:
     ]
 
 
-def environment(executor: str) -> dict[str, str]:
+#: The Mac's own tool for the keychain, which Antigravity asks for its sign-in.
+_KEYCHAIN_TOOL = "/usr/bin/security"
+#: Which kind of keychain a preferences file names: the usual one, in a file.
+_KEYCHAIN_KIND = "{87191ca3-0fc9-11d4-849a-000502b52122}"
+
+
+def _login_keychain() -> Path:
+    return Path.home() / "Library" / "Keychains" / "login.keychain-db"
+
+
+def antigravity_rules(home: Path, *, read_only: bool) -> dict:
+    """What Antigravity itself is told, on top of the barrier around it.
+
+    Reading and writing are allowed by the rules and refused by the barrier outside the
+    project: a rule that would have to ask ends the whole run without a word, while the
+    barrier's refusal is an error the model can go on from.
+    """
+
+    refused = ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", f"read_file({home})",
+               f"write_file({home})"]
+    if read_only:
+        refused.append("write_file(*)")
+    return {
+        "enableTerminalSandbox": True,
+        "permissions": {"allow": ["read_file(*)", "write_file(*)"], "deny": refused},
+    }
+
+
+def antigravity_arguments(home: Path, *, read_only: bool) -> list[str]:
+    """Antigravity's extra arguments, and the home of its own that this conversation gets.
+
+    The home holds its transcripts and nothing of the person's. For the sign-in it only
+    says which keychain to ask, and that there is one to ask.
+    """
+
+    preferences = home / "Library" / "Preferences"
+    preferences.mkdir(parents=True, exist_ok=True)
+    keychain = {
+        "DbName": str(_login_keychain()), "GUID": _KEYCHAIN_KIND, "SubserviceType": 6,
+    }
+    (preferences / "com.apple.security.plist").write_bytes(
+        plistlib.dumps({"DLDBSearchList": [keychain], "DefaultKeychain": keychain})
+    )
+    (home / ".gemini").mkdir(mode=0o700, exist_ok=True)
+    (home / ".gemini" / "antigravity-unified-session").touch(mode=0o600)
+    (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+    rules = home / "rules.json"
+    rules.write_text(json.dumps(antigravity_rules(home, read_only=read_only)), "utf-8")
+    return ["--no-server", "--settings", str(rules), "--mode",
+            "plan" if read_only else "accept-edits"]
+
+
+def _quoted(path: Path | str) -> str:
+    return json.dumps(str(path), ensure_ascii=False)
+
+
+def antigravity_barrier(
+    program: Path, workspace: Path, home: Path, *, read_only: bool
+) -> str:
+    """Neo's usual profile, made narrower: one program, one project, no other file of anyone,
+    nothing on this computer to talk to."""
+
+    program, workspace, home = program.resolve(), workspace.resolve(), home.resolve()
+    usual = build_profile(RunPolicy(
+        workspace=workspace, thread_state=home, read_only_workspace=read_only,
+    ))
+    above = {parent for path in (program, workspace, home, _login_keychain())
+             for parent in path.parents}
+    people = ["/Users", "/Volumes", "/private/tmp", "/private/var/folders", str(Path.home())]
+    return usual + "\n".join([
+        ";; No program but itself, and the tool that holds its sign-in.",
+        "(deny process-exec*)",
+        f"(allow process-exec* (literal {_quoted(program)}) (literal {_quoted(_KEYCHAIN_TOOL)}))",
+        ";; Nobody's files but the project's.",
+        "(deny file-read* " + " ".join(f"(subpath {_quoted(one)})" for one in people) + ")",
+        f"(allow file-read* (literal {_quoted(program)}) (subpath {_quoted(workspace)}) "
+        f"(subpath {_quoted(home)}))",
+        "(allow file-read-metadata "
+        + " ".join(f"(literal {_quoted(one)})" for one in sorted(above)) + ")",
+        ";; The keychain is for its tool alone. The program, and so the model, cannot open it.",
+        f"(allow file-read* (require-all (literal {_quoted(_login_keychain())}) "
+        f"(process-path {_quoted(_KEYCHAIN_TOOL)})))",
+        ";; Neo, a local model, a browser's back door: nothing on this computer answers.",
+        '(deny network-outbound (remote ip "localhost:*"))',
+    ]) + "\n"
+
+
+def held(
+    executor: str, argv: list[str], *, workspace: Path, home: Path, read_only: bool
+) -> list[str]:
+    """The command that really starts. If the barrier cannot be put up, nothing starts."""
+
+    if executor != "antigravity":
+        return argv
+    barrier = home / "barrier.sb"
+    barrier.write_text(
+        antigravity_barrier(Path(argv[0]), workspace, home, read_only=read_only), "utf-8"
+    )
+    return [isolation.SANDBOX_EXEC, "-f", str(barrier), *argv]
+
+
+def environment(executor: str, home: Path | None = None) -> dict[str, str]:
     """What a run's environment needs besides the usual. Codex's commands cannot read the
     person's Git settings, and Git stops when it finds settings it may not read."""
 
-    return {"GIT_CONFIG_GLOBAL": os.devnull} if executor == "codex" else {}
+    if executor == "codex":
+        return {"GIT_CONFIG_GLOBAL": os.devnull}
+    if executor == "antigravity" and home is not None:
+        return {"HOME": str(home), "TMPDIR": str(home / "tmp")}
+    return {}
 
 
 def _descendants(pid: int) -> list[int]:
@@ -255,12 +377,17 @@ def run(
 
 __all__ = [
     "RULES_VERSION",
+    "antigravity_arguments",
+    "antigravity_barrier",
+    "antigravity_rules",
     "claude_arguments",
     "claude_blocked_tools",
     "claude_settings",
     "codex_arguments",
     "environment",
+    "held",
     "run",
+    "runs_commands",
     "stop_tree",
     "supports",
 ]

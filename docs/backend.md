@@ -467,8 +467,9 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   program itself (`login`; Neo reads no token), the choice of a plan (`auto`), disclosure assembly (`disclosure`: the only place their input is built; the user previews and
   approves any earlier message), snapshots of what changed, and usage windows.
 - Claude Code and Codex run in **their own sandbox** (`own_sandbox.py`), which Neo configures for
-  each run and which replaces Neo's profile, because sandboxes do not nest. The others need
-  Neo's profile, so they refuse to run on **Linux, Windows and Docker**. Neo-side tooling still works there with ordinary permissions and Git hardening, but is not OS-isolated: each command or
+  each run and which replaces Neo's profile, because sandboxes do not nest. Antigravity's own
+  rules decide what it may do, a Seatbelt profile around it refuses the rest, and it gets no
+  commands (macOS only). The others need Neo's profile, so they refuse to run on **Linux, Windows and Docker**. Neo-side tooling still works there with ordinary permissions and Git hardening, but is not OS-isolated: each command or
   test run needs the person's approval. Anchored writes (`safe_fs`) work on all three --
   Windows through handle-relative opens in `_safe_fs_windows.py` -- so undo, patch apply,
   delivery and checkpoints behave the same everywhere.
@@ -480,6 +481,11 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   `service.py` holds the sign on the screen, Stop and the pause while the person uses the app.
   A locked computer is left alone. `lend.py` and `bridge.py` offer the same tools, under the
   same rules, to Claude Code and Codex for one run (MCP over stdio, a secret per run).
+- **Messages written ahead** (`services/waiting.py`, `api/routes/waiting.py`): one list per chat
+  in the profile's database. A message leaves it only once its turn stands or a run has read it.
+  The list goes on by itself, with no window open, after a turn that ended well; after a stop, a
+  failure or a restart it waits for the person. "Send now" is read by Neo's own agent before its
+  next step; a plain reply and the other engines are stopped and go on with it.
 - `services/disclosure/` labels data provenance and gates outbound disclosure.
   A private disclosure runs in a separate full copy and its changes need exact-diff review.
 

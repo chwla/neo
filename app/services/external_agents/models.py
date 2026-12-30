@@ -122,9 +122,26 @@ _MODEL_CACHE = {"codex": ("models_cache.json", "~/.codex")}
 _LISTED = "list"
 
 
+def _antigravity_models() -> list[dict[str, str]]:
+    """What ``agy models`` prints: an id, a tab and a name on every line. The effort is part
+    of the id."""
+
+    binary = detect.resolve_binary("antigravity")
+    result = detect._run([binary, "models"], detect.ANTIGRAVITY) if binary else None
+    if result is None or result.returncode != 0:
+        return []
+    rows = [line.split("\t") for line in result.stdout.splitlines()]
+    return [
+        {"id": row[0].strip(), "source": "account"}
+        for row in rows if len(row) == 2 and row[0].strip() and " " not in row[0].strip()
+    ]
+
+
 def _account_models(executor: str) -> list[dict[str, str]]:
     """The account's own models, per the list that CLI cached from the service."""
 
+    if executor == "antigravity":
+        return _antigravity_models()
     entry = _MODEL_CACHE.get(executor)
     spec = detect.SPECS.get(executor)
     if entry is None or spec is None:

@@ -121,6 +121,10 @@ _CHAT_CREATION_LOCK = Lock()
 #: Re-entrant because the admission path calls ``_recover_generation``, which
 #: admits in turn; a plain lock would deadlock a thread against itself.
 _ADMISSION_LOCK = RLock()
+#: Chats whose next turn is being written down right now, as ``(profile storage, chat)``. It
+#: takes several steps to start an agent, and until the last of them the database says that
+#: the chat is free: two sends at the same instant would both have started.
+_STARTING: set[tuple[str, int]] = set()
 _GENERATION_LOG = logging.getLogger("neo.chat.generation")
 #: Where a failed send records what actually went wrong. The response carries only
 #: the safe sentence, so this is the only place the provider's own text survives.
@@ -313,6 +317,8 @@ class ChatThreadRead(BaseModel):
     #: browser guessing wrong either replays the whole thread or misses the
     #: part of a running turn it did not see.
     stream_after: int = 0
+    #: The messages written ahead in this chat, if there are any (``routes.waiting``).
+    waiting: dict[str, object] | None = None
 
 
 class ChatCreateRequest(BaseModel):
@@ -605,7 +611,15 @@ def _thread_payload(store: AppStore, chat_id: int) -> ChatThreadRead:
         ),
         messages=[_chat_message_read(message, runs.get(message.id)) for message in messages],
         stream_after=_stream_cursor(store, chat_id, active),
+        waiting=_written_ahead(chat_id),
     )
+
+
+def _written_ahead(chat_id: int) -> dict[str, object] | None:
+    from app.api.routes.waiting import _shown
+
+    shown = _shown(chat_id)
+    return shown.model_dump() if shown.messages else None
 
 
 _ACTIVE_AGENT_STATUSES = frozenset({"queued", "running", "waiting_approval"})
@@ -647,6 +661,7 @@ def _agent_runs_by_anchor(chat_id: int) -> dict[int, dict[str, object]]:
             "pending_approval": detail["pending_approval"],
             "grants": detail["grants"],
             "delivery": detail["delivery"],
+            "said": agent_store.said_during(str(row["id"])),
         }
     return runs
 
@@ -1599,8 +1614,11 @@ def _admit_or_queue(
     return True
 
 
-def _pump_turn_queue(profile: dict) -> None:
+def _pump_turn_queue(profile: dict, *, patient: bool = True) -> None:
     """Start as many waiting turns as there are free slots, oldest first.
+
+    The messages written ahead in a chat come first: one that may go out now becomes a turn
+    here, and takes its place like any other (``routes.waiting``).
 
     Oldest first because it is the only order a user can predict, and the
     composer told them the turn was accepted the moment it was written.
@@ -1615,6 +1633,9 @@ def _pump_turn_queue(profile: dict) -> None:
     # every one of those calls has nothing to do. Asking the queue before taking
     # the lock or counting slots keeps the whole spawn path out of the common
     # case, where it would only be a side effect nobody asked for.
+    from app.api.routes import waiting as waiting_routes
+
+    waiting_routes.send_waiting(profile, patient=patient)
     if not chat_events.queued_generations(1) and not chat_events.queued_agent_sessions(1):
         return
     with _ADMISSION_LOCK:
@@ -1698,11 +1719,26 @@ def _refuse_if_busy(store: AppStore, chat_id: int) -> None:
     for a stale tab, a retry, or the CLI.
     """
 
-    if _active_turn_in_chat(store, chat_id):
+    if (_slot_profile(), chat_id) in _STARTING or _active_turn_in_chat(store, chat_id):
         raise HTTPException(
             status_code=409,
             detail="This chat is already working on a reply. Wait for it to finish or stop it.",
         )
+
+
+@contextlib.contextmanager
+def _only_one_starting(store: AppStore, chat_id: int):
+    """This chat is free, and is taken until the turn that is being started stands."""
+
+    key = (_slot_profile(), chat_id)
+    with _ADMISSION_LOCK:
+        _refuse_if_busy(store, chat_id)
+        _STARTING.add(key)
+    try:
+        yield
+    finally:
+        with _ADMISSION_LOCK:
+            _STARTING.discard(key)
 
 
 def _start_chat_generation(
@@ -1843,7 +1879,7 @@ def get_sidebar(request: Request, store: StoreDependency) -> SidebarRead:
     profile = session_for(request)
     if profile is not None:
         try:
-            _pump_turn_queue(profile)
+            _pump_turn_queue(profile, patient=False)
         except Exception:
             _GENERATION_LOG.exception("Draining the turn queue failed from the sidebar")
     running = _active_agent_status_by_chat()
@@ -2524,11 +2560,7 @@ def _start_agent_turn(
     """
 
     from app.services.agent_core import store as agent_store
-    from app.services.agent_core.service import (
-        MAX_OBJECTIVE,
-        AgentCoreService,
-        AgentCoreValidationError,
-    )
+    from app.services.agent_core.service import MAX_OBJECTIVE
 
     cleaned_prompt = payload.prompt.strip()
     if len(cleaned_prompt) > MAX_OBJECTIVE:
@@ -2546,8 +2578,18 @@ def _start_agent_turn(
     # Before anything is written, for the same reason the retry check above is:
     # a refused turn that had already added the user row and the anchor would
     # leave the transcript holding half a turn that never runs.
-    _refuse_if_busy(store, chat.id)
-    _refuse_unusable_executor(chat, payload)
+    with _only_one_starting(store, chat.id):
+        _refuse_unusable_executor(chat, payload)
+        return _write_agent_turn(store, chat, payload, cleaned_prompt, apps=apps)
+
+
+def _write_agent_turn(
+    store: AppStore, chat: Chat, payload: ChatSendRequest, cleaned_prompt: str, *, apps: bool
+) -> ChatGenerationStartResponse:
+    """The rows of an agent's turn, and its start or its place in the queue."""
+
+    from app.services.agent_core import store as agent_store
+    from app.services.agent_core.service import AgentCoreService, AgentCoreValidationError
 
     _apply_agent_settings(store, chat, payload)
     asked = store.add_chat_message(
@@ -2820,7 +2862,7 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
                         # that no longer exists.
                         yield json.dumps({"type": "idle", "seq": cursor}) + "\n"
                         return
-                    _pump_turn_queue(profile)
+                    _pump_turn_queue(profile, patient=False)
                 # Wakes as soon as this process writes an event; the interval
                 # remains the most it waits, for writers elsewhere.
                 chat_events.wait_for_events(seen, CHAT_STREAM_POLL_INTERVAL)

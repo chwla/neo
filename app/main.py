@@ -67,6 +67,7 @@ from app.api.routes.symbols import router as symbols_router
 from app.api.routes.tasks import router as tasks_router
 from app.api.routes.test_runner import router as test_runner_router
 from app.api.routes.voice import router as voice_router
+from app.api.routes.waiting import router as waiting_router
 from app.api.routes.web import router as web_router
 from app.api.routes.web_search import router as web_search_router
 from app.api.routes.workflows import router as workflows_router
@@ -522,6 +523,7 @@ def create_app() -> FastAPI:
     app.include_router(evaluation_router, prefix="/api")
     app.include_router(external_agents_router, prefix="/api")
     app.include_router(chat_router, prefix="/api")
+    app.include_router(waiting_router, prefix="/api")
     app.include_router(memory_health_router, prefix="/api")
     app.include_router(memory_router, prefix="/api")
     app.include_router(memory_retrieval_router, prefix="/api")

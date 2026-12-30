@@ -20,6 +20,7 @@ from typing import Any
 
 from app.core.config import get_settings
 from app.db.numbers import next_number
+from app.services.agent_core import events
 from app.services.agent_core.types import EXTERNAL_EXECUTORS
 from app.services.disclosure.labels import Label, join, to_json
 
@@ -692,6 +693,25 @@ def append_event(session_id: str, event_type: str, payload: dict | None = None) 
             agent_session_id=session_id,
         )
     return seq
+
+
+def said_during(session_id: str) -> list[dict]:
+    """What the person added while the run was working, in the order it was read."""
+
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT payload_json, created_at FROM workspace_agent_events"
+            " WHERE session_id = ? AND event_type = ? ORDER BY rowid",
+            (session_id, events.SAID),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        {"content": _loads(row["payload_json"], {}).get("content") or "",
+         "created_at": row["created_at"]}
+        for row in rows
+    ]
 
 
 def active_status_by_chat() -> dict[int, str]:

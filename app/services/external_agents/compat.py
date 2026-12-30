@@ -16,9 +16,8 @@ chain, the adapter, the policy, the OS version. Metadata like size and timestamp
 *not* identity, so the record stores content hashes and
 ``executables.Package.matches_source`` is what answers "has the install changed".
 
-Cursor and Antigravity have no record and cannot get one here, because neither
-binary exists on this machine. They are refused with that as the reason, rather than
-being offered and failing later in a way that looks like a bug.
+An engine without a record is refused with that as the reason, rather than being
+offered and failing later in a way that looks like a bug.
 """
 
 from __future__ import annotations

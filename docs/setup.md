@@ -471,12 +471,13 @@ unavailable and nothing else changes.
 
 ### External coding CLIs
 
-Claude Code, Codex and similar CLIs can do Agent Mode tasks on your own plan. Install the
+Claude Code, Codex, Antigravity and similar CLIs can do Agent Mode tasks on your own plan. Install the
 program, switch on **Allow external engines** in **Settings > Coding engines**, and connect it
 there: Neo opens the program's own sign-in and checks that it works. Set `NEO_CLAUDE_CODE_BIN` /
 `NEO_CODEX_BIN` if Neo does not find it. Claude Code and Codex use their own sandbox; this has
-been run on macOS, and is a preview on Linux and Windows. Every other CLI needs a validated
-macOS install.
+been run on macOS, and is a preview on Linux and Windows. Antigravity works on macOS: it reads
+and edits the project and runs no commands, so it cannot run your tests. Every other CLI needs
+a validated macOS install.
 
 ### Using the apps on your computer
 

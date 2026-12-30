@@ -138,6 +138,11 @@ The core screen, mostly in `App.jsx` (`ChatMessage`, composer) with logic split 
 | `AgentTurn.jsx` | Renders an agent run inside the thread: steps, tool calls, approvals, todo, executor labels. |
 | `MessageActionsMenu.jsx`, `ContextWindowIndicator.jsx`, `BackgroundTurnToast.jsx` | Per-message actions, context-usage ring, notification when a background turn finishes. |
 
+While a chat is busy the composer keeps working: what is sent then is written ahead
+(`WaitingMessages.jsx`, `/chats/{id}/waiting`). The list belongs to the server and answers every
+change with all of it. `chatStream.js` holds back the events of the turn that follows until the
+ended one is in the transcript, so an answer never disappears for a moment.
+
 Flow of one turn: composer -> `sendGuard.begin` -> `api` starts a generation -> the event stream
 reducer shows progressive text/thinking -> on a terminal event (`run.completed`, `run.failed`,
 `run.cancelled`) the transcript is reloaded from message rows and the live state returns to idle.

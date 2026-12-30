@@ -1258,6 +1258,7 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
         from app.services.skills.store import initialize_skill_tables
         from app.services.tasks.store import initialize_task_tables
         from app.services.test_runner.store import initialize_test_runner_tables
+        from app.services.waiting import initialize_waiting_tables
         from app.services.web_search import initialize_web_search_tables
         from app.services.workflows.store import initialize_workflow_tables
         from app.services.workspace_orchestration import initialize_workspace_orchestration_tables
@@ -1288,6 +1289,7 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
             initialize_workspace_file_tables,
             initialize_gallery_tables,
             initialize_chat_preference_tables,
+            initialize_waiting_tables,
             initialize_keybinding_tables,
             initialize_appearance_tables,
             initialize_sidebar_nav_tables,

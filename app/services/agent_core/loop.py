@@ -29,6 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from app.services import chat_events, waiting
 from app.services.agent_core import events, journal, permissions, store
 from app.services.agent_core.approvals import arguments_hash
 from app.services.agent_core.completion import CompletionAdjudicator, evidence_verdict
@@ -311,7 +312,9 @@ class AgentLoop:
             session = self._session(session_id)
             if self._cancelled(session_id):
                 return session
-            finished = self._finish_file_task(session) or self._finish_plain_request(session)
+            finished = None if self._listen(session) else (
+                self._finish_file_task(session) or self._finish_plain_request(session)
+            )
             if finished is not None:
                 return finished
 
@@ -387,6 +390,8 @@ class AgentLoop:
                     )
                     self._emit(session_id, events.STATUS, {"content": "Continuing a cut-off reply"})
                     continue
+                if self._listen(session):
+                    continue  # said while the last answer was being written
                 verdict = self._adjudicate(session_id)
                 if verdict is None:
                     continue
@@ -396,6 +401,24 @@ class AgentLoop:
                 self._run_calls(session_id, turn.tool_calls)
             except Suspended:
                 return self._session(session_id)
+
+    def _listen(self, session: AgentSession) -> bool:
+        """Read what the person added while the run was working. Whether there was anything."""
+
+        added = waiting.meant_for(session.id)
+        if not added:
+            return False
+        known = {row["id"] for row in store.list_messages(session.id)}
+        for one in added:
+            if one.id not in known:
+                store.append_message(session.id, {
+                    "id": one.id, "role": "user", "content": one.prompt,
+                    "source_label": public(f"user_input:{session.id}"),
+                })
+                self._emit(session.id, events.SAID, {"content": one.prompt})
+            waiting.remove(one.id)
+        chat_events.append(added[0].chat_id, events.WAITING_CHANGED, {"sent": False})
+        return True
 
     def _budget_breach(self, session: AgentSession, deadline: float) -> str | None:
         budgets = session.budgets

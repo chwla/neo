@@ -537,7 +537,7 @@ a { color: inherit; }
 html { --neo-press: opacity(.75); }
 @media (prefers-contrast: more), (forced-colors: active) { html { --neo-press: none; } }
 :is(
-  .account-identity-actions button, .agent-approval-actions button, .agent-definition-form > button,
+  .account-identity-actions button, .ahead-act, .ahead-word, .agent-approval-actions button, .agent-definition-form > button,
   .agent-definition-list > button, .agent-diff-head button, .agent-tool-head, .bg-intensity-option, .ca-link, .cal-add, .cal-cell, .cal-days button, .cal-event,
   .cal-step, .chat-attachment button, .chat-attachment-open, .chat-attachment-remove, .chat-content a,
   .chat-input-form .send-button, .chat-input-form .stop-button, .chat-item-title, .chat-mode-switch button, .cmdk-row,
@@ -1105,6 +1105,26 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .chat-input-form textarea:focus-visible { outline: none; }
 .chat-input-form textarea::placeholder { color: var(--neo-fg-9); }
 
+/* Written ahead: the next messages, on the box they were written in and above its field.
+   Only words and a line, because the box is the one solid thing over the scene. */
+.ahead { margin: -6px 0 12px -10px; border-bottom: 1px solid var(--neo-line-bright); padding-bottom: 8px; }
+.ahead-top { display: flex; min-height: 28px; align-items: center; justify-content: space-between; gap: 12px; padding-left: 10px; color: var(--neo-fg-9); font-size: 13px; }
+.ahead-lines { max-height: 186px; margin: 0; padding: 0; list-style: none; overflow-y: auto; overscroll-behavior: contain; }
+.ahead-line { display: flex; min-height: 36px; flex-wrap: wrap; align-items: center; column-gap: 12px; border-radius: 6px; padding-left: 10px; }
+.ahead-words { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--neo-fg-3); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
+.ahead-note { flex: none; color: var(--neo-fg-9); font-size: 13px; }
+.ahead-problem { flex: 1 0 100%; padding-bottom: 8px; color: var(--neo-danger-text); font-size: 13px; }
+.ahead-acts { display: flex; flex: none; align-items: center; }
+.ahead-act { display: grid; width: 32px; height: 32px; place-items: center; border: 0; border-radius: 6px; background: transparent; padding: 0; color: var(--neo-fg-9); }
+.ahead-act svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.ahead-act:hover:not(:disabled) { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+.ahead-act:disabled { opacity: .4; }
+.ahead-word { min-height: 28px; flex: none; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-6); font: 500 13px var(--neo-font-text); }
+.ahead-word.is-main { color: var(--neo-accent-bright); }
+.ahead-word:hover:not(:disabled) { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+.ahead-editing { display: flex; flex: 1; min-width: 0; align-items: flex-end; gap: 4px; padding: 6px 0; }
+.ahead-editing textarea { flex: 1; min-width: 0; resize: none; border: 0; border-radius: 6px; background: var(--neo-well); padding: 6px 10px; color: var(--neo-fg-1); font: 15px/1.5 var(--neo-font-text); }
+
 /* What the next turn will be on the left, who answers and send on the right. */
 .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-left: -8px; }
 .composer-choice-group, .composer-actions, .composer-tools { display: flex; min-width: 0; align-items: center; gap: 8px; }
@@ -1139,7 +1159,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 /* An object is lighter than a sheet, so a line drawn on one is lighter too. */
 .chat-input-shell, .agent-approval, .wf-describe, .composer-menu { --neo-control: var(--neo-fg-14); }
 /* Send: the one filled control in the box. */
-.chat-input-form .send-button { width: 36px; height: 36px; min-height: 36px; border: 0; border-radius: 6px; background: var(--neo-accent); padding: 0; color: var(--neo-on-accent); }
+.chat-input-form .send-button { display: grid; width: 36px; height: 36px; min-height: 36px; place-items: center; border: 0; border-radius: 6px; background: var(--neo-accent); padding: 0; color: var(--neo-on-accent); }
 .chat-input-form .send-button svg { width: 20px; height: 20px; }
 .chat-input-form .send-button:hover:not(:disabled) { background: var(--neo-accent-bright); color: var(--neo-on-accent); }
 /* Dictation holds that slot while the box is empty. Same square, so the first
@@ -1312,9 +1332,10 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 @media (pointer: coarse) {
   .sidebar-scroll-list { --neo-chat-row: 46px; }
   :is(.project-folder summary, .project-chat-item, .chat-item, .system-nav button, .sidebar-settings, .project-folder-new-chat, .sidebar-section-collapse,
-    .neo-button, .row-actions-menu button, .message-actions-menu button, .composer-menu-action, .agent-chip, .composer-openings button, .set-nav-item) { min-height: 44px; }
-  :is(.sidebar-collapse-button, .sidebar-rail-button, .sidebar-section-toggle, .sidebar-palette-button, .project-folder-delete, .row-actions-trigger, .message-actions-trigger, .message-copy, .composer-tool, .dialog-close, .sidebar-profile, .scene-switch button) { width: 44px; height: 44px; }
+    .neo-button, .row-actions-menu button, .message-actions-menu button, .composer-menu-action, .agent-chip, .composer-openings button, .set-nav-item, .ahead-word) { min-height: 44px; }
+  :is(.sidebar-collapse-button, .sidebar-rail-button, .sidebar-section-toggle, .sidebar-palette-button, .project-folder-delete, .row-actions-trigger, .message-actions-trigger, .message-copy, .composer-tool, .dialog-close, .sidebar-profile, .scene-switch button, .ahead-act) { width: 44px; height: 44px; }
   .chat-input-form .send-button { width: 44px; height: 44px; }
+  .ahead-act.is-first { display: none; }
   .chat-mode-switch button { height: 40px; }
   .row-actions-trigger, .project-folder-delete { opacity: 1; }
   .sidebar-search input { min-height: 44px; }

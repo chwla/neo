@@ -47,7 +47,31 @@ _STOPS: dict[str, streaming.StopScope] = {}
 #: Answers that came while the worker that asked was still putting its things away. It is
 #: started again with them as soon as it has.
 _ANSWERED: dict[str, Callable[[], None]] = {}
+#: Runs that are over and whose thread is telling the others so. They hold no turn slot, but
+#: that reads the profile's database, so profile deletion waits for them too.
+_TELLING: set[str] = set()
+_when_done: Callable[[], None] | None = None
 _LOCK = threading.Lock()
+
+
+def when_done(tell: Callable[[], None]) -> None:
+    """Called, in the run's profile, each time a run has let go of its chat and its slot.
+
+    Whoever waits is started by it, whether or not a window is open to ask.
+    """
+
+    global _when_done
+    _when_done = tell
+
+
+def _tell(session_id: str) -> None:
+    if _when_done is None:
+        return
+    try:
+        _when_done()
+    except Exception:
+        # Never what a finished run fails with: an open window looks again within seconds.
+        _LOG.exception("agent_after_run_failed session=%s", session_id)
 
 
 def _profile_key() -> str:
@@ -178,7 +202,14 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
             # Even when the release cannot be written -- a run that outlived its
             # deleted profile has no database left -- or the id would hold one of
             # the process's turn slots until restart.
-            _let_go(session_id)
+            with _LOCK:
+                _TELLING.add(session_id)
+            try:
+                _let_go(session_id)
+                _tell(session_id)
+            finally:
+                with _LOCK:
+                    _TELLING.discard(session_id)
 
 
 def start(session_id: str, *, approval_id: str | None = None, loop_factory=None) -> None:
@@ -222,7 +253,7 @@ def active_ids() -> set[str]:
     """
 
     with _LOCK:
-        return set(_ACTIVE)
+        return set(_ACTIVE) | _TELLING
 
 
 def slot_holders() -> set[str]:

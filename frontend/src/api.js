@@ -263,6 +263,27 @@ export function goalQuery(goals) {
     .join("&");
 }
 
+/** What a message carries, whether it is sent now or written ahead. */
+function messageBody(prompt, llmId, clientRequestId, context) {
+  return {
+    prompt,
+    llm_id: llmId,
+    client_request_id: clientRequestId,
+    timezone: context.timezone || null,
+    locale: context.locale || null,
+    memory_enabled: context.memoryEnabled ?? true,
+    memory_incognito: context.memoryIncognito ?? false,
+    mode: context.mode || "chat",
+    repo_id: context.repoId ?? null,
+    agent_mode: context.agentMode ?? null,
+    agent_definition_id: context.agentDefinitionId ?? null,
+    executor: context.executor ?? null,
+    handoff: context.handoff ?? null,
+    effort: context.effort ?? null,
+    image_ids: context.imageIds ?? [],
+  };
+}
+
 export const api = {
   accountProfiles: () => request("/account-profiles"),
   currentAccountProfile: () => request("/account-profiles/session/current"),
@@ -746,23 +767,7 @@ export const api = {
   ) =>
     request(`/chats/${chatId}/generations`, {
       method: "POST",
-      body: JSON.stringify({
-        prompt,
-        llm_id: llmId,
-        client_request_id: clientRequestId,
-        timezone: context.timezone || null,
-        locale: context.locale || null,
-        memory_enabled: context.memoryEnabled ?? true,
-        memory_incognito: context.memoryIncognito ?? false,
-        mode: context.mode || "chat",
-        repo_id: context.repoId ?? null,
-        agent_mode: context.agentMode ?? null,
-        agent_definition_id: context.agentDefinitionId ?? null,
-        executor: context.executor ?? null,
-        handoff: context.handoff ?? null,
-        effort: context.effort ?? null,
-        image_ids: context.imageIds ?? [],
-      }),
+      body: JSON.stringify(messageBody(prompt, llmId, clientRequestId, context)),
     }),
   updateChat: (chatId, changes) =>
     request(`/chats/${chatId}`, { method: "PATCH", body: JSON.stringify(changes) }),
@@ -778,6 +783,21 @@ export const api = {
       onEvent,
       signal,
     ),
+  // Messages written ahead while a chat is still working (WaitingMessages.jsx). Every one of
+  // these answers with the whole list as it is now.
+  waitingMessages: (chatId) => request(`/chats/${chatId}/waiting`),
+  addWaiting: (chatId, prompt, llmId, key, context = {}) =>
+    request(`/chats/${chatId}/waiting`, {
+      method: "POST",
+      body: JSON.stringify(messageBody(prompt, llmId, key, context)),
+    }),
+  changeWaiting: (chatId, id, prompt) =>
+    request(`/chats/${chatId}/waiting/${id}`, { method: "PATCH", body: JSON.stringify({ prompt }) }),
+  removeWaiting: (chatId, id) => request(`/chats/${chatId}/waiting/${id}`, { method: "DELETE" }),
+  orderWaiting: (chatId, ids) =>
+    request(`/chats/${chatId}/waiting/order`, { method: "POST", body: JSON.stringify({ ids }) }),
+  waitingNow: (chatId, id) => request(`/chats/${chatId}/waiting/${id}/now`, { method: "POST" }),
+  waitingGo: (chatId) => request(`/chats/${chatId}/waiting/go`, { method: "POST" }),
   activeChatGeneration: (chatId) => request(`/chats/${chatId}/generations/active`),
   cancelChatGeneration: (chatId, generationId) =>
     request(`/chats/${chatId}/generations/${generationId}/cancel`, { method: "POST" }),

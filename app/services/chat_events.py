@@ -581,23 +581,17 @@ def has_active_turn(chat_id: int) -> bool:
 
     conn = _connect()
     try:
-        generation = conn.execute(
+        for unfinished in (
             "SELECT 1 FROM chat_generations WHERE chat_id = ?"
             " AND status IN ('queued', 'running') LIMIT 1",
-            (int(chat_id),),
-        ).fetchone()
-        if generation:
-            return True
-    except sqlite3.OperationalError:
-        pass
-    try:
-        session = conn.execute(
             "SELECT 1 FROM workspace_agent_sessions WHERE chat_id = ?"
             " AND status IN ('queued', 'running', 'waiting_approval') LIMIT 1",
-            (int(chat_id),),
-        ).fetchone()
-        return bool(session)
-    except sqlite3.OperationalError:
+        ):
+            try:
+                if conn.execute(unfinished, (int(chat_id),)).fetchone():
+                    return True
+            except sqlite3.OperationalError:
+                continue  # a profile that never had one of the two
         return False
     finally:
         conn.close()

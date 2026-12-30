@@ -5,7 +5,7 @@ the plans that can do it and at how much of each is left:
 
 * a plan already at work in this chat keeps it while it has room, because it knows the
   conversation and starting again somewhere else costs allowance;
-* otherwise the plan with the most left takes it;
+* otherwise the plan with the most left takes it, one that can run commands first;
 * a plan that is used up or signed out is passed over, and when that happens in the
   middle of a task the next one carries on from the work already in the folder;
 * when none is left, Neo does it with its own model.
@@ -25,7 +25,14 @@ from dataclasses import dataclass
 from app.services.agent_core import events, store
 from app.services.agent_core.tools import computer
 from app.services.agent_core.workspace import repo_root
-from app.services.external_agents import compat, detect, service, snapshot, usage
+from app.services.external_agents import (
+    compat,
+    detect,
+    own_sandbox,
+    service,
+    snapshot,
+    usage,
+)
 from app.services.external_agents.preflight import _is_guest_session
 from app.services.external_agents.types import ExternalAgentError, RunOutcome
 
@@ -83,7 +90,13 @@ def _left(executor: str) -> float | None:
     windows = usage.snapshot(executor).get("windows") or []
     if not windows:
         return None
-    return max(0.0, 100.0 - max(float(window["used_percent"]) for window in windows))
+    # A plan may count groups of models apart, each with limits of its own. It has room as
+    # long as one of them has.
+    groups: dict[str | None, float] = {}
+    for window in windows:
+        group = window.get("group")
+        groups[group] = max(groups.get(group, 0.0), float(window["used_percent"]))
+    return max(0.0, 100.0 - min(groups.values()))
 
 
 def _able(executor: str, mode: str) -> bool:
@@ -112,7 +125,9 @@ def choices(*, mode: str, current: str | None = None) -> list[Choice]:
             continue
         known = UNKNOWN_PERCENT if left is None else left
         staying = executor == current and known >= ROOM_PERCENT
-        score = known + (1000 if staying else 0)
+        # One that cannot run anything comes after those that can, as long as they have room.
+        able = mode == "plan" or own_sandbox.runs_commands(executor)
+        score = known + (1000 if staying else 0) + (500 if able and known >= ROOM_PERCENT else 0)
         choice = Choice(executor, spec.name, _why(spec.name, left, staying), left)
         ranked.append((-score, position, choice))
     return [choice for _, _, choice in sorted(ranked, key=lambda item: item[:2])]

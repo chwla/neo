@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -145,9 +146,8 @@ ANTIGRAVITY = ExecutorSpec(
     capabilities=ExecutorCapabilities(
         # `--conversation <id>`, and `--continue` for the most recent.
         resume=True,
-        # `--sandbox` restricts the terminal, not the repository, so it is not
-        # the repository protection Neo's plan mode promises.
-        plan_mode=False,
+        # `--mode plan`, and behind it a barrier of Neo's that makes the project read-only.
+        plan_mode=True,
         tool_denylist=False,
         # Headless soft-denies a tool it cannot get approval for; it does not
         # hand the decision back to Neo.
@@ -341,27 +341,20 @@ def _cursor_auth(
 def _antigravity_auth(
     binary: str, executor_spec: ExecutorSpec
 ) -> tuple[str | None, str | None, dict[str, str | None]]:
-    """(auth, reason, account). Antigravity documents no auth-status command.
+    """(auth, reason, account). ``agy login --status`` prints prose: "Signed in as ADDRESS
+    (Google OAuth)." and a zero exit, or a non-zero one."""
 
-    Nothing in ``agy`` prints login state non-interactively, so the probe is
-    indirect: ``agy models`` needs an authenticated account, and a headless run
-    that needs a prompt is documented to exit with an actionable error. A
-    non-zero exit is therefore read as signed out, and a clean one as signed in
-    without claiming to know how.
-
-    That is weaker evidence than the other three probes have, and it is the least
-    verified thing in this file -- it must be checked against a real install
-    before it is trusted, because a false "signed in" turns into a failed run
-    several minutes later with a worse error than the one given here.
-    """
-
-    result = _run([binary, "models"], executor_spec)
+    result = _run([binary, "login", "--status"], executor_spec)
     if result is None:
-        return None, "could not run `agy models`", dict(_NO_ACCOUNT)
-    text = f"{result.stdout} {result.stderr}".strip().lower()
-    if result.returncode != 0 or "sign in" in text or "not authenticated" in text:
-        return None, "not signed in -- run `agy` once and sign in", dict(_NO_ACCOUNT)
-    return "unknown", None, dict(_NO_ACCOUNT)
+        return None, "could not run `agy login --status`", dict(_NO_ACCOUNT)
+    said = re.search(r"signed in as (\S+@\S+)(?: \(([^)]+)\))?", result.stdout, re.I)
+    if result.returncode != 0:
+        return None, "not signed in -- run `agy login`", dict(_NO_ACCOUNT)
+    if said is None:
+        return "unknown", None, dict(_NO_ACCOUNT)
+    address, method = said.groups()
+    kind = "subscription" if "oauth" in (method or "").lower() else "unknown"
+    return kind, None, {**_NO_ACCOUNT, "email": address.rstrip("."), "auth_method": method}
 
 
 _AUTH_PROBES = {
