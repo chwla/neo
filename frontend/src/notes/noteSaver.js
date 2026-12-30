@@ -238,6 +238,7 @@ export function createNoteSaver({
           retryLater(s);
         } else {
           s.blocked = kind;
+          s.blockedDetail = error?.detail ?? null;
           setStatus(s, kind, { error, detail: error?.detail });
         }
       } finally {
@@ -274,6 +275,7 @@ export function createNoteSaver({
         localChain: Promise.resolve(),
         inFlight: null,
         blocked: null,
+        blockedDetail: null,
         retries: 0,
         status: "clean",
         firstDirtyAt: null,
@@ -287,6 +289,18 @@ export function createNoteSaver({
 
     isTracked(key) {
       return notes.has(key);
+    },
+
+    /** What a note of the server is followed as here: one made in this tab keeps its draft's key. */
+    keyOf(serverId) {
+      for (const s of notes.values()) if (s.serverId === serverId) return s.key;
+      return serverId;
+    },
+
+    /** Why this note's queue waits for the person, or null. */
+    blocked(key) {
+      const s = notes.get(key);
+      return s?.blocked ? { kind: s.blocked, detail: s.blockedDetail } : null;
     },
 
     /** The content changed. `take` builds a snapshot of the current content on demand. */
@@ -407,6 +421,7 @@ export function createNoteSaver({
       s.revision = note.revision;
       s.serverId = note.id;
       s.blocked = null;
+      s.blockedDetail = null;
       s.retries = 0;
       if (s.editVersion > s.ackedVersion) scheduleSave(s, 0);
       else setStatus(s, "clean");

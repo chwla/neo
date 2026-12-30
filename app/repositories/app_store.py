@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, bindparam, exists, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -12,6 +12,7 @@ from app.models.enums import ProjectStatus
 from app.models.project import Project
 from app.services.disclosure.labels import Label, to_json
 from app.services.memory import copies
+from app.services.workflows.types import CHAT_DELETED
 
 #: Everything ``ChatUpdateRequest`` can change on a chat that has no messages
 #: yet, minus ``pinned`` and ``archived`` -- a chat carrying either is never
@@ -498,8 +499,31 @@ class AppStore:
     def delete_chat(self, chat_id: int) -> None:
         chat = self.get_chat(chat_id)
         if chat is not None:
+            self._end_workflow_runs([chat_id])
             self.db.delete(chat)
             self.db.flush()
+
+    def _end_workflow_runs(self, chat_ids: list[int]) -> None:
+        """Stop the workflow runs that go on in these chats, and take the chats out of all runs.
+
+        A paused run would go on in a new and empty chat, as if the steps before had found
+        nothing.
+        """
+
+        made = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workflow_runs'"
+        if not chat_ids or not self.db.scalar(text(made)):
+            return
+        self.db.execute(
+            text(
+                "UPDATE workflow_runs SET chat_id = NULL,"
+                " completed_at = COALESCE(completed_at, :now),"
+                " message = CASE WHEN status IN ('running', 'waiting')"
+                " OR status = 'stopped' AND step > 0 THEN :why ELSE message END,"
+                " status = CASE WHEN status IN ('running', 'waiting') THEN 'stopped'"
+                " ELSE status END WHERE chat_id IN :chats"
+            ).bindparams(bindparam("chats", expanding=True)),
+            {"why": CHAT_DELETED, "now": datetime.now(UTC).isoformat(), "chats": chat_ids},
+        )
 
     def create_project(
         self, name: str, description: str | None = None, priority: int = 5
@@ -528,6 +552,7 @@ class AppStore:
         project = self.get_project(project_id)
         if project is None:
             return
+        self._end_workflow_runs([chat.id for chat in project.chats])
         for chat in list(project.chats):
             self.db.delete(chat)
         self.db.delete(project)

@@ -76,7 +76,8 @@ function readSidebarPreference() {
  */
 export default function Notes({ profile, initialNoteId = null, onOpenTask, onOpenFile }) {
   const profileId = profile?.id ?? "local";
-  const controller = useMemo(() => notesController(profileId), [profileId]);
+  const guest = Boolean(profile?.is_guest);
+  const controller = useMemo(() => notesController(profileId, { guest }), [profileId, guest]);
   const view = useNotes(controller, (state) => state.view);
   const list = useNotes(controller, (state) => state.list);
   const items = useNotes(controller, (state) => state.items);

@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dateutil.rrule import DAILY, MONTHLY, WEEKLY, rrule
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import app.services.calendar.store as store
 from app.services.calendar.intent import (
@@ -38,7 +40,8 @@ if TYPE_CHECKING:
 MAX_RANGE_DAYS = 366
 MAX_REMINDER_OFFSETS = 10
 MAX_REMINDER_MINUTES = 43_200  # 30 days
-REMINDER_LOOKAHEAD_MINUTES = 24 * 60
+#: How long after an event began a reminder that was missed is still worth showing.
+REMINDER_CATCH_UP = timedelta(hours=1)
 
 _FREQ = {"daily": DAILY, "weekly": WEEKLY, "monthly": MONTHLY}
 _MUTATION_LOG = logging.getLogger("neo.calendar.mutation")
@@ -126,22 +129,45 @@ def _event_row_to_model(row: dict) -> CalendarEvent:
     )
 
 
+def _zone_of(event: CalendarEvent, start: datetime) -> tzinfo | None:
+    """Where the event's clock times are meant: nine o'clock stays nine when the clocks change.
+
+    "UTC" beside another offset is an event whose zone was never written down."""
+    try:
+        zone = ZoneInfo(event.timezone)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return start.tzinfo
+    unknown = zone.key in {"UTC", "Etc/UTC"} and start.utcoffset()
+    return start.tzinfo if unknown else zone
+
+
+def _begins(event: CalendarEvent) -> datetime:
+    start = _parse_dt(event.start_at, label="start_at")
+    return start.astimezone(_zone_of(event, start))
+
+
+def _last_moment(until: str | None, zone: tzinfo | None) -> datetime | None:
+    """The end of a series: a day named without a time belongs to it as a whole."""
+    try:
+        moment = datetime.fromisoformat(until or "")
+    except ValueError:
+        return None
+    if moment.time() == time():
+        moment = datetime.combine(moment.date(), time.max, tzinfo=moment.tzinfo)
+    return moment.astimezone(zone) if moment.tzinfo else moment.replace(tzinfo=zone)
+
+
 def _rrule_for(rule: RecurrenceRule, dtstart: datetime) -> rrule:
     kwargs: dict[str, Any] = {"dtstart": dtstart, "interval": rule.interval}
     if rule.by_weekday:
         from dateutil.rrule import weekday as _weekday
 
         kwargs["byweekday"] = [_weekday(day) for day in rule.by_weekday]
-    if rule.until:
-        kwargs["until"] = _parse_dt(rule.until, label="Recurrence end date").astimezone(
-            dtstart.tzinfo
-        )
+    # Without either it has no end: every caller asks for a bounded stretch of it.
+    if last := _last_moment(rule.until, dtstart.tzinfo):
+        kwargs["until"] = last
     elif rule.count:
         kwargs["count"] = rule.count
-    else:
-        # An open-ended series still needs a hard stop so expansion over a
-        # bounded query window can never run away.
-        kwargs["count"] = 730
     return rrule(_FREQ[rule.freq], **kwargs)
 
 
@@ -167,8 +193,13 @@ def _expand_occurrences(
         ]
 
     occurrences: list[CalendarEventOccurrence] = []
-    series = _rrule_for(event.recurrence, start_dt)
-    for occurrence_start in series.between(range_start, range_end, inc=True):
+    series = _rrule_for(event.recurrence, _begins(event))
+    skipped = set(event.recurrence.skip or ())
+    # One that began before the range may still be going on in it.
+    earliest = range_start - max(duration or timedelta(), timedelta())
+    for occurrence_start in series.between(earliest, range_end, inc=True):
+        if occurrence_start.date().isoformat() in skipped:
+            continue
         occurrence_end = occurrence_start + duration if duration is not None else None
         occurrences.append(
             CalendarEventOccurrence(
@@ -196,12 +227,16 @@ class MutationValidationResult(BaseModel):
 
 class CalendarService:
     def create_event(self, payload: CalendarEventCreate) -> CalendarEvent:
-        now = store.now_iso()
         start_dt = _parse_dt(payload.start_at, label="start_at")
         end_dt = _parse_dt(payload.end_at, label="end_at") if payload.end_at else None
         if end_dt is not None and end_dt < start_dt:
             raise CalendarValidationError("end_at cannot be before start_at.")
-        row = {
+        return _event_row_to_model(store.insert_event(self._row(payload)))
+
+    @staticmethod
+    def _row(payload: CalendarEventCreate) -> dict[str, Any]:
+        now = store.now_iso()
+        return {
             "id": str(uuid.uuid4()),
             "title": _clean_title(payload.title),
             "description": _clean_text(
@@ -221,7 +256,6 @@ class CalendarService:
             "created_at": now,
             "updated_at": now,
         }
-        return _event_row_to_model(store.insert_event(row))
 
     def get_event(self, event_id: str) -> CalendarEvent | None:
         row = store.get_event(event_id)
@@ -232,6 +266,8 @@ class CalendarService:
         if existing is None:
             return None
         updates: dict = {}
+        # Of what may be empty, "no longer any" and "not mentioned" are different things.
+        given = payload.model_fields_set
         if payload.title is not None:
             updates["title"] = _clean_title(payload.title)
         if payload.description is not None:
@@ -245,14 +281,24 @@ class CalendarService:
         if payload.start_at is not None:
             _parse_dt(payload.start_at, label="start_at")
             updates["start_at"] = payload.start_at
-        if payload.end_at is not None:
-            _parse_dt(payload.end_at, label="end_at")
-            updates["end_at"] = payload.end_at
+        if "end_at" in given:
+            updates["end_at"] = payload.end_at or None
+        elif payload.start_at is not None and existing["end_at"]:
+            # Moved, which makes it neither longer nor shorter.
+            length = _parse_dt(existing["end_at"], label="end_at") - _parse_dt(
+                existing["start_at"], label="start_at"
+            )
+            moved = _parse_dt(payload.start_at, label="start_at") + length
+            updates["end_at"] = moved.isoformat()
+        if updates.get("end_at") and _parse_dt(updates["end_at"], label="end_at") < _parse_dt(
+            updates.get("start_at") or existing["start_at"], label="start_at"
+        ):
+            raise CalendarValidationError("end_at cannot be before start_at.")
         if payload.all_day is not None:
             updates["all_day"] = payload.all_day
         if payload.timezone is not None:
             updates["timezone"] = payload.timezone
-        if payload.recurrence is not None:
+        if "recurrence" in given:
             updates["recurrence_json"] = _recurrence_to_json(payload.recurrence)
         if payload.reminder_minutes_before is not None:
             updates["reminder_minutes_before_json"] = json.dumps(
@@ -266,6 +312,149 @@ class CalendarService:
     def delete_event(self, event_id: str) -> bool:
         return store.update_event(event_id, {"deleted": True}) is not None
 
+    # -- one date of a repeating event ---------------------------------------------------------
+
+    def date_meant(
+        self, event: CalendarEvent, day: str | None, now: datetime
+    ) -> CalendarEventOccurrence | None:
+        """The date of a repeating event that is spoken of: the named one, else the next.
+        ``None`` when there is none to come."""
+
+        if event.recurrence is None:
+            return None
+        first = _begins(event)
+        today = datetime.combine(now.astimezone(first.tzinfo).date(), time(), tzinfo=first.tzinfo)
+        if day and (named := self._on(event, day)):
+            return named
+        for begins in _rrule_for(event.recurrence, first).xafter(today, inc=True):
+            if found := self._on(event, begins.date().isoformat()):
+                return found
+        return None
+
+    def _on(
+        self, event: CalendarEvent, day: str, zone: tzinfo | None = None
+    ) -> CalendarEventOccurrence | None:
+        """What a repeating event has on a day, as counted where it takes place or in ``zone``."""
+
+        if event.recurrence is None:
+            return None
+        if zone is None or event.all_day:
+            zone = _begins(event).tzinfo
+        try:
+            morning = datetime.combine(date.fromisoformat(day), time(), tzinfo=zone)
+        except ValueError:
+            return None
+        found = _expand_occurrences(event, morning, morning + timedelta(days=1))
+        begins = (_parse_dt(one.occurrence_start, label="start_at") for one in found)
+        return next(
+            (one for one, at in zip(found, begins, strict=True)
+             if at.astimezone(zone).date().isoformat() == day), None,
+        )  # fmt: skip
+
+    def date_named(
+        self, event: CalendarEvent, day: str, now: datetime
+    ) -> CalendarEventOccurrence | None:
+        """What a repeating event has on a day the person named, which is a day where they are."""
+
+        return self._on(event, day, now.tzinfo)
+
+    @staticmethod
+    def _without(rule: RecurrenceRule, day: str) -> str | None:
+        skip = sorted({*(rule.skip or ()), day})
+        return _recurrence_to_json(rule.model_copy(update={"skip": skip}))
+
+    def skip_date(self, event_id: str, day: str) -> bool:
+        """Take one date out of a repeating event. The others stay."""
+
+        event = self.get_event(event_id)
+        if event is None or self._on(event, day) is None:
+            return False
+        rule = self._without(event.recurrence, day)
+        return store.update_event(event_id, {"recurrence_json": rule}) is not None
+
+    def change_date(
+        self,
+        event_id: str,
+        day: str,
+        payload: CalendarEventUpdate,
+        *,
+        created_via: dict[str, Any] | None = None,
+    ) -> CalendarEvent | None:
+        """Change one date of a repeating event: it becomes an event of its own."""
+
+        event = self.get_event(event_id)
+        one = self._on(event, day) if event is not None else None
+        if one is None:
+            return None
+        own = {
+            **event.model_dump(exclude={"id", "deleted", "created_at", "updated_at"}),
+            "start_at": one.occurrence_start,
+            "end_at": one.occurrence_end,
+            **payload.model_dump(exclude_none=True),
+            "recurrence": None,
+            "created_via": created_via,
+        }
+        if "end_at" in payload.model_fields_set:
+            own["end_at"] = payload.end_at or None
+        elif payload.start_at and one.occurrence_end:
+            length = datetime.fromisoformat(one.occurrence_end) - datetime.fromisoformat(
+                one.occurrence_start
+            )
+            own["end_at"] = (_parse_dt(payload.start_at, label="start_at") + length).isoformat()
+        try:
+            row = self._row(CalendarEventCreate.model_validate(own))
+        except ValidationError as exc:
+            raise CalendarValidationError(exc.errors()[0]["msg"]) from exc
+        made = store.split_event(event_id, self._without(event.recurrence, day), row)
+        return _event_row_to_model(made) if made else None
+
+    def for_every_date(
+        self, event: CalendarEvent, day: str, payload: CalendarEventUpdate
+    ) -> CalendarEventUpdate:
+        """A change described for one date of a repeating event, as the change of them all.
+
+        "Move Monday's to Tuesday at ten" names one Monday; the series still begins when it
+        began, on its Tuesday."""
+
+        one = self._on(event, day)
+        if one is None or payload.start_at is None:
+            return payload
+        wanted = _parse_dt(payload.start_at, label="start_at")
+        zone = _zone_of(event.model_copy(update={"timezone": payload.timezone or event.timezone}),
+                        wanted)  # fmt: skip
+        wanted = wanted.astimezone(zone)
+        was = datetime.fromisoformat(one.occurrence_start).astimezone(zone)
+        first = _begins(event).astimezone(zone).date()
+        rule = event.recurrence
+        days = (wanted.date() - was.date()).days
+        if payload.recurrence is not None or rule.freq == "daily" and rule.interval == 1:
+            days = 0  # the new repetition says on which days, or it is there every day already
+        weekdays = set(rule.by_weekday or ())
+        if days and weekdays:
+            weekdays = weekdays - {was.weekday()} | {wanted.weekday()}
+            first += timedelta(days=min(days, 0))
+            while first.weekday() not in weekdays:
+                first += timedelta(days=1)
+        else:
+            first += timedelta(days=days)
+        update: dict[str, Any] = {}
+        start = datetime.combine(first, wanted.time(), tzinfo=zone)
+        update["start_at"] = start.isoformat()
+        if payload.end_at:
+            length = _parse_dt(payload.end_at, label="end_at") - wanted
+            update["end_at"] = (start + length).isoformat()
+        if days:
+            moved = [
+                (date.fromisoformat(skipped) + timedelta(days=days)).isoformat()
+                if not weekdays or date.fromisoformat(skipped).weekday() == was.weekday()
+                else skipped
+                for skipped in rule.skip or ()
+            ]
+            update["recurrence"] = rule.model_copy(
+                update={"by_weekday": sorted(weekdays) or None, "skip": moved or None}
+            )
+        return payload.model_copy(update=update)
+
     def list_events(self, start: str, end: str) -> list[CalendarEventOccurrence]:
         range_start = _parse_dt(start, label="start")
         range_end = _parse_dt(end, label="end")
@@ -273,25 +462,31 @@ class CalendarService:
             raise CalendarValidationError("end must be after start.")
         if (range_end - range_start) > timedelta(days=MAX_RANGE_DAYS):
             raise CalendarValidationError(f"Range may not exceed {MAX_RANGE_DAYS} days.")
-        rows = store.list_events_starting_before(end)
+        rows = store.list_events_starting_before((range_end + timedelta(days=1)).isoformat())
         occurrences: list[CalendarEventOccurrence] = []
         for row in rows:
             event = _event_row_to_model(row)
             occurrences.extend(_expand_occurrences(event, range_start, range_end))
-        occurrences.sort(key=lambda item: item.occurrence_start)
+        occurrences.sort(key=lambda item: _parse_dt(item.occurrence_start, label="start_at"))
         return occurrences
 
     def due_reminders(self, now: datetime | None = None) -> list[PendingReminder]:
         now = now or datetime.now(UTC)
-        lookahead_end = now + timedelta(minutes=REMINDER_LOOKAHEAD_MINUTES)
         due: list[PendingReminder] = []
         for row in store.list_all_active_events():
             event = _event_row_to_model(row)
             if not event.reminder_minutes_before:
                 continue
-            for occurrence in _expand_occurrences(event, now, lookahead_end):
+            offsets = sorted(event.reminder_minutes_before)
+            written = _parse_dt(event.updated_at, label="updated_at")
+            ahead = now + timedelta(minutes=offsets[-1])
+            for occurrence in _expand_occurrences(event, now - REMINDER_CATCH_UP, ahead):
                 occurrence_dt = _parse_dt(occurrence.occurrence_start, label="occurrence_start")
-                for offset in event.reminder_minutes_before:
+                begun = occurrence_dt <= now
+                if begun and not max(written, now - REMINDER_CATCH_UP) <= occurrence_dt:
+                    continue
+                # Once it has begun, the last of its reminders says all there is to say.
+                for offset in offsets[:1] if begun else offsets:
                     fire_at = occurrence_dt - timedelta(minutes=offset)
                     if fire_at > now:
                         continue
@@ -345,7 +540,8 @@ class CalendarService:
 
         Deterministic only -- direct field comparison, no LLM, no retries.
         ``update`` only compares fields ``proposed`` actually set, mirroring
-        ``update_event``'s own "only touch what changed" contract.
+        ``update_event``'s own "only touch what changed" contract; of an end or a
+        repetition that is set to nothing, nothing may be left.
         """
         mismatches: list[str] = []
         event_id = event.id if event is not None else None
@@ -404,6 +600,10 @@ class CalendarService:
                         mismatches.append(
                             f"{dt_field}: proposed {proposed_value!r}, got {actual_value!r}"
                         )
+                if action == "update":
+                    for field in ("end_at", "recurrence"):
+                        if field in proposed and proposed[field] is None and getattr(event, field):
+                            mismatches.append(f"{field}: still there")
                 is_consistent = not mismatches
 
         result = MutationValidationResult(
@@ -514,8 +714,35 @@ def format_event_when(
     return f"{when} to {_format_day(end)}, {end:%H:%M}"
 
 
-def describe_calendar_draft(action: str | None, title: str, draft: dict[str, Any] | None) -> str:
+def _day_of(occurrence: str, *, now: datetime, all_day: bool) -> str:
+    """The date of one occurrence, where the person is."""
+    begins = _parse_dt(occurrence, label="start_at")
+    return _format_day(begins if all_day else begins.astimezone(now.tzinfo))
+
+
+def describe_calendar_draft(
+    action: str | None,
+    title: str,
+    draft: dict[str, Any] | None,
+    *,
+    only: str | None = None,
+    repeats: bool = False,
+) -> str:
+    """What a card proposes. ``only`` names the one date meant of an event that ``repeats``."""
     draft = draft or {}
+    if repeats:
+        when = format_event_when(
+            draft.get("start_at"), draft.get("end_at"), all_day=bool(draft.get("all_day"))
+        )
+        verb = "remove" if action == "delete" else "change"
+        if not only:
+            return f"**{title}** repeats and has no date to come. I can {verb} every date."
+        if action == "delete" or not when:
+            return f"**{title}** repeats. I can {verb} only {only}, or every date."
+        if when.startswith(f"{only}, "):  # the same day at another time
+            at = when.removeprefix(f"{only}, ")
+            return f"**{title}** repeats. I can move it to {at} on {only} only, or on every date."
+        return f"**{title}** repeats. I can move only {only} to {when}, or every date the same way."
     when = format_event_when(
         draft.get("start_at"), draft.get("end_at"), all_day=bool(draft.get("all_day"))
     )
@@ -542,8 +769,61 @@ class CalendarProposalExecution:
     event: CalendarEvent | None = None
 
 
+def _execute_on_a_series(
+    pending: PendingCalendarProposal,
+    calendar: CalendarService,
+    event: CalendarEvent,
+    scope: Literal["one", "all"] | None,
+) -> CalendarProposalExecution:
+    """Carry out a proposal about an event that repeats: on the one date it names, or on all."""
+
+    def failed(note: str) -> CalendarProposalExecution:
+        return CalendarProposalExecution(status="failed", note=note)
+
+    if not pending.repeats:  # the card is from before it could ask, or the event repeats since
+        return failed("This event repeats. Ask me again, and you can choose between one date "
+                      "and all of them.")  # fmt: skip
+    if scope is None:
+        return failed("This event repeats. Choose whether you mean one date or all of them.")
+    day = (pending.occurrence or "")[:10]
+    changes = {key: value for key, value in (pending.draft or {}).items() if value is not None}
+    made_by = {"calendar_proposal": pending.source_message_id}
+    gone = "That date is no longer in your calendar, so I didn't make the change."
+    if pending.action == "delete" and scope == "one":
+        if not calendar.skip_date(event.id, day):
+            return failed(gone)
+        return CalendarProposalExecution("approved", event.id, "Only this date. The others stay.")
+    if pending.action == "delete":
+        deleted = calendar.delete_event(event.id)
+        checked = calendar.verify_mutation("delete", deleted=deleted)
+        note = "It is off every date."
+    elif scope == "one":
+        earlier = calendar.event_created_via(made_by)
+        if earlier is not None:
+            return CalendarProposalExecution("duplicate", earlier.id, "This was already changed.")
+        payload = CalendarEventUpdate.model_validate(changes)
+        changed = calendar.change_date(event.id, day, payload, created_via=made_by)
+        if changed is None:
+            return failed(gone)
+        checked = calendar.verify_mutation("update", event=changed, proposed=changes)
+        note = "Only this date. The others stay."
+    else:
+        payload = calendar.for_every_date(event, day, CalendarEventUpdate.model_validate(changes))
+        changed = calendar.update_event(event.id, payload)
+        checked = calendar.verify_mutation(
+            "update", event=changed, proposed=payload.model_dump(mode="json", exclude_unset=True)
+        )
+        note = "On every date."
+    if not checked.is_consistent:
+        return failed("I made a change, but it doesn't match what I proposed "
+                      f"({'; '.join(checked.mismatches)}). Please double-check your calendar.")
+    return CalendarProposalExecution("approved", checked.event_id or event.id, note)
+
+
 def execute_calendar_proposal(
-    pending: PendingCalendarProposal, calendar: CalendarService
+    pending: PendingCalendarProposal,
+    calendar: CalendarService,
+    scope: Literal["one", "all"] | None = None,
 ) -> CalendarProposalExecution:
     """Carry out a proposal the user approved, re-validating the stored draft.
 
@@ -556,6 +836,9 @@ def execute_calendar_proposal(
     """
     event: CalendarEvent | None = None
     try:
+        existing = calendar.get_event(pending.event_id) if pending.event_id else None
+        if pending.action != "create" and existing is not None and existing.recurrence is not None:
+            return _execute_on_a_series(pending, calendar, existing, scope)
         if pending.action == "create":
             # Each event a card makes is stamped with that card. If the server died
             # after writing the event but before recording the decision, the retry
@@ -597,7 +880,10 @@ def execute_calendar_proposal(
                     status="failed",
                     note="I couldn't find that event anymore, so I didn't make the change.",
                 )
-            payload = CalendarEventUpdate.model_validate(pending.draft or {})
+            # In a chat, what is empty was not spoken of.
+            payload = CalendarEventUpdate.model_validate(
+                {key: value for key, value in (pending.draft or {}).items() if value is not None}
+            )
             event = calendar.update_event(pending.event_id, payload)
             if event is None:
                 return CalendarProposalExecution(
@@ -605,7 +891,9 @@ def execute_calendar_proposal(
                     note="That event no longer exists, so I didn't make the change.",
                 )
             verification = calendar.verify_mutation(
-                "update", event=event, proposed=payload.model_dump(mode="json")
+                "update",
+                event=event,
+                proposed=payload.model_dump(mode="json", exclude_unset=True),
             )
         else:
             if not pending.event_id:
@@ -703,6 +991,8 @@ class CalendarContextService:
         for occurrence in occurrences[:20]:
             try:
                 start = _parse_dt(occurrence.occurrence_start, label="start_at")
+                if not occurrence.all_day:
+                    start = start.astimezone(now.tzinfo)
             except CalendarValidationError:
                 # Never drop an event over a value we cannot read: show it
                 # verbatim under its own heading rather than hiding it.
@@ -717,7 +1007,9 @@ class CalendarContextService:
                 when = "All day"
             elif occurrence.occurrence_end:
                 try:
-                    end = _parse_dt(occurrence.occurrence_end, label="end_at")
+                    end = _parse_dt(occurrence.occurrence_end, label="end_at").astimezone(
+                        now.tzinfo
+                    )
                     when = (
                         f"{start:%H:%M}-{end:%H:%M}"
                         if end.date() == start.date()
@@ -749,12 +1041,7 @@ class CalendarContextService:
             return None
         zone = resolve_timezone(timezone, None, "UTC")
         now = datetime.now(zone)
-        candidates = [
-            {"id": occ.id, "title": occ.title, "start_at": occ.occurrence_start}
-            for occ in self.calendar.list_events(
-                (now - timedelta(days=14)).isoformat(), (now + timedelta(days=14)).isoformat()
-            )
-        ]
+        candidates, ids = self._shown_to_the_model(now)
         decision = self.classifier.classify(
             prompt,
             llm=llm,
@@ -791,6 +1078,7 @@ class CalendarContextService:
             if unresolved:
                 self._fail_closed()
             return None
+        decision = decision.model_copy(update={"event_id": ids.get(decision.event_id or "")})
         result = self._build_response_for_decision(decision, now)
         if result is None:
             return None
@@ -808,6 +1096,85 @@ class CalendarContextService:
             }
         return reply, metadata
 
+    def names_an_event(self, prompt: str) -> bool:
+        """Whether a message holds the whole title of an event around these weeks."""
+
+        text, now = prompt.casefold(), datetime.now(UTC)
+        words = set(re.findall(r"\w+", text))
+        titles = {
+            one.title.casefold() for one in self.calendar.list_events(
+                (now - timedelta(days=14)).isoformat(), (now + timedelta(days=60)).isoformat()
+            )
+        }  # fmt: skip
+        for title in titles:
+            named = re.findall(r"\w+", title)
+            if not any(len(word) > 1 and not word.isdigit() for word in named):
+                continue
+            # "standups" names the standup, and some scripts put no spaces between words.
+            if all({word, f"{word}s", f"{word}es"} & words for word in named) or (
+                not title.isascii() and title in text
+            ):
+                return True
+        return False
+
+    def _shown_to_the_model(self, now: datetime) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """The events it may choose from, and the real id behind each short one.
+
+        An event that repeats is there once, with its next date: which date is meant is for the
+        person to say and for ``date_named`` to find. A small model picks the wrong line of a
+        long list, and gets a long id wrong."""
+
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        found: dict[str, tuple[datetime, CalendarEventOccurrence]] = {}
+        for occ in self.calendar.list_events(
+            (now - timedelta(days=14)).isoformat(), (now + timedelta(days=60)).isoformat()
+        ):
+            begins = _parse_dt(occ.occurrence_start, label="start_at")
+            begins = begins if occ.all_day else begins.astimezone(now.tzinfo)
+            if occ.id not in found or found[occ.id][0] < today:
+                found[occ.id] = begins, occ
+        nearest = sorted(found.values(), key=lambda one: abs(one[0] - now))[:40]
+        shown, ids = [], {}
+        for number, (begins, occ) in enumerate(sorted(nearest, key=lambda one: one[0]), 1):
+            ids[f"e{number}"] = occ.id
+            one = {"id": f"e{number}", "title": occ.title, "start_at": begins.isoformat()}
+            if occ.all_day:
+                one["all_day"] = True
+            if occ.is_recurring_instance:
+                one["repeats"] = self.calendar.get_event(occ.id).recurrence.freq
+            shown.append(one)
+        return shown, ids
+
+    @staticmethod
+    def _changed_rule(event: CalendarEvent, said: dict[str, Any]) -> dict[str, Any] | None:
+        """The repetition a change asks for, or ``None`` when it only says the present one again.
+
+        "To 8:30, every day" keeps the end of a daily event and the dates taken out of it."""
+
+        given = {key: value for key, value in said.items() if value is not None}
+        if len(set(given.get("by_weekday") or ())) == 7:
+            del given["by_weekday"]  # every day of the week
+        try:
+            new = RecurrenceRule.model_validate(given)
+        except ValidationError:
+            return said  # refused with the rest of the draft
+        old = event.recurrence
+        days = set(new.by_weekday or ())
+        had = set(old.by_weekday or ()) or (
+            {_begins(event).weekday()} if old.freq == "weekly" else set()
+        )
+        ends = new.until or new.count
+        if (new.freq, new.interval) == (old.freq, old.interval) and days in (set(), had):
+            if not ends:
+                return None
+            days = set(old.by_weekday or ())
+        kept = {"until": new.until, "count": new.count} if ends else {
+            "until": old.until, "count": old.count
+        }  # fmt: skip
+        return new.model_copy(
+            update={"by_weekday": sorted(days) or None, "skip": old.skip, **kept}
+        ).model_dump(exclude_none=True)
+
     def handle_proposal_modification(
         self,
         prompt: str,
@@ -819,6 +1186,7 @@ class CalendarContextService:
         event_id: str | None,
         event_title: str | None,
         draft: dict[str, Any] | None,
+        occurrence: str | None = None,
     ) -> tuple[str, dict[str, Any]] | None:
         """Re-propose the *pending* proposal with the user's changes applied.
 
@@ -857,33 +1225,40 @@ class CalendarContextService:
                 is_calendar_action=True,
                 action=action,
                 confidence=decision.confidence,
-                event_id=event_id,
+                event_id=f"{event_id}@{occurrence[:10]}" if occurrence else event_id,
                 draft=merged,
             ),
             now,
         )
+
+    @staticmethod
+    def _ask(action: str | None, question: str) -> tuple[str, dict[str, Any]]:
+        return question, {
+            "response_kind": "calendar_clarification",
+            "metadata": {"calendar_clarification": {"action": action}},
+        }
 
     def _build_response_for_decision(
         self, decision: CalendarDraftDecision, now: datetime
     ) -> tuple[str, dict[str, Any]] | None:
         if decision.action == "read":
             return self._read_reply(now), {"response_kind": "calendar_read"}
-        if decision.clarifying_question:
-            return decision.clarifying_question, {
-                "response_kind": "calendar_clarification",
-                "metadata": {"calendar_clarification": {"action": decision.action}},
-            }
+        event_id, _, day = (decision.event_id or "").partition("@")
+        existing = self.calendar.get_event(event_id) if event_id else None
+        repeats = decision.action != "create" and existing and existing.recurrence is not None
+        # Which dates of an event that repeats is asked on its card, with a button for each.
+        if decision.clarifying_question and not (
+            repeats and (decision.action == "delete" or decision.draft)
+        ):
+            return self._ask(decision.action, decision.clarifying_question)
         # Every remaining fail-closed exit below sits inside a branch already
         # guarded on a mutating action -- "read" and clarifying questions have
         # returned above -- so each one is a mutation the model committed to
         # that produced nothing, and each records that rather than returning a
         # bare None.
         existing_title: str | None = None
+        meant = None
         if decision.action in {"update", "delete"}:
-            if not decision.event_id:
-                self._fail_closed()
-                return None
-            existing = self.calendar.get_event(decision.event_id)
             if existing is None:
                 # The event named in the candidate list is gone by the time the
                 # model answered (deleted, or the classifier hallucinated an id) --
@@ -891,20 +1266,49 @@ class CalendarContextService:
                 self._fail_closed()
                 return None
             existing_title = existing.title
+            if repeats and decision.which_day:
+                meant = self.calendar.date_named(existing, decision.which_day, now)
+                if meant is None:
+                    said = _format_day(date.fromisoformat(decision.which_day))
+                    coming = self.calendar.date_meant(existing, None, now)
+                    then = coming and _day_of(
+                        coming.occurrence_start, now=now, all_day=coming.all_day
+                    )
+                    after = f" Its next date is {then}. Which date do you mean?" if then else ""
+                    return self._ask(
+                        decision.action, f"**{existing.title}** is not on {said}.{after}"
+                    )
+            elif repeats:
+                starts = str((decision.draft or {}).get("start_at") or "")[:10]
+                if starts and not day:
+                    meant = self.calendar.date_named(existing, starts, now)
+                meant = meant or self.calendar.date_meant(existing, day, now)
 
         draft_payload: dict[str, Any] | None = None
         if decision.action in {"create", "update"} and decision.draft:
+            draft = {key: value for key, value in decision.draft.items() if value is not None}
+            if repeats and isinstance(draft.get("recurrence"), dict):
+                rule = self._changed_rule(existing, draft.pop("recurrence"))
+                draft |= {"recurrence": rule} if rule else {}
+            if decision.action == "update" and not draft:
+                self._fail_closed()  # nothing in it is a change
+                return None
+            # Its times were worked out where the person is, so that is what they are kept with.
+            if draft.get("start_at") and isinstance(now.tzinfo, ZoneInfo):
+                draft["timezone"] = now.tzinfo.key
             try:
                 if decision.action == "create":
                     validated: CalendarEventCreate | CalendarEventUpdate = (
-                        CalendarEventCreate.model_validate({**decision.draft, "source": "neo"})
+                        CalendarEventCreate.model_validate({**draft, "source": "neo"})
                     )
                 else:
-                    validated = CalendarEventUpdate.model_validate(decision.draft)
+                    validated = CalendarEventUpdate.model_validate(draft)
             except Exception:
                 self._fail_closed()
                 return None
-            draft_payload = validated.model_dump(mode="json")
+            draft_payload = validated.model_dump(
+                mode="json", exclude_unset=decision.action == "update"
+            )
 
         if decision.action in {"create", "update"} and draft_payload is None:
             # The model committed to "create"/"update" but produced nothing
@@ -918,16 +1322,24 @@ class CalendarContextService:
             return None
 
         title = (draft_payload or {}).get("title") or existing_title or "that event"
-        summary = describe_calendar_draft(decision.action, title, draft_payload)
-        reply = f"{summary} Want me to {decision.action} it on your calendar?"
+        only = (
+            _day_of(meant.occurrence_start, now=now, all_day=meant.all_day) if meant else None
+        )
+        summary = describe_calendar_draft(
+            decision.action, title, draft_payload, only=only, repeats=repeats
+        )
+        question = f"Want me to {decision.action} it on your calendar?"
+        reply = f"{summary} {'Which should I do?' if meant else question}"
         return reply, {
             "response_kind": "calendar_proposal",
             "metadata": {
                 "calendar_proposal": {
                     "action": decision.action,
-                    "event_id": decision.event_id,
+                    "event_id": event_id or None,
                     "event_title": existing_title,
                     "draft": draft_payload,
+                    **({"repeats": True} if repeats else {}),
+                    **({"occurrence": meant.occurrence_start} if meant else {}),
                 }
             },
         }

@@ -687,6 +687,8 @@ class DeterministicCorrectionResolver:
                     and item.memory_type is primary.memory_type
                     and item.domain_key == primary.domain_key
                     and item.slot_key == primary.slot_key
+                    and item.scope_type == primary.scope_type
+                    and item.scope_project_id == primary.scope_project_id
                 )
                 return CorrectionResolution(
                     CorrectionResolutionKind.REPLACE,
@@ -705,6 +707,8 @@ class DeterministicCorrectionResolver:
             and item.memory_type is proposal.memory_type
             and item.domain_key == proposal.domain_key
             and item.slot_key == proposal.slot_key
+            and item.scope_type == proposal.scope_type  # a project has its own
+            and item.scope_project_id == proposal.scope_project_id
         )
         # Restating a core identity attribute *is* the correction.  Names,
         # ages, cities, employers and occupations each hold exactly one current

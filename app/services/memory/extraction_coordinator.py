@@ -21,6 +21,7 @@ from app.services.memory.adapters import (
     StructuredMemoryInput,
 )
 from app.services.memory.contracts import (
+    CandidateIntent,
     CandidateLifecycleState,
     CandidatePersistenceOutcome,
     CanonicalMemorySnapshot,
@@ -969,16 +970,30 @@ class MemoryExtractionCoordinator:
                         else resolution.reason
                     )
                 )
+                proposed = candidate
+                if resolution.kind is CorrectionResolutionKind.REPLACE:
+                    # What it takes the place of is part of the question.
+                    proposed = _in_place_of(candidate, targets)
                 persisted = self._persist_candidate(
                     request,
                     context,
-                    candidate,
+                    proposed,
                     tuple(grounded_retractions),
                     retraction_grounding,
                     model_summary,
                     needs_review=True,
                     reason=review_reason,
                 )
+                if persisted is None:
+                    decisions.append(
+                        ExtractionCandidateDecision(
+                            candidate_id=candidate.proposal.proposal_id,
+                            action=CandidateAction.REJECT,
+                            reason="candidate_persistence_rejected",
+                        )
+                    )
+                    reason_codes.append("candidate_persistence_rejected")
+                    continue
                 decisions.append(
                     ExtractionCandidateDecision(
                         candidate_id=persisted,
@@ -993,13 +1008,7 @@ class MemoryExtractionCoordinator:
                 continue
 
             if resolution.kind is CorrectionResolutionKind.REPLACE:
-                target_hints = candidate.proposal.target_hints.model_copy(
-                    update={
-                        "target_memory_ids": tuple(item.memory_id for item in targets),
-                    }
-                )
-                proposal = candidate.proposal.model_copy(update={"target_hints": target_hints})
-                candidate = candidate.model_copy(update={"proposal": proposal})
+                candidate = _in_place_of(candidate, targets)
 
             persisted = self._persist_candidate(
                 request,
@@ -1065,7 +1074,20 @@ class MemoryExtractionCoordinator:
             # Every target here holds the same value, so all of them are the fact
             # the user asked to remove.  Retracting only the first left the
             # duplicates active and the value returned on the next recall.
-            for target in resolution.targets:
+            targets = resolution.targets
+            if request.said_at is not None:
+                # "Forget my name", read late, is not about the name written there since.
+                since = self.adapter.changes_since(context, request.said_at)
+                targets = tuple(item for item in targets if item.memory_id not in since.newer)
+                if not targets:
+                    decisions.append(
+                        ExtractionCandidateDecision(
+                            action=CandidateAction.REJECT, reason="something_newer_is_saved"
+                        )
+                    )
+                    reason_codes.append("something_newer_is_saved")
+                    continue
+            for target in targets:
                 applied = self._apply_retraction(
                     request,
                     context,
@@ -1582,7 +1604,9 @@ class MemoryExtractionCoordinator:
             extractor_version=EXTRACTOR_VERSION,
             raw_output_hash=model_summary.raw_output_hash,
         )
-        result = self.adapter.persist_extraction_candidate(context, command)
+        result = self.adapter.persist_extraction_candidate(
+            context, command, said_at=request.said_at
+        )
         if result.outcome in {
             CandidatePersistenceOutcome.PERSISTED,
             CandidatePersistenceOutcome.ALREADY_EXISTS,
@@ -1884,6 +1908,20 @@ class MemoryExtractionCoordinator:
             current_turn_override=override,
             diagnostic=diagnostic,
         )
+
+
+def _in_place_of(
+    candidate: NormalizedExtractionCandidate, targets: tuple[CanonicalMemorySnapshot, ...]
+) -> NormalizedExtractionCandidate:
+    """The candidate as one that takes the place of ``targets``."""
+
+    hints = candidate.proposal.target_hints.model_copy(
+        update={"target_memory_ids": tuple(item.memory_id for item in targets)}
+    )
+    proposal = candidate.proposal.model_copy(
+        update={"intent": CandidateIntent.REPLACE, "target_hints": hints}
+    )
+    return candidate.model_copy(update={"proposal": proposal})
 
 
 #: Why a candidate was left out. Fixed words: what was left out is never part of them.

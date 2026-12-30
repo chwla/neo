@@ -96,8 +96,9 @@ function toDraft(event) {
     interval: recurrence?.interval || 1,
     by_weekday: recurrence?.by_weekday || [],
     ends: recurrence?.until ? "on" : recurrence?.count ? "after" : "never",
-    until: recurrence?.until || "",
+    until: (recurrence?.until || "").slice(0, 10),
     count: recurrence?.count || 10,
+    skip: recurrence?.skip || null,
     reminders: event.reminder_minutes_before || [],
   };
 }
@@ -116,6 +117,8 @@ function buildPayload(draft) {
         draft.repeats === "weekly" && draft.by_weekday.length ? draft.by_weekday : null,
       until: draft.ends === "on" && draft.until ? draft.until : null,
       count: draft.ends === "after" ? Math.max(1, Number(draft.count) || 1) : null,
+      // The dates taken out of it stay out.
+      skip: draft.skip,
     };
   }
   return {
@@ -185,6 +188,9 @@ export default function Calendar({ initialEventId = null }) {
   const [occurrences, setOccurrences] = useState([]);
   const [selectedDay, setSelectedDay] = useState(() => dateKey(new Date()));
   const [selectedEvent, setSelectedEvent] = useState(null);
+  // Of an event that repeats: the date it was opened on, and whether only that one is meant.
+  const [openedOn, setOpenedOn] = useState(null);
+  const [only, setOnly] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(() => emptyDraft());
   const [busy, setBusy] = useState(false);
@@ -217,6 +223,8 @@ export default function Calendar({ initialEventId = null }) {
       .calendarEvent(initialEventId)
       .then((data) => {
         setSelectedEvent(data.event);
+        setOpenedOn(null);
+        setOnly(false);
         setDraft(toDraft(data.event));
         setEditing(true);
       })
@@ -246,6 +254,8 @@ export default function Calendar({ initialEventId = null }) {
     const start = new Date(day || dayAt(selectedDay));
     start.setHours(9, 0, 0, 0);
     setSelectedEvent(null);
+    setOpenedOn(null);
+    setOnly(false);
     setDraft(emptyDraft(start));
     setEditing(true);
     setError("");
@@ -257,6 +267,8 @@ export default function Calendar({ initialEventId = null }) {
     try {
       const data = await api.calendarEvent(occurrence.id);
       setSelectedEvent(data.event);
+      setOpenedOn(occurrence.is_recurring_instance ? occurrence : null);
+      setOnly(false);
       setDraft(toDraft(data.event));
       setEditing(true);
     } catch (err) {
@@ -264,6 +276,19 @@ export default function Calendar({ initialEventId = null }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  /** One date of a repeating event shows its own times; all of them, the ones they began with. */
+  function chooseDates(one) {
+    const times = one
+      ? { start_at: openedOn.occurrence_start, end_at: openedOn.occurrence_end }
+      : selectedEvent;
+    setOnly(one);
+    setDraft((current) => ({
+      ...current,
+      start_at: toLocalInputValue(times.start_at),
+      end_at: toLocalInputValue(times.end_at),
+    }));
   }
 
   function toggleWeekday(day) {
@@ -297,7 +322,7 @@ export default function Calendar({ initialEventId = null }) {
     try {
       const payload = buildPayload(draft);
       if (selectedEvent) {
-        await api.updateCalendarEvent(selectedEvent.id, payload);
+        await api.updateCalendarEvent(selectedEvent.id, payload, onlyDate);
       } else {
         await api.createCalendarEvent(payload);
       }
@@ -313,11 +338,14 @@ export default function Calendar({ initialEventId = null }) {
 
   async function removeEvent() {
     if (!selectedEvent) return;
-    if (!window.confirm("Delete this event?")) return;
+    const question = onlyDate
+      ? `Delete this event on ${formatDay(dateKey(new Date(openedOn.occurrence_start)))} only?`
+      : selectedEvent.recurrence ? "Delete this event on every date?" : "Delete this event?";
+    if (!window.confirm(question)) return;
     setBusy(true);
     setError("");
     try {
-      await api.deleteCalendarEvent(selectedEvent.id);
+      await api.deleteCalendarEvent(selectedEvent.id, onlyDate);
       setEditing(false);
       setSelectedEvent(null);
       await load();
@@ -329,6 +357,8 @@ export default function Calendar({ initialEventId = null }) {
   }
 
   const today = dateKey(new Date());
+  // The date as the series counts it, which is where the event takes place.
+  const onlyDate = only && openedOn ? openedOn.occurrence_start.slice(0, 10) : null;
 
   return (
     <main className="ws-panel cal">
@@ -443,6 +473,17 @@ export default function Calendar({ initialEventId = null }) {
       {editing ? (
         <Modal title={selectedEvent ? "Edit event" : "New event"} onClose={closeEditor}>
           <form className="cal-form" onSubmit={saveEvent}>
+            {selectedEvent?.recurrence ? (
+              openedOn ? (
+                <label>
+                  This event repeats. Change
+                  <select value={only ? "one" : "all"} onChange={(e) => chooseDates(e.target.value === "one")}>
+                    <option value="all">Every date</option>
+                    <option value="one">Only {formatDay(dateKey(new Date(openedOn.occurrence_start)))}</option>
+                  </select>
+                </label>
+              ) : <p className="cal-note">This event repeats. A change applies to every date.</p>
+            ) : null}
             <label>
               Title
               <input
@@ -482,7 +523,7 @@ export default function Calendar({ initialEventId = null }) {
               All day
             </label>
 
-            <div className="cal-pair">
+            {only ? null : <div className="cal-pair">
               <label>
                 Repeats
                 <select
@@ -507,8 +548,8 @@ export default function Calendar({ initialEventId = null }) {
                   />
                 </label>
               ) : null}
-            </div>
-            {draft.repeats === "weekly" ? (
+            </div>}
+            {!only && draft.repeats === "weekly" ? (
               <div className="cal-days" role="group" aria-label="On these days">
                 {WEEKDAY_LABELS.map((label, index) => (
                   <button
@@ -523,7 +564,7 @@ export default function Calendar({ initialEventId = null }) {
                 ))}
               </div>
             ) : null}
-            {draft.repeats !== "none" ? (
+            {!only && draft.repeats !== "none" ? (
               <div className="cal-pair">
                 <label>
                   Stops
@@ -542,6 +583,8 @@ export default function Calendar({ initialEventId = null }) {
                     <input
                       type="date"
                       value={draft.until}
+                      min={draft.start_at.slice(0, 10)}
+                      required
                       onChange={(e) => setDraft({ ...draft, until: e.target.value })}
                     />
                   </label>

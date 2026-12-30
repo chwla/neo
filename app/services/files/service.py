@@ -8,7 +8,12 @@ from pathlib import Path
 from app.core.config import get_settings
 from app.services.files import store
 from app.services.files.extractors import extract_text
-from app.services.files.safety import extension_for, safe_storage_path, sanitize_filename
+from app.services.files.safety import (
+    extension_for,
+    safe_storage_path,
+    sanitize_filename,
+    shown_name,
+)
 from app.services.files.types import ArtifactCreate, FileLinkCreate
 from app.services.notes.store import get_note
 from app.services.projects.store import get_project
@@ -84,7 +89,7 @@ class WorkspaceFilesService:
                 "id": file_id,
                 "filename": safe_name,
                 "original_filename": original_filename,
-                "display_name": safe_name,
+                "display_name": shown_name(original_filename),
                 "mime_type": mime_type,
                 "extension": extension_for(safe_name),
                 "size_bytes": len(content),

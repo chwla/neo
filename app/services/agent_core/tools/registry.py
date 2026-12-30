@@ -259,6 +259,7 @@ class ToolRegistry:
 
         started = time.perf_counter()
         context.extras["call_id"] = call.id
+        context.extras["disabled"] = effective_disabled_tools(disabled)
         try:
             outcome = tool.handler(call.arguments, context)
         except Exception as exc:

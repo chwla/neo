@@ -23,7 +23,7 @@ from fastapi import HTTPException
 from app.services import chat_events
 from app.services.profile_accounts import database_url_for, every_profile, profile_database
 from app.services.workflows import store
-from app.services.workflows.types import Run
+from app.services.workflows.types import CHAT_DELETED, Run
 
 _LOG = logging.getLogger(__name__)
 
@@ -141,7 +141,7 @@ def _look(profile: dict, run: Run) -> tuple[str, str | None]:
 
         session = agent_store.get_session(identifier)
         if session is None:
-            return "stopped", "The conversation was deleted."
+            return "stopped", CHAT_DELETED
         status = session.get("status")
         if status == "waiting_approval":
             return "asks", "Neo needs your OK in the conversation."
@@ -167,7 +167,7 @@ def _look(profile: dict, run: Run) -> tuple[str, str | None]:
     try:
         generation = db.get(ChatGeneration, identifier)
         if generation is None:
-            return "stopped", "The conversation was deleted."
+            return "stopped", CHAT_DELETED
         if generation.status in {"queued", "running"}:
             chats._recover_generation(profile, AppStore(db), generation)
             return "working", None
@@ -371,6 +371,8 @@ def go_on(
         raise MovedOn
     if run.status == "waiting":
         _next(run)
+    elif run.chat_id is None and run.step:
+        pass  # what the steps before this one found is gone: only a new run can do it again
     elif run.status in {"failed", "stopped"}:
         store.update_run(
             run, status="running", working=None, message=None, attempt=run.attempt + 1

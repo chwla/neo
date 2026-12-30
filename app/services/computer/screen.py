@@ -147,6 +147,22 @@ SAME_WINDOW = "The rest is as before."
 NO_CHANGE = "Nothing in the window changed."
 
 
+def only_the_cursor(before: Screen, after: Screen | None) -> bool:
+    """Whether nothing is new, or no more than where the cursor stands.
+
+    A calculator that took none of the keys had the cursor at one of its buttons afterwards, and
+    that was told as a text written."""
+
+    if after is None or (before.app, before.window, before.question) != (
+        after.app, after.window, after.question
+    ):
+        return False
+    then, now = (
+        [_line({**item, "focused": False}) for item in screen.items] for screen in (before, after)
+    )
+    return then == now
+
+
 def changes(before: Screen | None, after: Screen) -> str:
     """Only what is new since the last look. The numbers of everything else still hold."""
 

@@ -5,6 +5,7 @@ import ArtifactsPanel from "./ArtifactsPanel.jsx";
 import PatchApplications from "./PatchApplications.jsx";
 import { size } from "./fileSize.js";
 import Icon from "./WorkspaceIcon.jsx";
+import BackToList from "./BackToList.jsx";
 import "./workspace.css";
 
 function shortTime(iso) {
@@ -160,7 +161,7 @@ export default function Files({ initialFileId = null }) {
   ];
 
   return (
-    <div className={`ws${files.length || filtered || selected ? "" : " is-bare"}`}>
+    <div className={`ws${selected ? " is-open" : files.length || filtered ? "" : " is-bare"}`}>
       <aside className="ws-rail">
         <header className="ws-rail-head">
           <div className="ws-rail-top">
@@ -264,6 +265,7 @@ export default function Files({ initialFileId = null }) {
           </div>
         ) : (
           <>
+            <BackToList to={inTrash ? "Trash" : "Files"} onBack={() => { setSelected(null); setLinks([]); setNotice(""); }} />
             <div className="ws-toolbar">
               <div className="ws-toolbar-state">
                 <span className="ws-toolbar-title">{name}</span>

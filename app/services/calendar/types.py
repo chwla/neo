@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -41,12 +41,20 @@ def _parseable_datetime(value: str, *, label: str) -> str:
     return value
 
 
+def _instant(value: str) -> datetime:
+    moment = datetime.fromisoformat(value)
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
 class RecurrenceRule(BaseModel):
     freq: RecurrenceFreq
     interval: int = Field(default=1, ge=1, le=365)
     by_weekday: list[int] | None = None
     until: str | None = None
     count: int | None = Field(default=None, ge=1, le=730)
+    #: Days that were cancelled, or moved and are now events of their own: the day each
+    #: would have begun, as YYYY-MM-DD.
+    skip: list[str] | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
     def _check_bounds(self) -> RecurrenceRule:
@@ -58,6 +66,12 @@ class RecurrenceRule(BaseModel):
             if not self.by_weekday or any(day < 0 or day > 6 for day in self.by_weekday):
                 raise ValueError("'by_weekday' entries must be 0 (Mon) through 6 (Sun).")
         return self
+
+
+def _readable_end(rule: RecurrenceRule | None) -> RecurrenceRule | None:
+    if rule is not None and rule.until:
+        _parseable_datetime(rule.until, label="The last day of the repetition")
+    return rule
 
 
 class CalendarEvent(BaseModel):
@@ -116,9 +130,11 @@ class CalendarEventCreate(BaseModel):
     def _validate_end_at(cls, value: str | None) -> str | None:
         return _parseable_datetime(value, label="end_at") if value else value
 
+    _recurrence_ends = field_validator("recurrence")(_readable_end)
+
     @model_validator(mode="after")
     def _check_end_after_start(self) -> CalendarEventCreate:
-        if self.end_at and self.end_at < self.start_at:
+        if self.end_at and _instant(self.end_at) < _instant(self.start_at):
             raise ValueError("end_at cannot be before start_at.")
         return self
 
@@ -166,6 +182,8 @@ class CalendarEventUpdate(BaseModel):
     @classmethod
     def _validate_end_at(cls, value: str | None) -> str | None:
         return _parseable_datetime(value, label="end_at") if value else value
+
+    _recurrence_ends = field_validator("recurrence")(_readable_end)
 
 
 class CalendarEventOccurrence(CalendarEvent):

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
-import { api, pageOf } from "./api.js";
+import { api, pageOf, whenAnotherProfile } from "./api.js";
 import { COPY_FAILED_MESSAGE, copyText as copyToClipboard } from "./clipboard.js";
 import { useStableActions } from "./useStableActions.js";
 import { createRequestId, createSendGuard } from "./sendGuard.js";
@@ -3295,6 +3295,25 @@ export function ConfirmSignOutDialog({ profile, workingCount, onCancel, onConfir
   );
 }
 
+/** Closing it leaves the page as it is, so that something typed here can still be copied. */
+export function AnotherProfileDialog({ profile, onClose, onReload }) {
+  return (
+    <Modal title="Another profile is open" onClose={onClose}>
+      <p className="delete-copy">
+        <strong>This page still shows {profile?.is_guest ? "the guest profile" : profile?.username ?? "the earlier profile"}.</strong>
+      </p>
+      <p className="dialog-caption">
+        Neo has been opened for another profile in another tab, so nothing on this page can be
+        loaded or saved any more. If you typed something here that is not saved, copy it first.
+      </p>
+      <div className="dialog-actions confirm-actions">
+        <NeoButton onClick={onReload}>Reload</NeoButton>
+        <NeoButton onClick={onClose}>Not yet</NeoButton>
+      </div>
+    </Modal>
+  );
+}
+
 //: Statuses in which a run is still going, so a reload has to rejoin it.
 const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "waiting_approval"]);
 
@@ -5967,6 +5986,16 @@ export function clearProfileScopedState() {
 export default function App() {
   const [profile, showProfile] = useState(null);
   const setProfile = useCallback((next) => { pageOf(next); showProfile(next); }, []);
+  // Another tab has opened another profile: nothing here can be read or saved any more.
+  const [elsewhere, setElsewhere] = useState(false);
+  useEffect(() => {
+    let told = false;
+    whenAnotherProfile(() => {
+      if (!told) setElsewhere(true);
+      told = true;
+    });
+    return () => whenAnotherProfile(null);
+  }, []);
   const [checkingSession, setCheckingSession] = useState(true);
   const [theme, setTheme] = useState(DEFAULT_THEME_ID);
   const [background, setBackground] = useState(DEFAULT_BACKGROUND_ID);
@@ -6059,6 +6088,7 @@ export default function App() {
     );
   }
   return (
+    <>
     <NeoApp
       profile={profile}
       onProfileUpdated={setProfile}
@@ -6072,5 +6102,13 @@ export default function App() {
       hiddenSystemItems={hiddenSystemItems}
       onHiddenSystemItemsChange={setHiddenSystemItems}
     />
+    {elsewhere ? (
+      <AnotherProfileDialog
+        profile={profile}
+        onClose={() => setElsewhere(false)}
+        onReload={() => { clearProfileScopedState(); window.location.assign("/"); }}
+      />
+    ) : null}
+    </>
   );
 }

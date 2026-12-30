@@ -108,6 +108,16 @@ _CAREFUL_WORDS = re.compile(
     r"installa|consenti|accetta|conferma|continua|pubblica|esci|sostituisci|stampa"
     r")\b", re.I,
 )
+#: What a button or menu entry with such a name sends stands in the fields around it. "Reply"
+#: is not one: in most apps it only opens the page to write on.
+_SENDS = re.compile(
+    r"\b(send|post|publish|submit|tweet|senden|ver[öo]ffentlichen|envoyer|publier|enviar|"
+    r"publicar|invia|inviare|pubblica)\b", re.I,
+)
+#: Fields that belong to the app or the browser, not to what is sent.
+_NOT_SENT = re.compile(
+    r"search|address bar|location bar|\bsuch|adressleiste|recherch|buscar|pesquisar|\bcerca", re.I
+)
 #: Nothing in these can do harm, though one of their buttons is called Clear.
 _TOYS = re.compile(
     r"^(calculator|rechner|calculette|calculatrice|calculadora|calcolatrice|chess)$", re.I
@@ -295,6 +305,40 @@ def press(screen: Screen, item: dict[str, Any]) -> Ruling:
     return Ruling("computer_careful", why) if why else PLAIN
 
 
+def sends(name: str) -> bool:
+    """Whether a button, or an entry at the end of a menu's path, sends or posts something."""
+
+    return bool(_SENDS.search(_last(name)))
+
+
+def nothing_to_send(screen: Screen) -> str:
+    """The field for the text, if the window has one and it is still empty."""
+
+    texts = [item for item in screen.controls.values() if item["role"] == "text area"]
+    if not texts or any(str(item.get("value") or "").strip() for item in texts):
+        return ""
+    return texts[0]["name"] or "the text"
+
+
+def what_goes(screen: Screen) -> str:
+    """What stands in the fields of a window, for the person who is asked whether it may go."""
+
+    lines = []
+    for item in screen.controls.values():
+        said = " ".join(str(item.get("value") or "").split())
+        written = item["role"] == "text area"
+        if item["role"] not in {"text field", "text area"} or not (said or written):
+            continue
+        if _NOT_SENT.search(item["name"]):
+            continue
+        name = item["name"].rstrip(": ") or "Text"
+        short = f"{said[:300]}…" if len(said) > 300 else said
+        if _PRIVATE_FIELD.search(item["name"]) or _is_card(said):
+            short = "filled in"  # the question is kept, so it repeats no such number
+        lines.append(f"{name}: {short or 'nothing, it is empty'}")
+    return "\n".join(lines[:8])
+
+
 def type_text(
     screen: Screen, item: dict[str, Any], text: str, enter: bool, replaces: bool = False,
     whole: str = "",
@@ -329,6 +373,14 @@ def _pressed(keys: str) -> str:
 
 def only_moves(keys: str) -> bool:
     return _pressed(keys) in _PLAIN_KEYS
+
+
+def copies(keys: str) -> bool:
+    return _pressed(keys) in {"cmd+c", "ctrl+c"}
+
+
+def pastes(keys: str) -> bool:
+    return _pressed(keys) in {"cmd+v", "ctrl+v"}
 
 
 def writes(keys: str | None, path: str | None) -> bool:

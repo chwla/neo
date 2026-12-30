@@ -355,6 +355,30 @@ def _resolve_draft_dates(draft: dict, *, now: datetime) -> dict | None:
     return resolved
 
 
+def _with_what_stays(draft: dict, event: dict, day: str | None) -> dict:
+    """The draft of a change, completed with what the user left as it is.
+
+    A new time belongs to the date the event is on (``day``: the one meant of an event that
+    repeats), and a new date to the time it has."""
+
+    said = {key: value for key, value in draft.items() if value is not None}
+    timing = {"date_expression", "time_of_day", "end_time_of_day", "duration_minutes"}
+    if "start_at" in said or not timing & said.keys():
+        return said
+    begins = datetime.fromisoformat(event["start_at"])
+    said.setdefault("date_expression", {
+        "kind": "explicit_date", "explicit_date": day or begins.date().isoformat(),
+    })  # fmt: skip
+    if "time_of_day" in said:
+        if event.get("all_day"):
+            said["all_day"] = False
+    elif event.get("all_day"):
+        said["all_day"] = True
+    elif not said.get("all_day"):
+        said["time_of_day"] = begins.strftime("%H:%M")
+    return said
+
+
 def merge_modification_into_draft(draft: dict, changes: dict, *, now: datetime) -> dict | None:
     """Apply an explicitly-requested change set on top of a validated draft.
 
@@ -456,6 +480,7 @@ Return exactly one JSON object with no Markdown or extra text:
   "action": "read"|"create"|"update"|"delete"|null,
   "confidence": 0.0-1.0,
   "event_id": "<id from the candidate list below>"|null,
+  "which_date": {<written like "date_expression">}|null,
   "draft": {
     "title": "<short title>",
     "date_expression": {
@@ -498,8 +523,7 @@ application computes the actual calendar date from it:
   used that wording themselves. A named weekday stays "weekday" even when you
   can see which offset it lands on -- that conversion is date arithmetic.
 - Use "explicit_date" only when a specific calendar date is already known --
-  the user stated one, or you are changing only the time of a candidate event
-  listed below and are copying that event's existing date verbatim.
+  the user stated one.
 - "time_of_day" and "end_time_of_day" are 24-hour "HH:MM" clock times
   ("3pm" -> "15:00"). Set "time_of_day" to null only when "all_day" is true.
 - When the user gives an END as a clock time -- "4pm to 6pm", "2-3pm",
@@ -520,6 +544,12 @@ Rules:
   listed below. If no candidate is a confident match, keep the "action",
   leave "event_id" null, and put a short clarifying question in
   "clarifying_question" instead of guessing.
+- The "draft" of an "update" holds only what changes: "to 4pm" is just
+  {"time_of_day":"16:00"}. The application keeps the rest as it is.
+- A candidate with "repeats" happens on many dates and is listed once, with its
+  next date. When the user means one of its dates ("tomorrow's standup", "the
+  lesson on Friday"), report that date in "which_date", as the user said it.
+  Omit "which_date" when they mean every date or name none.
 - "by_weekday" only applies to a weekly recurrence. Name the days
   ("monday", "wednesday"); never convert them to numbers yourself.
 - A recurrence end is a date you must NOT calculate either. Report it as
@@ -616,11 +646,28 @@ USER: my calendar is packed this week
 JSON: {"is_calendar_action":false,"confidence":0.8}
 
 CONTEXT: Now is Tuesday 2026-08-25T09:00:00-07:00 (America/Los_Angeles). Candidate events:
-  [{"id": "evt-1", "title": "Dentist appointment", "start_at": "2026-08-28T15:00:00-07:00"}]
+  [{"id": "e1", "title": "Dentist appointment", "start_at": "2026-08-28T15:00:00-07:00"}]
 USER: actually move my dentist appointment to 4pm
-JSON: {"action":"update","confidence":0.88,"event_id":"evt-1","draft":{"title":"Dentist appo\
-intment","date_expression":{"kind":"explicit_date","explicit_date":"2026-08-28"},"time_of_da\
-y":"16:00"}}
+JSON: {"action":"update","confidence":0.88,"event_id":"e1","draft":{"time_of_day":"16:00"}}
+
+CONTEXT: Now is Tuesday 2026-08-25T09:00:00-07:00 (America/Los_Angeles). Candidate events:
+  [{"id": "e1", "title": "Yoga", "start_at": "2026-08-25T18:00:00-07:00", "repeats": "daily"},
+  {"id": "e2", "title": "Team sync", "start_at": "2026-08-27T10:00:00-07:00", "repeats": "weekly"}]
+USER: no yoga tomorrow, take it off
+JSON: {"action":"delete","confidence":0.9,"event_id":"e1","which_date":{"kind":"tomorrow"}}
+
+CONTEXT: Now is Tuesday 2026-08-25T09:00:00-07:00 (America/Los_Angeles). Candidate events:
+  [{"id": "e1", "title": "Yoga", "start_at": "2026-08-25T18:00:00-07:00", "repeats": "daily"},
+  {"id": "e2", "title": "Team sync", "start_at": "2026-08-27T10:00:00-07:00", "repeats": "weekly"}]
+USER: Thursday's team sync should be on Friday at 11
+JSON: {"action":"update","confidence":0.9,"event_id":"e2","which_date":{"kind":"weekday","we\
+ekday":"thursday"},"draft":{"date_expression":{"kind":"weekday","weekday":"friday"},"time_of\
+_day":"11:00"}}
+
+CONTEXT: Now is Tuesday 2026-08-25T09:00:00-07:00 (America/Los_Angeles). Candidate events:
+  [{"id": "e1", "title": "Yoga", "start_at": "2026-08-25T18:00:00-07:00", "repeats": "daily"}]
+USER: delete all the yoga sessions
+JSON: {"action":"delete","confidence":0.9,"event_id":"e1"}
 
 CONTEXT: Now is Tuesday 2026-08-25T09:00:00-07:00 (America/Los_Angeles). Candidate events: []
 USER: cancel my meeting
@@ -917,8 +964,13 @@ class CalendarDraftDecision(BaseModel):
 
     is_calendar_action: bool = False
     action: CalendarAction | None = None
-    confidence: float = 0.0
+    #: ``None`` when the model did not say: only ``action`` is required of it, and models
+    #: leave this out of short answers. An action it names without a doubt is no doubt.
+    confidence: float | None = None
     event_id: str | None = None
+    #: Which date of an event that repeats, in the user's words; ``which_day`` is worked out.
+    which_date: dict | None = None
+    which_day: str | None = None
     draft: dict | None = None
     clarifying_question: str | None = None
 
@@ -1056,12 +1108,25 @@ class CalendarIntentClassifier:
             decision = CalendarDraftDecision.model_validate(payload)
         except (AttributeError, TypeError, ValueError, ValidationError, json.JSONDecodeError):
             return None
-        if not decision.is_calendar_action:
+        if not decision.is_calendar_action or decision.action is None:
             return None
-        if decision.confidence < self.MIN_CONFIDENCE and decision.clarifying_question is None:
+        unsure = decision.confidence is not None and decision.confidence < self.MIN_CONFIDENCE
+        if unsure and decision.clarifying_question is None:
             return None
+        chosen = next((one for one in candidate_events if one["id"] == decision.event_id), None)
+        day = None
+        if decision.which_date and chosen and chosen.get("repeats"):
+            try:
+                day = resolve_calendar_date_expression(decision.which_date, now=now).isoformat()
+            except CalendarDateResolutionError:
+                self.last_unresolved_mutation = decision.action in CALENDAR_MUTATING_ACTIONS
+                return None
+        decision = decision.model_copy(update={"which_day": day})
         if decision.draft:
-            resolved = _resolve_draft_dates(decision.draft, now=now)
+            draft = decision.draft
+            if decision.action == "update" and chosen:
+                draft = _with_what_stays(draft, chosen, day)
+            resolved = _resolve_draft_dates(draft, now=now)
             if resolved is None:
                 # A date/time was intended but could not be resolved exactly.
                 # Fail the whole decision closed rather than scheduling

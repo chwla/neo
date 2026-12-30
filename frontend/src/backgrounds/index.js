@@ -15,10 +15,10 @@
  * file with a regular expression.
  */
 
-//: A profile that has never chosen gets the jellyfish. "off" is still a real
+//: A profile that has never chosen gets the moonlit sea. "off" is still a real
 //: entry ("none") rather than the absence of one, so the picker has something to
 //: select; nothing is mounted for it: `ChatBackground` renders null.
-export const DEFAULT_BACKGROUND_ID = "jellyfish";
+export const DEFAULT_BACKGROUND_ID = "tide";
 
 //: `bright` marks a background that fills the window with light instead of
 //: scattering marks over it. The picker draws those from further away
@@ -38,7 +38,7 @@ export const BACKGROUNDS = [
     id: "aurora",
     bright: true,
     name: "Aurora",
-    description: "Curtains of light folding over a night sky.",
+    description: "Curtains of light folding over a still lake.",
   },
   {
     id: "blackhole",

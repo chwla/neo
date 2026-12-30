@@ -60,9 +60,9 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   It is saved by itself, only after a yes, or only when asked; any memory can be reworded, moved
   to a category of your own, always kept in mind, kept on this computer, exported or deleted.
   Models that don't run on your computer and coding apps see none of it until you allow it.
-  Source replacement is reversible during an edit; deleting the final supporting source or
-  explicitly deleting a memory leaves a durable tombstone and is not silently undone by
-  later extraction.
+  Source replacement is reversible during an edit. Deleting a chat keeps what Neo learned from
+  it until you delete the memory; a deleted memory is not silently brought back by later
+  extraction.
 - Conservative routing that distinguishes conversation, personal declarations, explicit
   internal commands, live-data requests, web research, and connector calls.
 - Structured current weather and daily forecasts through Open-Meteo, currency conversion

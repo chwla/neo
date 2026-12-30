@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import get_settings
+from app.db.numbers import next_number
 from app.services.agent_core.types import EXTERNAL_EXECUTORS
 from app.services.disclosure.labels import Label, join, to_json
 
@@ -785,17 +786,18 @@ def create_chat_for_session(
         # carry that default, and a new conversation must start in Low. The three
         # maps are named for the same reason: a database made while the default of
         # ``skill_overrides`` was wrong would put text there that nothing can read.
-        chat = conn.execute(
-            "INSERT INTO chats (title, project_id, archived, pinned, agent_mode,"
-            " disabled_tools, skill_overrides, external_models, external_efforts, effort,"
-            " created_at, updated_at) VALUES (?,?,0,0,?,?,?,?,?,?,?,?)",
-            (title[:160], None, "normal", "[]", "{}", "{}", "{}", "low", now, now),
-        )
-        chat_id = int(chat.lastrowid or 0)
+        chat_id = next_number(conn, "chats")
         conn.execute(
-            "INSERT INTO chat_messages (chat_id, role, content, metadata_json, created_at)"
-            " VALUES (?,?,?,?,?)",
+            "INSERT INTO chats (id, title, project_id, archived, pinned, agent_mode,"
+            " disabled_tools, skill_overrides, external_models, external_efforts, effort,"
+            " created_at, updated_at) VALUES (?,?,?,0,0,?,?,?,?,?,?,?,?)",
+            (chat_id, title[:160], None, "normal", "[]", "{}", "{}", "{}", "low", now, now),
+        )
+        conn.execute(
+            "INSERT INTO chat_messages (id, chat_id, role, content, metadata_json, created_at)"
+            " VALUES (?,?,?,?,?,?)",
             (
+                next_number(conn, "chat_messages"),
                 chat_id,
                 "user",
                 objective,
@@ -813,11 +815,13 @@ def create_chat_for_session(
                 now,
             ),
         )
-        anchor = conn.execute(
+        anchor_id = next_number(conn, "chat_messages")
+        conn.execute(
             "INSERT INTO chat_messages"
-            " (chat_id, role, content, response_kind, metadata_json, created_at)"
-            " VALUES (?,?,?,?,?,?)",
+            " (id, chat_id, role, content, response_kind, metadata_json, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
             (
+                anchor_id,
                 chat_id,
                 "assistant",
                 "",
@@ -827,7 +831,7 @@ def create_chat_for_session(
             ),
         )
         conn.commit()
-        return chat_id, int(anchor.lastrowid or 0)
+        return chat_id, anchor_id
     finally:
         conn.close()
 
@@ -1460,10 +1464,15 @@ def interrupt_abandoned_sessions(
             params = (_stale_before(),)
         else:
             # Neo's own run goes on after an answer, whenever that comes. Another program
-            # (Claude Code, Codex) was itself waiting for it, and ended with the process.
+            # (Claude Code, Codex) was itself waiting for it, and ended with the process. And
+            # an answer that came just before the end was not carried out: with no question
+            # left to answer, that run would wait for ever.
             query += (
                 " OR (status = 'waiting_approval'"
-                f" AND executor IN ({', '.join('?' for _ in EXTERNAL_EXECUTORS)}))"
+                f" AND (executor IN ({', '.join('?' for _ in EXTERNAL_EXECUTORS)})"
+                " OR NOT EXISTS (SELECT 1 FROM workspace_agent_approvals AS asked"
+                " WHERE asked.session_id = workspace_agent_sessions.id"
+                " AND asked.status = 'pending')))"
             )
             params = tuple(sorted(EXTERNAL_EXECUTORS))
         ids = [
@@ -1479,6 +1488,18 @@ def interrupt_abandoned_sessions(
                 "     completed_at = ?, updated_at = ?, worker_id = NULL, lease_token = NULL"
                 " WHERE id = ? AND status IN ('running', 'waiting_approval')",
                 (INTERRUPTED_DETAIL, INTERRUPTED_DETAIL, now_iso(), now_iso(), session_id),
+            )
+        if not only_stale:
+            # Whoever held a run that still waits is gone too. Held on to, it could not be
+            # taken up right after the answer, and nothing would look at it again.
+            held = conn.execute(
+                "SELECT id FROM workspace_agent_sessions"
+                " WHERE status = 'waiting_approval' AND worker_id IS NOT NULL"
+            ).fetchall()
+            conn.executemany(
+                "UPDATE workspace_agent_sessions SET worker_id = NULL, lease_token = NULL"
+                " WHERE id = ?",
+                [(row["id"],) for row in held if str(row["id"]) not in keep],
             )
         conn.commit()
         return ids

@@ -56,13 +56,16 @@ export function stepState(run, index) {
   return { running: "now", waiting: "waiting", failed: "failed", stopped: "stopped" }[run.status] || "done";
 }
 
+/** What the steps before found was in a conversation that is deleted: only a new run helps. */
+export const conversationGone = (run) => (run.status === "stopped" || run.status === "failed") && !run.chat_id && run.step > 0;
+
 export function describeRun(run) {
   if (!run) return "Not run yet";
   const count = `${Math.min(run.step + 1, run.steps.length)} of ${run.steps.length}`;
   if (run.status === "running") return run.message || `Step ${count}: ${KIND[run.steps[run.step]?.kind]?.label || "Working"}`;
   if (run.status === "waiting") return run.message || "Waiting for your OK";
-  if (run.status === "failed") return `Stopped at step ${count}. ${run.message || ""}`.trim();
-  if (run.status === "stopped") return `Stopped at step ${count}`;
+  if (run.status === "failed") return `Stopped at step ${count}. ${run.message || ""}${conversationGone(run) ? " The conversation was deleted since." : ""}`.trim();
+  if (run.status === "stopped") return run.message ? `Stopped at step ${count}. ${run.message}` : `Stopped at step ${count}`;
   return "Finished";
 }
 

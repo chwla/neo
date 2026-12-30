@@ -5,6 +5,8 @@ import FileAttachments from "./FileAttachments.jsx";
 import Repos from "./Repos.jsx";
 import RelatedMemories from "./RelatedMemories.jsx";
 import Icon from "./WorkspaceIcon.jsx";
+import BackToList from "./BackToList.jsx";
+import { keepDraft, keptDraft } from "./keptDrafts.js";
 import "./workspace.css";
 
 const STATUSES = ["active", "paused", "completed", "archived"];
@@ -60,6 +62,13 @@ function projectChanged(draft, project) {
   );
 }
 
+/** The fields after a change that did not come from them: what is typed and not saved stays. */
+export function draftAfter(draft, before, after) {
+  const was = draftFromProject(before);
+  const is = draftFromProject(after);
+  return Object.fromEntries(Object.keys(is).map((field) => [field, draft[field] === was[field] ? is[field] : draft[field]]));
+}
+
 export default function Projects({ initialProjectId = null, onOpenNote, onOpenTask, onOpenFile, onProjectChange }) {
   const [projects, setProjects] = useState([]);
   const [projectTags, setProjectTags] = useState([]);
@@ -85,6 +94,8 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
     () => projectChanged(draft, isNew ? null : selectedProject),
     [draft, isNew, selectedProject],
   );
+  const draftKey = isNew ? "project:new" : selectedProject ? `project:${selectedProject.id}` : null;
+  useEffect(() => keepDraft(draftKey, dirty ? draft : null), [draftKey, dirty, draft]);
 
   const loadProjects = useCallback(async () => {
     const data = await api.projectsList({
@@ -130,7 +141,10 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
   }, [initialProjectId, isNew, selectedProject?.id]);
 
   function canLeaveCurrent() {
-    return !dirty || window.confirm("Leave without saving your changes to this project?");
+    if (!dirty) return true;
+    if (!window.confirm("Leave without saving your changes to this project?")) return false;
+    keepDraft(draftKey, null);
+    return true;
   }
 
   async function openProject(projectId, options = {}) {
@@ -140,7 +154,7 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
     try {
       const [data, tasksData] = await Promise.all([api.project(projectId), api.projectTasks(projectId, { includeDone: true })]);
       setSelectedProject(data.project);
-      setDraft(draftFromProject(data.project));
+      setDraft(keptDraft(`project:${projectId}`) ?? draftFromProject(data.project));
       setLinkedNotes(data.notes || []);
       setProjectTasks(tasksData.tasks || []);
       setIsNew(false);
@@ -156,10 +170,22 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
     setSelectedProject(null);
     setLinkedNotes([]);
     setProjectTasks([]);
-    setDraft(draftFromProject(null));
+    setDraft(keptDraft("project:new") ?? draftFromProject(null));
     setIsNew(true);
     setAttachNoteId("");
     setStatus("Unsaved changes");
+    setError("");
+    onProjectChange?.(null);
+  }
+
+  function leaveProject() {
+    if (!canLeaveCurrent()) return;
+    setSelectedProject(null);
+    setLinkedNotes([]);
+    setProjectTasks([]);
+    setDraft(draftFromProject(null));
+    setIsNew(false);
+    setStatus("");
     setError("");
     onProjectChange?.(null);
   }
@@ -211,8 +237,8 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
     setError("");
     try {
       const data = await api.archiveProject(selectedProject.id, !selectedProject.archived);
+      setDraft((current) => draftAfter(current, selectedProject, data.project));
       setSelectedProject(data.project);
-      setDraft(draftFromProject(data.project));
       await loadProjects();
     } catch (err) {
       setError(err.message || "Could not change the archive.");
@@ -225,6 +251,7 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
     setError("");
     try {
       await api.deleteWorkspaceProject(selectedProject.id);
+      keepDraft(draftKey, null);
       setSelectedProject(null);
       setLinkedNotes([]);
       setProjectTasks([]);
@@ -303,7 +330,7 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
   ];
 
   return (
-    <div className={`ws${projects.length || filtered || editing ? "" : " is-bare"}`}>
+    <div className={`ws${editing ? " is-open" : projects.length || filtered ? "" : " is-bare"}`}>
       <aside className="ws-rail">
         <header className="ws-rail-head">
           <div className="ws-rail-top"><h1 className="ws-rail-title">Projects</h1></div>
@@ -426,6 +453,7 @@ export default function Projects({ initialProjectId = null, onOpenNote, onOpenTa
           </div>
         ) : (
           <>
+            <BackToList to="Projects" onBack={leaveProject} />
             <div className="ws-toolbar">
               <div className="ws-toolbar-state">
                 {/* On the first tab the title is the field below, so it is not said twice. */}

@@ -566,7 +566,7 @@ html { --neo-press: opacity(.75); }
   .sidebar-collapse-button, .sidebar-palette-button, .sidebar-profile, .sidebar-rail-brand, .sidebar-rail-button,
   .sidebar-section-collapse, .sidebar-section-toggle, .sidebar-settings, .skills-remove, .skills-reset, .stg-switch,
   .system-nav button, .theme-card, .wf-add, .wf-days button, .wf-edit-tools button, .wf-examples button,
-  .ws-action, .ws-link, .ws-primary, .ws-row, .ws-save, .ws-search-clear, .ws-tab, a.rs-cite-src, button.ws-tile,
+  .ws-action, .ws-back, .ws-link, .ws-primary, .ws-row, .ws-save, .ws-search-clear, .ws-tab, a.rs-cite-src, button.ws-tile,
   .chat-newest button, .message-memory button, .memory-quiet, .memory-place
 ):not(:disabled):not([aria-disabled="true"]):active { filter: var(--neo-press); }
 /* A disclosure header can hold its own buttons (a project's delete), so it dims
@@ -1202,11 +1202,12 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .neo-dialog .llm-route-cloud p { margin: 0; color: var(--neo-body); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 
 .profile-picker { height: 100vh; height: 100dvh; display: flex; align-items: center; justify-content: center; overflow-y: auto; background: var(--neo-bg); padding: 48px 24px; }
-.profile-shell { position: relative; z-index: 1; width: min(100%, 668px); margin: auto; }
-.profile-shell-unlock, .profile-shell-create, .profile-shell-delete { width: min(100%, 420px); }
+/* One solid sheet, like the dialogs: words of a screen that is mostly words cannot stand in the scene. */
+.profile-shell { position: relative; z-index: 1; width: min(100%, 668px); margin: auto; border: 1px solid transparent; border-radius: 10px; background: linear-gradient(var(--neo-sheet), var(--neo-sheet)) padding-box, var(--neo-lit); box-shadow: var(--neo-cast); padding: 28px 32px 30px; }
+.profile-shell-unlock, .profile-shell-create, .profile-shell-delete { width: min(100%, 440px); }
 .profile-brand { display: flex; align-items: center; gap: 10px; width: max-content; color: var(--neo-fg-2); font-size: 18px; font-weight: 700; letter-spacing: -.04em; }
 .profile-brand .neo-logo-mark { width: 28px; height: 28px; }
-.profile-intro { margin: 50px 0 28px; }
+.profile-intro { margin: 34px 0 24px; }
 .profile-intro h1, .profile-identity h1 { margin: 0; color: var(--neo-fg-2); font-size: 28px; font-weight: 600; letter-spacing: -.045em; line-height: 1.2; overflow-wrap: anywhere; }
 .profile-intro p, .profile-identity p { margin: 9px 0 0; color: var(--neo-fg-9); font-size: 14px; line-height: 1.5; }
 .profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -1226,7 +1227,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .profile-guest-action button { display: inline-flex; align-items: center; gap: 7px; border: 0; background: transparent; padding: 2px 0; color: var(--neo-fg-6); font-size: 13px; font-weight: 500; }
 .profile-guest-action button:hover, .profile-guest-action button:focus-visible { color: var(--neo-fg-1); }
 .profile-guest-action small { color: var(--neo-fg-10); font-size: 12px; }
-.profile-back { display: inline-flex; align-items: center; gap: 9px; margin: 44px 0 30px; border: 0; background: transparent; padding: 3px 0; color: var(--neo-fg-8); font-size: 13px; }
+.profile-back { display: inline-flex; align-items: center; gap: 9px; margin: 28px 0 22px; border: 0; background: transparent; padding: 3px 0; color: var(--neo-fg-8); font-size: 13px; }
 .profile-back span { font-size: 18px; line-height: 1; }
 .profile-back:hover, .profile-back:focus-visible { color: var(--neo-fg-1); }
 .profile-identity h1 { margin-top: 20px; }
@@ -1252,7 +1253,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .profile-delete-intro p { color: var(--neo-fg-8); }
 .profile-danger-button { border-color: var(--neo-danger-a45); background: var(--neo-danger-a10); color: var(--neo-danger-bright); }
 .profile-danger-button:hover:not(:disabled), .profile-danger-button:focus-visible { border-color: var(--neo-danger); background: var(--neo-danger-a16); }
-.profile-form-intro { margin: 46px 0 0; }
+.profile-form-intro { margin: 0; }
 .profile-picture-input { position: relative; display: flex; align-items: center; gap: 13px; min-height: 74px; border: 1px dashed var(--neo-line-bright); border-radius: 6px; background: var(--neo-panel); padding: 10px 12px; cursor: pointer; }
 .profile-picture-input:hover, .profile-picture-input:focus-within { border-color: var(--neo-fg-14); }
 .profile-picture-preview { display: grid; flex: 0 0 auto; place-items: center; width: 48px; height: 48px; border-radius: 50%; background: var(--neo-bg); color: var(--neo-fg-3); font-size: 22px; }
@@ -1271,6 +1272,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .calendar-proposal-card { display: grid; gap: 8px; margin-top: 10px; border: 1px solid var(--neo-line-bright); border-radius: 6px; padding: 12px; }
 .calendar-proposal-title { color: var(--neo-text); font-size: 12px; }
 .calendar-proposal-when { color: var(--neo-fg-11); font: 12px var(--neo-font-text); }
+.calendar-proposal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .calendar-proposal-status { color: var(--neo-fg-10); font-size: 12px; }
 .calendar-proposal-status.success { color: var(--neo-success); }
 .calendar-proposal-status.error { color: var(--neo-danger); }
@@ -1374,13 +1376,13 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
   .modal-backdrop { padding: 10px; }
   .neo-dialog { max-height: calc(100vh - 20px); padding: 0 16px 18px; }
   .profile-picker { align-items: flex-start; padding: 24px 18px; }
-  .profile-shell { margin: 0 auto; }
-  .profile-intro { margin-top: 40px; }
+  .profile-shell { margin: 0 auto; padding: 22px 20px 24px; }
+  .profile-intro:not(.profile-form-intro) { margin-top: 28px; }
   .profile-grid { grid-template-columns: 1fr; }
   .profile-option { min-height: 66px; }
   .profile-actions { align-items: flex-start; flex-direction: column; gap: 19px; }
   .profile-guest-action { justify-items: start; }
-  .profile-back { margin-top: 36px; }
+  .profile-back { margin-top: 24px; }
 }
 
 /* What several screens share. The list and detail frame of Files, Projects and Repositories
@@ -2207,7 +2209,7 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
 .agent-approval-head { display: flex; flex-direction: column; }
 .agent-approval-head strong { color: var(--neo-fg-9); font-size: 13px; font-weight: 500; }
 .agent-approval-summary { margin: 2px 0 6px; color: var(--neo-fg-1); font: 600 18px/1.35 var(--neo-font-display); overflow-wrap: anywhere; }
-.agent-approval-reason { margin: 0; color: var(--neo-fg-4); font-size: 14px; line-height: 1.55; }
+.agent-approval-reason { margin: 0; color: var(--neo-fg-4); font-size: 14px; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; }
 .agent-approval-args { margin-top: 12px; max-height: 220px; }
 .agent-approval-scope { display: grid; gap: 6px; margin-top: 12px; color: var(--neo-fg-8); font-size: 13px; }
 .agent-approval-scope input { height: 34px; padding: 0 10px; font-size: 13px; }

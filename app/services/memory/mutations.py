@@ -97,6 +97,7 @@ from app.services.memory.planner import (
 )
 from app.services.memory.policy import candidate_persistence_decision, classify_sensitivity
 from app.services.memory.taxonomy import Cardinality, MemoryType
+from app.services.memory.timeline import erased_since
 from app.services.memory.tombstones import (
     TombstoneSnapshot,
     resurrection_blocked,
@@ -687,6 +688,8 @@ class MemoryMutationService:
     def persist_extraction_candidate(
         self,
         command: PersistExtractionCandidateCommand,
+        *,
+        said_at: datetime | None = None,
     ) -> CandidatePersistenceResult:
         if command.owner_id != self.owner_id:
             return CandidatePersistenceResult(
@@ -743,6 +746,14 @@ class MemoryMutationService:
                 owner_id=self.owner_id,
                 database_identity=self.database_identity,
             )
+            if said_at is not None and erased_since(session, self.owner_id, said_at):
+                # Whoever forgets everything at this very moment is not asked about it again.
+                return CandidatePersistenceResult(
+                    outcome=CandidatePersistenceOutcome.REJECTED,
+                    owner_id=self.owner_id,
+                    candidate_id=UUID(normalized.candidate_id),
+                    reason="erased_after_it_was_said",
+                )
             existing = repository.get_candidate(normalized.candidate_id)
             if existing is not None:
                 return CandidatePersistenceResult(

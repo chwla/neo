@@ -34,8 +34,8 @@ API it talks to see [backend.md](backend.md).
 - **Tailwind 3 is present only for its preflight reset** (and `width`). The interface is
   written in hand-authored CSS in `src/index.css`; colours are CSS custom properties.
 - Libraries: **TipTap 3** (notes editor and extensions), **marked** (markdown in notes),
-  **perfect-freehand** (sketches), **three** (a chat background effect). Chat markdown is rendered
-  by Neo's own small renderer (`markdown.js`), not a library.
+  **perfect-freehand** (sketches). Chat markdown is rendered by Neo's own small renderer
+  (`markdown.js`), not a library, and the chat backgrounds are Neo's own drawing code.
 - One service worker, `neo-notifications-sw.js`, registered by `main.jsx` only so iOS can show
   reminder notifications; it caches nothing. `main.jsx` unregisters any other worker left by
   older builds and clears Cache Storage. The app renders under `React.StrictMode`, so effects
@@ -219,11 +219,14 @@ A full Apple-Notes-style app in `src/notes/` plus `Notes.jsx`.
   colours and every other token is mixed from them. Themes are selected by `data-theme` on
   `<html>`; **no attribute means the default (Crimson)**.
 - **Themes** are listed in `themes.js` (`crimson`, `phosphor`, `cyberpunk`, `amber`, `ice`,
-  `mono`, `indigo`, `paper`). `themes.js` is only the picker's data; the stylesheet owns the
+  `mono`, `indigo`, `sakura`, `lagoon`, `dusk`, `paper`). `themes.js` is only the picker's data; the stylesheet owns the
   palette. A theme with a swatch but no `[data-theme]` block fails a test. Ids are stored in the
   profile database and must not be renamed.
-- **Backgrounds** (`backgrounds/`): `none`, `jellyfish` (default), `stars`, `rain`, `gradient`,
-  each with intensity (subtle/medium/vivid). `engine.js` is the **single animation loop**: it owns
+- **Backgrounds** (`backgrounds/`): `tide` (Moonlit sea, the default), `jellyfish`, `aurora`,
+  `blackhole`, `galaxy`, `silk`, `koi`, `petals`, `stars`, `rain`, `gradient` and `none`, each
+  with intensity (subtle/medium/vivid). Some are drawn on a canvas, the ones that fill the window
+  by the graphics chip (`shader.js`); without one those stand still, or give way to `gradient`
+  where the browser has no WebGL. `engine.js` is the **single animation loop**: it owns
   sizing, DPR, resize, frame loop, tab visibility, reduced motion, theme changes and teardown;
   effect modules just draw. `renderBudget.js` adapts cost to the device. Diagnostics code is
   folded out of production builds via `import.meta.env`.

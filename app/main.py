@@ -299,6 +299,11 @@ ANOTHER_PROFILE = (
 )
 
 
+ANOTHER_PROFILE_TO_READ = (
+    "Neo is open for another profile in another tab. Reload this page to go on."
+)
+
+
 class ProfileSessionMiddleware(BaseHTTPMiddleware):
     """Authenticate the account-profile session, then bind the request to its database.
 
@@ -321,17 +326,22 @@ class ProfileSessionMiddleware(BaseHTTPMiddleware):
                 )
             return await call_next(request)
         # All tabs share one session. A page still showing another profile must not change
-        # this one: "Forget everything" there meant the memories that are on that page.
+        # this one: "Forget everything" there meant the memories that are on that page. Nor
+        # may it show what is in this one under the other's name.
         shown = request.headers.get("x-neo-profile", "")
+        reads = request.method in {"GET", "HEAD"}
         if (
             shown and shown != str(session["id"])
-            and request.method not in {"GET", "HEAD"}
             and (
                 requires_authenticated_profile(request.url.path)
-                or request.url.path in OF_THE_OPEN_PROFILE
+                or (not reads and request.url.path in OF_THE_OPEN_PROFILE)
             )
         ):  # fmt: skip
-            return JSONResponse(status_code=409, content={"detail": ANOTHER_PROFILE})
+            return JSONResponse(
+                status_code=409,
+                content={"detail": ANOTHER_PROFILE_TO_READ if reads else ANOTHER_PROFILE},
+                headers={"X-Neo-Another-Profile": "1"},
+            )
         bootstrap_csrf = (
             secrets.token_urlsafe(32)
             if request.method in {"GET", "HEAD"} and not request.cookies.get(CSRF_COOKIE)

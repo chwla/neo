@@ -679,7 +679,8 @@ def _stream_cursor(store: AppStore, chat_id: int, active: dict[str, object] | No
 def _tidying_settings():
     """The settings for taking a deleted or changed message out of memory.
 
-    That happens while the person has memory turned off, too: what came from a chat goes with it.
+    That happens while the person has memory turned off, too: a memory never points at a message
+    that is gone. The memory itself stays until the person forgets it.
     """
 
     with choices.managed_by_owner():
@@ -972,7 +973,7 @@ def _chat_service(
         ),
         effort=effort,
     )
-    service.asked = asked
+    service.answers_by(asked)
     return service
 
 
@@ -2658,14 +2659,20 @@ def _remember_from_task(
         if payload.memory_enabled and not payload.memory_incognito and choices.on():
             if turn_may_contain_memory(prompt) and would_need_a_yes(engine):
                 agent_store.note_on_anchor(anchor_id, "memory_plan", "ask")
-        _generation_service(
+        service = _generation_service(
             db,
             chat,
             payload.llm_id,
             memory_enabled=payload.memory_enabled,
             memory_incognito=payload.memory_incognito,
             asked="agent" if engine == "neo" else engine,
-        )._extract_after_response(
+        )
+        # Written down before it starts, like that of a reply: a later turn goes by it when
+        # Neo stops first, or when the message has to wait for its own model.
+        agent_store.note_on_anchor(
+            anchor_id, "memory_extraction", service._extraction_planned(message_id)
+        )
+        service._extract_after_response(
             prompt,
             chat_id=chat.id,
             message_id=message_id,
@@ -3473,9 +3480,30 @@ def delete_chat(
             runtime = _tidying_runtime(profile)
             for message in user_messages:
                 _detach_sources_for_message(runtime, store.db, message.id, reason="deletion")
+    ended = _end_agent_runs([chat_id])
     store.delete_chat(chat_id)
     store.db.commit()
+    if ended and profile is not None:
+        _pump_turn_queue(profile)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _end_agent_runs(chat_ids: list[int]) -> int:
+    """Stop what an agent still does in these chats, or asks there: nobody could see it any
+    more, or answer. Returns how many were stopped."""
+
+    going = [
+        str(run["id"])
+        for chat_id in chat_ids
+        for run in agent_store.sessions_for_chat(chat_id)
+        if run["status"] in agent_store.ACTIVE_STATUSES
+    ]
+    if going:
+        from app.services.agent_core.service import AgentCoreService
+
+        for session_id in going:
+            AgentCoreService().cancel(session_id)
+    return len(going)
 
 
 def _list_chat_projects(store: StoreDependency) -> list[ProjectRead]:
@@ -3511,10 +3539,15 @@ def _update_chat_project(
     return ProjectRead.model_validate(project)
 
 
-def _delete_chat_project(project_id: int, store: StoreDependency) -> Response:
-    _get_required_project(store, project_id)
+def _delete_chat_project(
+    project_id: int, store: StoreDependency, profile: dict | None = None
+) -> Response:
+    project = _get_required_project(store, project_id)
+    ended = _end_agent_runs([chat.id for chat in project.chats])
     store.delete_project(project_id)
     store.db.commit()
+    if ended and profile is not None:
+        _pump_turn_queue(profile)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -3583,5 +3616,5 @@ def update_chat_project(
 
 
 @router.delete("/chat-projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_chat_project(project_id: int, store: StoreDependency) -> Response:
-    return _delete_chat_project(project_id, store)
+def delete_chat_project(project_id: int, request: Request, store: StoreDependency) -> Response:
+    return _delete_chat_project(project_id, store, session_for(request))

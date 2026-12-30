@@ -51,6 +51,7 @@ from app.services.git.service import GitContextService
 from app.services.llm import ChatTurn, LLMChatResult, LLMClient, LLMMessage, call_label
 from app.services.llm_registry.engines import NATIVE_ENGINE_KEY
 from app.services.memory import choices, shelf
+from app.services.memory.chat_model_extraction import SaidToAnother, said_to
 from app.services.memory.contracts import SourceKind
 from app.services.memory.correction_resolver import NOTHING_FITS
 from app.services.memory.direct_answer import DirectMemoryAnswerService
@@ -642,6 +643,9 @@ class NeoChatService:
 
     #: The route whose model sees the message, or the coding app that does.
     asked: str | None = None
+
+    #: Who that was when the turn began. The route may lead to another model by its end.
+    _answered_by: str | None = None
 
     def __init__(
         self,
@@ -1411,7 +1415,7 @@ class NeoChatService:
                 message_id=user_message.id,
             )
         calendar_result = None
-        if gallery is None and search_intent.kind is SearchIntentKind.CALENDAR:
+        if gallery is None and self._about_the_calendar(prompt, search_intent):
             calendar_started = time.perf_counter()
             calendar_result = self.calendar_context.handle_prompt(
                 prompt, llm=self.calendar_llm, timezone=timezone, locale=locale
@@ -2130,7 +2134,7 @@ class NeoChatService:
                 message_id=routing_message_id,
             )
         calendar_result = None
-        if gallery is None and search_intent.kind is SearchIntentKind.CALENDAR:
+        if gallery is None and self._about_the_calendar(prompt, search_intent):
             calendar_started = time.perf_counter()
             calendar_result = self.calendar_context.handle_prompt(
                 prompt, llm=self.calendar_llm, timezone=timezone, locale=locale
@@ -2907,8 +2911,17 @@ class NeoChatService:
         return {
             "status": "scheduled",
             "source_message_id": str(message_id),
-            "asked": who_was_asked(self.asked),
+            "asked": self._who_answers(),
         }
+
+    def answers_by(self, asked: str | None) -> None:
+        """Say who answers this turn, before the answer begins (``asked``)."""
+
+        self.asked = asked
+        self._answered_by = who_was_asked(asked)
+
+    def _who_answers(self) -> str:
+        return who_was_asked(self.asked) if self._answered_by is None else self._answered_by
 
     def _extract_after_response(
         self,
@@ -2999,8 +3012,11 @@ class NeoChatService:
         message_id: int,
         assistant_message_id: int,
         transport: str,
+        asked: str | None = None,
     ) -> None:
         """Run one turn's extraction in the background and record how it ended.
+
+        ``asked``: the online model a message left over was said to, if not to this turn's.
 
         The reply's "scheduled" status is the journal: it is overwritten only when
         the run ends, so a process that stops first leaves it for
@@ -3016,6 +3032,7 @@ class NeoChatService:
         queued = time.monotonic()
         wants_saving = bool(asked_to_remember(request.user_message))
         wants_forgetting = asked_to_forget(request.user_message)
+        asked = self._who_answers() if asked is None else asked
         with _EXTRACTIONS_LOCK:
             _EXTRACTIONS_IN_FLIGHT.add(flight)
             _EXTRACTION_LINE.append(flight)
@@ -3031,6 +3048,7 @@ class NeoChatService:
 
         def run() -> None:
             changed = False
+            said_to.set(asked)  # this thread has a context of its own
             with _EXTRACTION_TURN:
                 _EXTRACTION_TURN.wait_for(
                     lambda: next(item for item in _EXTRACTION_LINE if item[0] == flight[0])
@@ -3045,11 +3063,11 @@ class NeoChatService:
                         queued=queued,
                         withdrawn=withdrawn,
                     )
-                except Preempted:
-                    # Shutting down before the engine was free, or no free memory for
-                    # the model. The reply still reads "scheduled" (or a "recovering"
-                    # claim, handed back here), which is what lets a later turn pick
-                    # it up again.
+                except (Preempted, SaidToAnother):
+                    # Shutting down before the engine was free, no free memory for the
+                    # model, or the chat is set to another one now. The reply still reads
+                    # "scheduled" (or a "recovering" claim, handed back here), which is
+                    # what lets a later turn pick it up again.
                     _ROUTING_LOG.info(
                         "memory_extraction_deferred chat_id=%s message_id=%s",
                         chat_id,
@@ -3214,7 +3232,7 @@ class NeoChatService:
                 # Read by an AI that is not on this computer, it waits for the one it was said to.
                 if elsewhere is None:
                     elsewhere = reads_elsewhere(self.asked)
-                if elsewhere and state.get("asked") != who_was_asked(self.asked):
+                if elsewhere and state.get("asked") != self._who_answers():
                     continue
                 if not _swap_extraction_state(session, message.id, original, claimed):
                     continue  # another turn took it first
@@ -3262,6 +3280,7 @@ class NeoChatService:
                     message_id=source.id,
                     assistant_message_id=message.id,
                     transport=transport,
+                    asked=state.get("asked") if elsewhere else None,
                 )
                 started += 1
         return started
@@ -3830,6 +3849,17 @@ class NeoChatService:
         self.last_search_intent = routed
         return routed
 
+    def _about_the_calendar(self, prompt: str, intent: ResolvedSearchIntent) -> bool:
+        """Whether the calendar is asked first. "Please delete the team lunch" says nothing of
+        a calendar, so the router takes it for talk, but there is a team lunch in it."""
+
+        if intent.kind is SearchIntentKind.CALENDAR:
+            return True
+        return (
+            intent.route in {"direct", "memory"} and len(prompt) <= 400
+            and not asks_for_a_text(prompt) and self.calendar_context.names_an_event(prompt)
+        )  # fmt: skip
+
     def stay_offline(self) -> None:
         """Answer from the conversation and what the model knows, whatever the words suggest."""
 
@@ -4382,6 +4412,9 @@ class NeoChatService:
 
         title = (pending.draft or {}).get("title") or pending.event_title or "that event"
         summary = describe_calendar_draft(pending.action, title, pending.draft)
+        if pending.repeats:
+            # Its card has a button for the one date and one for all of them.
+            summary = f"**{title}** repeats, so the proposal above asks which dates you mean."
 
         if decision.outcome == "modify":
             # The old draft is never executed -- but the proposal the user is
@@ -4397,6 +4430,7 @@ class NeoChatService:
                 event_id=pending.event_id,
                 event_title=pending.event_title,
                 draft=pending.draft,
+                occurrence=pending.occurrence,
             )
             if modified is not None:
                 return modified
@@ -4411,6 +4445,10 @@ class NeoChatService:
                 "on the proposal above.",
             )
 
+        if pending.repeats:
+            return self._proposal_reask(
+                pending, f"{summary} Use its buttons, or tell me what to change."
+            )
         if decision.outcome == "confirm":
             return self._proposal_reask(
                 pending,
@@ -5616,7 +5654,8 @@ def _hand_back_extraction(database, message_id: int) -> None:
         _swap_extraction_state(
             session, message_id, original,
             {"status": "scheduled", "source_message_id": state.get("source_message_id"),
-             "attempts": max(0, int(state.get("attempts") or 0) - 1)},
+             "attempts": max(0, int(state.get("attempts") or 0) - 1),
+             **({"asked": state["asked"]} if "asked" in state else {})},
         )
 
 

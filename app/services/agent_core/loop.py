@@ -1081,6 +1081,9 @@ class AgentLoop:
         if (left := _only_in_the_field(session_id)) and not self._was_told(session_id, left):
             self._tell(session_id, left)
             return None
+        if number := _never_shown(session_id):
+            self._tell(session_id, f"{number} {_NOT_SHOWN}")
+            return None
         transcript = _to_llm_messages(store.list_messages(session_id))
         self._emit(session_id, events.STATUS, {"content": "Checking whether the task is complete"})
         in_apps = _steps_in_apps(session_id)
@@ -1150,6 +1153,51 @@ def _only_in_the_field(session_id: str) -> str:
             "sent, do that now with the button for it. If it belongs right there, say what you did."
         )
     return ""
+
+
+_NOT_SHOWN = (
+    "was not shown by any app. Look there again, and tell the user what the app really shows. If "
+    "it did not work, say so. If you worked the number out yourself, say that you did."
+)
+_NUMBER = re.compile(r"\d+(?:[.,\u00a0\u202f' ]\d+)*")
+
+
+def _never_shown(session_id: str) -> str:
+    """A number in the answer about somebody's apps that stood nowhere, or "". Said once.
+
+    The calculator showed 0, because its first number never arrived, and the run told the person
+    the right product: the model had done the sum in its head.
+    """
+
+    if _steps_in_apps(session_id) is None:
+        return ""
+    messages = store.list_messages(session_id)
+    if any(_NOT_SHOWN in str(row["content"]) for row in messages if row["role"] == "user"):
+        return ""
+    seen: set[str] = set()
+    for row in messages:
+        if row["role"] in {"user", "tool"}:
+            # "[42] button" is what Neo calls a button, and no number that an app shows.
+            for one in _NUMBER.findall(re.sub(r"\[\d+\]", " ", row["content"] or "")):
+                seen |= _written(one) | set(re.split(r"\D+", one))
+    answer = next((row["content"] for row in reversed(messages) if row["role"] == "assistant"), "")
+    for number in _NUMBER.findall(answer or ""):
+        ways = _written(number)
+        cut = {one for one in ways if re.search(r"[.,]", number)}  # 3.14 for 3.14159
+        if len(max(ways, key=len)) > 1 and not ways & seen and not any(
+            known.startswith(one) for one in cut for known in seen
+        ):
+            return number
+    return ""
+
+
+def _written(number: str) -> set[str]:
+    """The digits of a number, also without the zeros at the end of its decimals."""
+
+    ways = {re.sub(r"\D", "", number)}
+    if re.search(r"[.,]\d{1,2}$", number):
+        ways.add(re.sub(r"\D", "", re.sub(r"[.,]?0+$", "", number)))
+    return ways - {""}
 
 
 def _goes_in_circles(session_id: str) -> bool:

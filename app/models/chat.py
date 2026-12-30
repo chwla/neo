@@ -6,6 +6,7 @@ from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text,
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.db.base import Base
+from app.db.numbers import given_once
 from app.models.mixins import TimestampMixin
 from app.services.memory import copies
 from app.services.memory.copies import WithheldJSON, WithheldText
@@ -275,3 +276,7 @@ class ChatEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+given_once(Chat)
+given_once(ChatMessage)

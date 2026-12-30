@@ -37,6 +37,7 @@ import { localTzOffset, matchesRules } from "./smartRules.js";
 import { liveRow, markdownManager, newNoteDoc, noteToDoc, projectNote } from "./projection.js";
 import {
   createJournal,
+  forgetGuests,
   holdTabLock,
   indexedDbJournalAdapter,
   liveTabIds,
@@ -66,10 +67,10 @@ const controllers = new Map();
 let lockModule = null;
 const loadLock = () => (lockModule ??= import("./lockTransitions.js"));
 
-export function notesController(profileId) {
+export function notesController(profileId, options) {
   let controller = controllers.get(profileId);
   if (!controller) {
-    controller = createNotesController(profileId);
+    controller = createNotesController(profileId, options);
     controllers.set(profileId, controller);
   }
   return controller;
@@ -187,7 +188,7 @@ function readLastView() {
   return null;
 }
 
-export function createNotesController(profileId) {
+export function createNotesController(profileId, { guest = false } = {}) {
   const listeners = new Set();
   let state = {
     profileId,
@@ -475,8 +476,10 @@ export function createNotesController(profileId) {
 
 
   async function start() {
-    const adapter = (await indexedDbJournalAdapter(profileId)) ?? null;
-    if (!adapter) {
+    // Nothing of a guest stays behind in the browser.
+    const adapter = guest ? null : await indexedDbJournalAdapter(profileId);
+    forgetGuests();
+    if (!adapter && !guest) {
       set({ notice: "This browser isn't keeping a local copy of unsaved notes. Changes are still saved to Neo." });
     }
     journal = createJournal(adapter ?? memoryJournalAdapter(), { tabId });
@@ -520,7 +523,7 @@ export function createNotesController(profileId) {
     if (!journal) return;
     try {
       const outcomes = await replayJournal({ journal, transport: transportFor(), live: await liveTabIds(), project: projectDoc });
-      const recovered = outcomes.filter((item) => item.result !== "deferred");
+      const recovered = outcomes.filter((item) => item.result === "saved" || item.result === "conflict");
       if (recovered.length) {
         set((current) => ({ recovered: [...current.recovered, ...recovered] }));
         showToast({ text: recovered.length === 1 ? "Recovered 1 unsaved change." : `Recovered ${recovered.length} unsaved changes.` });
@@ -564,7 +567,7 @@ export function createNotesController(profileId) {
     if (!message || message.tabId === tabId) return;
     if (message.type === "flush") {
       // Another tab is about to lock this note: whatever is unsaved here goes first.
-      const key = state.session?.id === message.id ? state.session.key : message.id;
+      const key = keyFor(message.id);
       if (saver?.isTracked(key)) {
         captureSession();
         saver.flush(key, { strict: true }).catch(() => {});
@@ -579,7 +582,56 @@ export function createNotesController(profileId) {
     openNote(message.id, { quiet: true });
   }
 
-  function sessionFromNote(note, key = note.id) {
+  /** What the saver follows a note of the server as. */
+  const keyFor = (id) => saver?.keyOf(id) ?? id;
+
+  /** What was typed here and no save has carried yet, or null. */
+  function unsent(key) {
+    return saver?.isDirty(key) ? saver.latestSnapshot(key) : null;
+  }
+
+  /** A note this tab holds no copy of, from what was typed in it: opening it needs no server. */
+  function noteFromUnsent(id) {
+    const key = keyFor(id);
+    const snapshot = unsent(key);
+    if (!snapshot) return null;
+    const known = { ...state.items[id], id, revision: saver.revision(key) ?? 0 };
+    if (!snapshot.cipher) return { ...known, content_format: saver.format(key) };
+    return { ...known, content_format: "encrypted", cipher: snapshot.cipher, lock_key_version: snapshot.lock_key_version };
+  }
+
+  /** The note as the server has it now is what the next edit starts from, unless one is waiting. */
+  function follow(note) {
+    const key = keyFor(note.id);
+    if (!saver?.isTracked(key) || saver.isDirty(key) || note.revision < saver.revision(key)) return;
+    const locked = note.content_format === "encrypted";
+    saver.setFormat(key, locked ? "encrypted" : "rich", note.revision);
+    if (locked) saver.forgetPlaintext(key);
+  }
+
+  function sessionFromNote(note, key = keyFor(note.id)) {
+    const waiting = saver?.blocked(key);
+    const blocked = waiting?.kind ?? null;
+    const blockedDetail = waiting?.detail ?? null;
+    const held = Boolean(blocked && blocked !== "invalid");
+    const typed = unsent(key);
+    if (typed?.doc && saver.format(key) !== "encrypted") {
+      // Newer than any copy of the note: showing the copy would have the next edit undo it.
+      summaries.set(key, typed.summary ?? null);
+      return {
+        key,
+        id: note.id,
+        note,
+        doc: typed.doc,
+        lossy: false,
+        reasons: [],
+        format: "rich",
+        readOnly: held || Boolean(note.deleted),
+        blocked,
+        blockedDetail,
+        token: `${note.id}:${note.revision}:${Date.now()}`,
+      };
+    }
     if (note.content_format === "encrypted") {
       lockVersions.set(note.id, note.lock_key_version);
       // Shown locked; `showSession` opens it when the keys are there.
@@ -593,8 +645,8 @@ export function createNotesController(profileId) {
         format: "encrypted",
         locked: true,
         readOnly: true,
-        blocked: null,
-        blockedDetail: null,
+        blocked,
+        blockedDetail,
         token: `${note.id}:${note.revision}:locked`,
       };
     }
@@ -608,15 +660,16 @@ export function createNotesController(profileId) {
       lossy,
       reasons,
       format: note.content_format,
-      readOnly: lossy || note.deleted,
-      blocked: null,
-      blockedDetail: null,
+      readOnly: held || lossy || note.deleted,
+      blocked,
+      blockedDetail,
       token: `${note.id}:${note.revision}:${Date.now()}`,
     };
   }
 
   /** Show a note; a locked one is decrypted into the session if its key is open. */
   function showSession(note) {
+    follow(note);
     const session = sessionFromNote(note);
     set({ session });
     if (session.format === "encrypted") revealLocked(session);
@@ -640,7 +693,11 @@ export function createNotesController(profileId) {
     const key = keys.keyFor(version);
     if (!key) return;
     try {
-      const payload = await openContent(key, session.note.id, version, cipher);
+      // Typed while it was open, and the key still is: that text is the newest there is.
+      const typed = unsent(session.key);
+      const payload = typed?.doc
+        ? { format: "rich", doc: typed.doc, summary: typed.summary ?? null }
+        : await openContent(key, session.note.id, version, cipher);
       if (state.session?.token !== session.token) return;
       let doc = payload.doc;
       let lossy = false;
@@ -648,7 +705,7 @@ export function createNotesController(profileId) {
       if (payload.format === "markdown") {
         ({ doc, lossy, reasons } = noteToDoc({ title: session.note.title, body: payload.body, tags: payload.tags ?? [] }, markdownManager()));
         keepOriginal.add(session.id);
-      } else {
+      } else if (!unsent(session.key)) {
         keepOriginal.delete(session.id);
       }
       summaries.set(session.key, payload.summary ?? null);
@@ -659,7 +716,7 @@ export function createNotesController(profileId) {
           lossy,
           reasons,
           locked: false,
-          readOnly: lossy || Boolean(session.note.deleted),
+          readOnly: lossy || Boolean(session.note.deleted) || Boolean(session.blocked && session.blocked !== "invalid"),
           note: { ...session.note, summary: payload.summary ?? null },
           token: `${session.id}:${session.note.revision}:open`,
         },
@@ -701,7 +758,7 @@ export function createNotesController(profileId) {
     openAbort = abort;
     if (!quiet) leaveSession();
     set({ selection: { key: id, id } });
-    const cached = cache.get(id);
+    const cached = cache.get(id) ?? noteFromUnsent(id);
     if (cached) showSession(cached);
     else if (!quiet) set({ session: { key: id, id, loading: true, note: state.items[id] ?? null, token: `loading:${id}` } });
     try {
@@ -1009,7 +1066,7 @@ export function createNotesController(profileId) {
   async function trash(id) {
     const item = state.items[id];
     // Its newest content first, then the delete.
-    const key = state.session?.id === id ? state.session.key : id;
+    const key = keyFor(id);
     if (saver?.isTracked(key)) await saver.flush(key, { strict: true }).catch(() => {});
     if (state.session?.id === id) closeSession();
     trashing.add(id);
@@ -1071,7 +1128,7 @@ export function createNotesController(profileId) {
   }
 
   async function duplicate(id) {
-    const key = state.session?.id === id ? state.session.key : id;
+    const key = keyFor(id);
     if (saver?.isTracked(key)) await saver.flush(key, { strict: true }).catch(() => {});
     try {
       const { note } = await api.duplicateNote(id);
@@ -1254,6 +1311,7 @@ export function createNotesController(profileId) {
     if (!session) return;
     const key = session.key;
     if (session.blocked === "gone" || choice === "new-note") {
+      if (saver.format(key) === "encrypted" || session.format === "encrypted") return keepGoneLocked(session);
       const snapshot = projectNoteForSave(key);
       const created = await api.createNote({
         ...snapshot,
@@ -1308,6 +1366,39 @@ export function createNotesController(profileId) {
     await reloadSession();
   }
 
+  /** A locked note that is gone from Neo becomes a new note that is locked too, never a readable one. */
+  async function keepGoneLocked(session) {
+    const typed = saver.latestSnapshot(session.key);
+    const version = typed?.lock_key_version ?? lockVersions.get(session.id) ?? session.note.lock_key_version;
+    const key = version == null ? null : keys.keyFor(version);
+    if (!key) return askPassword("new-note");
+    try {
+      const content = typed?.doc
+        ? { format: "rich", doc: typed.doc, summary: typed.summary ?? null }
+        : await openContent(key, session.id, version, typed?.cipher ?? session.note.cipher);
+      const title = (typed?.doc && liveRow(typed.doc).title.slice(0, 200)) || typed?.title || session.note.title || "";
+      const { createLocked } = await loadLock();
+      const note = await createLocked({
+        api,
+        writeId: `create:recovered-${session.key}`,
+        folderId: session.note?.folder_id,
+        empty: projectDoc({ type: "doc", content: [{ type: "heading", attrs: { level: 1 }, ...(title && { content: [{ type: "text", text: title }] }) }] }),
+        title,
+        content,
+        key,
+        keyVersion: version,
+      });
+      // Only now, with all of it stored, may the copy on this device go.
+      await saver.discard(session.key);
+      keepOriginal.delete(session.id);
+      remember(note);
+      upsertItem(note);
+      await openNote(note.id, { quiet: true });
+    } catch (error) {
+      showToast({ text: `Couldn't save it as a new note. Your version is still on this device. ${error?.message || ""}`.trim() });
+    }
+  }
+
   function projectNoteForSave(key) {
     const snapshot = saver?.latestSnapshot(key);
     const doc = snapshot?.doc ?? state.session?.doc ?? newNoteDoc("title");
@@ -1356,6 +1447,7 @@ export function createNotesController(profileId) {
     if (prompt.then === "lock") await lockCurrent();
     else if (prompt.then === "remove") await removeLockCurrent();
     else if (prompt.then === "keep-edit") await keepLockedEdit();
+    else if (prompt.then === "new-note") await resolve("new-note");
     else if (session?.format === "encrypted") {
       if (keys.keyFor(session.note.lock_key_version)) revealLocked(session);
       else set({ lockPrompt: { mode: "earlier", then: "open", error: "" } });

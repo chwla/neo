@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
 import { Modal } from "./App.jsx";
@@ -7,6 +7,7 @@ import FolderBrowser from "./FolderBrowser.jsx";
 import GitCheckpoints from "./GitCheckpoints.jsx";
 import TestRunner from "./TestRunner.jsx";
 import Icon from "./WorkspaceIcon.jsx";
+import BackToList from "./BackToList.jsx";
 import "./workspace.css";
 
 function formatBytes(value) {
@@ -50,6 +51,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
   const [language, setLanguage] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [unread, setUnread] = useState("");
   const [projects, setProjects] = useState([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [registering, setRegistering] = useState(false);
@@ -61,18 +63,32 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
     setRepos(data.repos || []);
   }, [projectId]);
 
+  const asked = useRef(0);
+  const shown = useRef(null);
+  shown.current = selected?.id ?? null;
   const loadFiles = useCallback(async (repoId) => {
     if (!repoId) return;
-    const data = await api.repoFiles(repoId, { q: query, extension, language });
-    setFiles(data.files || []);
+    const turn = ++asked.current;
+    try {
+      const data = await api.repoFiles(repoId, { q: query, extension, language });
+      if (turn !== asked.current) return;
+      setFiles(data.files || []);
+      setUnread("");
+    } catch (error) {
+      // Never another folder's files, or those of the search before, under this one's name.
+      if (turn !== asked.current) return;
+      setFiles([]);
+      setUnread(error.message);
+    }
   }, [extension, language, query]);
 
   useEffect(() => { loadRepos().catch((error) => setMessage(error.message)); }, [loadRepos]);
   useEffect(() => {
     if (!compact) api.projectsList({ limit: 100 }).then((data) => setProjects(data.projects || [])).catch(() => {});
   }, [compact]);
+  useEffect(() => { asked.current += 1; setFiles([]); setUnread(""); }, [selected?.id]);
   useEffect(() => {
-    if (selected?.id) loadFiles(selected.id).catch((error) => setMessage(error.message));
+    if (selected?.id) loadFiles(selected.id);
   }, [loadFiles, selected?.id]);
 
   async function register(event) {
@@ -85,7 +101,8 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
         project_id: projectId || selectedProjectId || null, confirm: true, access,
       });
       setPath(""); setName(""); setAccess(""); setSelected(data.repo); setRegistering(false);
-      await loadRepos(); await loadFiles(data.repo.id);
+      await loadRepos();
+      if (shown.current === data.repo.id) await loadFiles(data.repo.id); // the person may have gone on
       setMessage(access === "live"
         ? "Added. Neo works in this folder itself."
         : "Added. Neo works on a copy, and your folder stays as it is.");
@@ -155,6 +172,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
     </div>
   ) : (
     <>
+      <BackToList to="Repositories" onBack={() => setSelected(null)} />
       <div className="ws-toolbar">
         <div className="ws-toolbar-state">
           <span className="ws-toolbar-title">{selected.name}</span>
@@ -211,7 +229,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
                 </select>
               </div>
               {files.length === 0 ? (
-                <p className="ws-empty-line">No files match.</p>
+                <p className="ws-empty-line" role={unread ? "alert" : undefined}>{unread || "No files match."}</p>
               ) : (
                 <div className="ws-tiles">
                   {files.map((item) => (
@@ -282,7 +300,7 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
   }
 
   return (
-    <div className="ws">
+    <div className={`ws${selected ? " is-open" : repos.length || registering ? "" : " is-bare"}`}>
       <aside className="ws-rail">
         <header className="ws-rail-head">
           <div className="ws-rail-top"><h1 className="ws-rail-title">Repositories</h1></div>

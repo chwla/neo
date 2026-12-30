@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
 from app.core.config import get_settings
+from app.services.files.safety import sanitize_filename, shown_name
 
 logger = logging.getLogger(__name__)
 
@@ -388,14 +390,17 @@ def list_files(
             where.append("lower(coalesce(f.extension, '')) = ?")
             params.append(extension.lower().lstrip("."))
         if q:
-            like = f"%{q.lower()}%"
+            # SQLite knows small and capital letters in plain Latin only.
+            conn.create_function("folded", 1, _folded, deterministic=True)
+            like, name_like = f"%{q.lower()}%", f"%{_folded(q)}%"
             where.append(
-                "(lower(f.filename) LIKE ? OR lower(f.display_name) LIKE ? "
+                "(folded(f.filename) LIKE ? OR folded(f.display_name) LIKE ? "
+                "OR folded(f.original_filename) LIKE ? "
                 "OR lower(coalesce(f.extension, '')) LIKE ? "
-                "OR lower(coalesce(f.extracted_text, '')) LIKE ? "
+                "OR lower(coalesce(f.extracted_text, '')) LIKE ? OR f.extracted_text LIKE ? "
                 "OR lower(coalesce(f.summary, '')) LIKE ?)"
             )
-            params.extend([like] * 5)
+            params.extend([name_like] * 3 + [like, like, f"%{q}%", like])
         if link_type and target_id:
             where.append(
                 "EXISTS (SELECT 1 FROM workspace_file_links l WHERE l.file_id = f.id "
@@ -776,8 +781,16 @@ def _json(value: str | None) -> dict:
         return {}
 
 
+def _folded(text: str | None) -> str:
+    return unicodedata.normalize("NFC", text or "").casefold()
+
+
 def _file_row(row: sqlite3.Row) -> dict:
     item = dict(row)
+    # Before names were kept in every script, all that was left of one was "_.txt".
+    original = item["original_filename"]
+    if item["display_name"] == sanitize_filename(original) != original:
+        item["display_name"] = shown_name(original)
     item["metadata"] = _json(item.pop("metadata_json", None))
     item["deleted"] = bool(item["deleted"])
     return item

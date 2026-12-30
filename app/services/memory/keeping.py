@@ -46,7 +46,8 @@ FORMAT = "neo-memory"
 _LOG = logging.getLogger("neo.memory.keeping")
 #: One request; the Memory page sends a longer file in parts.
 MOST_AT_ONCE = 200
-MAX_TEXT = 2_000
+#: As long as a memory can be. A longer one is refused with the others, never cut.
+MAX_TEXT = 4_000
 #: "- ", "3. ", "[2026-04-01] - " at the start of a line that was copied from somewhere.
 _MARKS = re.compile(r"^(?:[-*•–]\s+|\d{1,4}[.)]\s+)?(?:\[[\d\-/.: ]{4,20}\]\s*[-–:]?\s*)?")
 
@@ -101,19 +102,25 @@ def read(memories: Sequence[Mapping[str, Any]], text: str) -> Iterator[Written]:
     """The memories in a file Neo wrote, then those in pasted text, one a line."""
 
     for item in memories:
-        said = " ".join(str(item.get("text") or "").split())[:MAX_TEXT]
+        said = " ".join(str(item.get("text") or "").split())
         if said:
             yield _placed(said, item)
     lines = (_MARKS.sub("", line.strip()).strip() for line in text.splitlines())
-    said_once = dict.fromkeys(line[:MAX_TEXT] for line in lines if line and line[0] != "#")
+    said_once = dict.fromkeys(line for line in lines if line and line[0] != "#")
     for line in list(said_once)[:MOST_AT_ONCE]:
         yield Written(line)
 
 
-def same(text: str) -> str:
-    """Two memories that say the same thing in the same words."""
+#: Spaces, and the marks that only divide or quote. The minus of a number is none of them.
+_BETWEEN_WORDS = re.compile(
+    r"(?:[\s_.,;:!?\"'()\[\]\u2018-\u201f\u2013\u2014\u2026\u00ab\u00bb]|-(?!\d)|(?<=\w)-)+"
+)
 
-    return re.sub(r"[\W_]+", " ", text).strip().casefold()
+
+def same(text: str) -> str:
+    """Two memories that say the same thing in the same words. "C++" and "C#" are two."""
+
+    return _BETWEEN_WORDS.sub(" ", text).strip().casefold()
 
 
 def _placed(said: str, item: Mapping[str, Any]) -> Written:
@@ -131,7 +138,8 @@ def _placed(said: str, item: Mapping[str, Any]) -> Written:
         kind = MemoryType(item.get("kind"))
         cardinality = Cardinality(item.get("cardinality"))
         slot, value = item.get("slot"), item.get("value")
-        if isinstance(slot, str) and value is not None and len(json.dumps(value)) <= MAX_TEXT:
+        size = len(json.dumps(value, ensure_ascii=False))
+        if isinstance(slot, str) and value is not None and size <= 3 * MAX_TEXT:
             domain = str(item.get("domain") or "global")
             return Written(said, value, kind, domain, slot, cardinality, **about)
     except (TypeError, ValueError):

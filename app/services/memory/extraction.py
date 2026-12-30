@@ -1394,8 +1394,10 @@ class TwoStageOllamaChatExtractionProvider(TwoStageExtraction, OllamaChatExtract
     envelope_shape = "ollama_two_stage_v1"
 
     def __init__(self, endpoint: str, **more: Any) -> None:
+        from app.services.llm_registry.engines import passed_on_by_ollama
+
         super().__init__(endpoint, **more)
-        if not is_local_engine(endpoint):
+        if not is_local_engine(endpoint) or passed_on_by_ollama(self.model):
             self.compare = None  # it would have to be shown a saved memory
 
     def _chat_json(

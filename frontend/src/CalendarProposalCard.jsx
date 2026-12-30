@@ -21,6 +21,14 @@ function formatWhen(startAt, endAt, allDay) {
     : `${when} \u2013 ${end.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
 }
 
+/** "Thu 31 Dec": the one date of a repeating event that a card is about. */
+function formatDate(occurrence) {
+  const date = new Date(occurrence);
+  return Number.isNaN(date.getTime())
+    ? occurrence.slice(0, 10)
+    : date.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+}
+
 const VERB = { create: "Add", update: "Update", delete: "Remove" };
 const DONE = { create: "Added.", update: "Updated.", delete: "Removed." };
 
@@ -49,7 +57,7 @@ export default function CalendarProposalCard({ proposal, messageId, onResolved, 
   const [error, setError] = useState("");
 
   if (!proposal || !proposal.action) return null;
-  const { action, event_title: eventTitle, draft } = proposal;
+  const { action, event_title: eventTitle, draft, repeats, occurrence } = proposal;
   const title = draft?.title || eventTitle || "that event";
   // Set when the server carried the change out but had something to say about
   // it -- a verification mismatch, most often.
@@ -68,7 +76,7 @@ export default function CalendarProposalCard({ proposal, messageId, onResolved, 
     }
   }
 
-  const approve = () => resolve(() => api.approveCalendarProposal(messageId));
+  const approve = (scope = null) => resolve(() => api.approveCalendarProposal(messageId, scope));
   const decline = () => resolve(() => api.declineCalendarProposal(messageId));
 
   return (
@@ -83,8 +91,13 @@ export default function CalendarProposalCard({ proposal, messageId, onResolved, 
       ) : null}
       {status === "idle" ? (
         <div className="calendar-proposal-actions">
-          <button className="neo-button" type="button" onClick={approve}>
-            Approve
+          {repeats && occurrence ? (
+            <button className="neo-button" type="button" onClick={() => approve("one")}>
+              Only {formatDate(occurrence)}
+            </button>
+          ) : null}
+          <button className="neo-button" type="button" onClick={() => approve(repeats ? "all" : null)}>
+            {repeats ? "Every date" : "Approve"}
           </button>
           <button className="neo-button secondary" type="button" onClick={decline}>
             Decline
@@ -103,7 +116,7 @@ export default function CalendarProposalCard({ proposal, messageId, onResolved, 
           {note ? <div className="calendar-proposal-note">{note}</div> : null}
         </div>
       ) : status === "declined" ? (
-        <div className="calendar-proposal-status">Not added.</div>
+        <div className="calendar-proposal-status">{action === "create" ? "Not added." : "Left as it is."}</div>
       ) : (
         <div className="calendar-proposal-status error">
           {error}

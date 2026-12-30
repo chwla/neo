@@ -28,12 +28,12 @@ import json
 import logging
 import sqlite3
 import sys
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from app.core.server_lock import LOCK_NAME, AlreadyServing, hold
 from app.core.sqlite_backup import backup_sqlite_file, file_sha256
 from app.services.notes.content import derive_from_markdown
 
@@ -701,16 +701,16 @@ def verify_backup(backup_path: Path) -> dict | None:
     return manifest
 
 
-def backend_is_using(data_dir: Path, port: int = 8000) -> bool:
-    """Whether a Neo backend on ``port`` serves this data directory right now."""
+def keep_neo_closed(db_path: Path, data_dir: Path) -> None:
+    """Take the lock a running Neo holds on its data, so that none runs until this process ends.
 
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as reply:
-            payload = json.loads(reply.read() or b"{}")
-    except Exception:  # noqa: BLE001 - nothing listening, or not Neo
-        return False
-    reported = payload.get("data_dir")
-    return bool(reported) and Path(reported).resolve() == data_dir.resolve()
+    ``AlreadyServing`` when one does. A database given by its path may belong to another data
+    directory than the configured one: every folder above it that Neo ever ran on counts.
+    """
+
+    used = [folder for folder in db_path.resolve().parents if (folder / LOCK_NAME).exists()]
+    for folder in {*used, *([data_dir.resolve()] if data_dir.is_dir() else [])}:
+        hold(folder)
 
 
 def restore(
@@ -871,7 +871,6 @@ def main(argv: list[str] | None = None) -> int:
     target.add_argument("--database", help="path to a neo.db")
     restore_cmd.add_argument("--backup", required=True, help="path to the backup .db file")
     restore_cmd.add_argument("--yes", action="store_true", help="do not ask for confirmation")
-    restore_cmd.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
 
     root = _profiles_root()
@@ -880,12 +879,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         db_path = Path(args.database)
     data_dir = root.parent
-    if backend_is_using(data_dir, args.port):
-        print(
-            f"A Neo backend on port {args.port} is using {data_dir}. Stop it first, "
-            "then run the restore again.",
-            file=sys.stderr,
-        )
+    try:
+        keep_neo_closed(db_path, data_dir)
+    except AlreadyServing:
+        print("Neo is open. Close it first, then run the restore again.", file=sys.stderr)
         return 2
 
     def ask(report: RestoreReport) -> bool:

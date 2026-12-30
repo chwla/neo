@@ -211,6 +211,28 @@ export async function lockNote({ api, noteId, baseRevision, key, keyVersion, onS
 }
 
 /**
+ * A new note that is locked before it holds anything: made with its title only (which a
+ * locked note shows anyway), locked, and then given `content`, encrypted. Repeated with
+ * the same `writeId` after a failure, it goes on with the note it had already made.
+ */
+export async function createLocked({ api, writeId, folderId, empty, title, content, key, keyVersion }) {
+  let { note } = await api.createNote({ ...empty, folder_id: folderId ?? null, write_id: writeId });
+  if (note.content_format !== "encrypted") {
+    note = await lockNote({ api, noteId: note.id, baseRevision: note.revision, key, keyVersion });
+  }
+  const reply = await api.writeNoteContent(note.id, {
+    title,
+    cipher: await sealContent(key, note.id, keyVersion, content),
+    lock_key_version: keyVersion,
+    attachment_ids: [...filesOfForm(content).keys()],
+    format: "encrypted",
+    base_revision: note.revision,
+    write_id: `${writeId}:content`,
+  });
+  return reply.note;
+}
+
+/**
  * Remove a note's lock: everything decrypted and stored as plaintext again,
  * its encrypted attachments replaced by plain copies. `keyFor(version)` gives
  * the key for each piece; `project(doc)` the title, Markdown body and tags of a

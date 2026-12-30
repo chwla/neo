@@ -199,8 +199,12 @@ class GenericMemoryAdapter:
         self,
         context: MemoryAdapterContext,
         command: PersistExtractionCandidateCommand,
+        *,
+        said_at: datetime | None = None,
     ) -> CandidatePersistenceResult:
-        return self.coordinator.persist_extraction_candidate(context.execution, command)
+        return self.coordinator.persist_extraction_candidate(
+            context.execution, command, said_at=said_at
+        )
 
     def create(
         self,

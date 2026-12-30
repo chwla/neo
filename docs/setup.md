@@ -529,6 +529,9 @@ it. A command that needs a session you do not have exits with code 4 and says so
 - **Upgrading:** rebuild and restart (`docker compose up -d --build`, or `git pull` + restart the
   backend + `npm ci`). Schema changes for new features are applied automatically at startup per
   profile.
+- **Going back to an older version:** not supported on the same data; restore the backup made
+  before upgrading. An older Neo does not know choices added since, such as "only on this
+  computer" for a memory, and would treat it like any other.
 
 ## Security notes
 

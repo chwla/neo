@@ -50,9 +50,9 @@ VALID_THEMES = (
 
 BACKGROUND_KEY = "background"
 
-#: A profile that has never chosen gets the jellyfish; "none" remains a real
+#: A profile that has never chosen gets the moonlit sea; "none" remains a real
 #: choice for turning motion off.
-DEFAULT_BACKGROUND = "jellyfish"
+DEFAULT_BACKGROUND = "tide"
 
 #: Every id with an effect module in ``frontend/src/backgrounds/``, including "none".
 VALID_BACKGROUNDS = (

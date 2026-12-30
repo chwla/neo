@@ -11,7 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { renderMarkdown } from "./markdown.js";
 import {
-  DAYS, EXAMPLES, KIND, KINDS, describeRun, describeSchedule, isLive, missing, stepState, timezone,
+  DAYS, EXAMPLES, KIND, KINDS, conversationGone, describeRun, describeSchedule, isLive, missing, stepState, timezone,
 } from "./workflows.js";
 import "./workflows.css";
 
@@ -179,7 +179,7 @@ function RunView({ run, act, onOpenChat }) {
       {run.answer && run.status === "done" && <details><summary>What Neo wrote</summary><Answer text={run.answer} /></details>}
       <div className="wf-buttons">
         {run.status === "waiting" && <button type="button" className="neo-button primary" disabled={busy} onClick={goOn}>OK, go on</button>}
-        {(run.status === "failed" || run.status === "stopped") && <button type="button" className="neo-button primary" disabled={busy} onClick={goOn}>Try this step again</button>}
+        {(run.status === "failed" || run.status === "stopped") && !conversationGone(run) && <button type="button" className="neo-button primary" disabled={busy} onClick={goOn}>Try this step again</button>}
         {run.chat_id && <button type="button" className="neo-button" onClick={() => onOpenChat(run.chat_id)}>Open the conversation</button>}
         {isLive(run) && <button type="button" className="neo-button" onClick={() => act(() => api.workflowStop(run.id))}>Stop</button>}
       </div>

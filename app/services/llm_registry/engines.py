@@ -97,6 +97,10 @@ def engine_key(provider: Mapping[str, Any]) -> str | None:
 _CLOUD_TAG = re.compile(r"[:-]cloud$", re.IGNORECASE)
 
 
+def passed_on_by_ollama(model_name: str | None) -> bool:
+    return bool(_CLOUD_TAG.search(str(model_name or "").strip()))
+
+
 def runs_on_this_machine(provider: Mapping[str, Any], model: Mapping[str, Any]) -> bool:
     """Whether a model's requests are served by this computer, and cost nobody else anything.
 
@@ -106,7 +110,7 @@ def runs_on_this_machine(provider: Mapping[str, Any], model: Mapping[str, Any]) 
     """
 
     traits = engine_traits(provider)
-    if not traits.local or _CLOUD_TAG.search(str(model.get("model_name") or "")):
+    if not traits.local or passed_on_by_ollama(model.get("model_name")):
         return False
     if traits.managed:
         return True

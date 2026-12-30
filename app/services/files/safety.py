@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path
 
 SUPPORTED_EXTENSIONS = {
@@ -41,6 +42,26 @@ def sanitize_filename(value: str) -> str:
     name = Path((value or "upload").replace("\\", "/")).name
     name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" .")
     return name[:180] or "upload"
+
+
+#: They turn the direction of what follows around, which can hide how a name really ends.
+_TURNS_TEXT = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def shown_name(value: str) -> str:
+    """What a file is called on the screen and in a download: its own name, in any script.
+
+    ``sanitize_filename`` makes the name of the stored copy, which keeps only plain letters.
+    """
+
+    name = unicodedata.normalize("NFC", Path((value or "").replace("\\", "/")).name)
+    name = _TURNS_TEXT.sub("", name)
+    name = "".join(c for c in name if unicodedata.category(c) not in {"Cc", "Cs", "Zl", "Zp"})
+    name = re.sub(r'[<>:"|?*]+', "_", name).strip(" .")
+    if len(name) > 180:
+        suffix = Path(name).suffix[:20]
+        name = name[: 180 - len(suffix)] + suffix
+    return name or "upload"
 
 
 def extension_for(filename: str) -> str | None:

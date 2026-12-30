@@ -257,6 +257,8 @@ class MemoryMutationCoordinator:
         self,
         context: MemoryExecutionContext,
         command: PersistExtractionCandidateCommand,
+        *,
+        said_at: datetime | None = None,
     ) -> CandidatePersistenceResult:
         owner = self._validate_context(context)
         if command.owner_id != owner:
@@ -274,7 +276,9 @@ class MemoryMutationCoordinator:
                 owner_id=owner,
                 database_identity=context.database_identity,
             )
-            return self._build_service(engine, owner, context).persist_extraction_candidate(command)
+            return self._build_service(engine, owner, context).persist_extraction_candidate(
+                command, said_at=said_at
+            )
         finally:
             engine.dispose()
 

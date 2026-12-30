@@ -105,7 +105,11 @@ class PlannerState:
         memory_type: MemoryType,
         domain_key: str,
         slot_key: str,
+        scope_type: str,
+        scope_project_id: str | None,
     ) -> tuple[RecordSnapshot, ...]:
+        """What stands in a place: a project has its own, beside the one for everything."""
+
         return tuple(
             item
             for item in self.records
@@ -114,6 +118,8 @@ class PlannerState:
             and item.memory_type is memory_type
             and item.domain_key == domain_key
             and item.slot_key == slot_key
+            and item.scope_type == scope_type
+            and item.scope_project_id == scope_project_id
         )
 
 
@@ -505,6 +511,8 @@ def _plan_create(
         memory_type=candidate.memory_type,
         domain_key=candidate.domain_key,
         slot_key=candidate.slot_key,
+        scope_type=candidate.scope_type,
+        scope_project_id=candidate.scope_project_id,
     )
     if candidate.cardinality is Cardinality.EXCLUSIVE and occupied:
         return _rejected(
@@ -682,6 +690,8 @@ def _replacement_plan(
         memory_type=candidate.memory_type,
         domain_key=candidate.domain_key,
         slot_key=candidate.slot_key,
+        scope_type=candidate.scope_type,
+        scope_project_id=candidate.scope_project_id,
     )
     untargeted = tuple(item for item in occupied if item.id not in targeted)
     if candidate.cardinality is Cardinality.EXCLUSIVE and untargeted:
@@ -810,6 +820,8 @@ def _plan_replace(
             memory_type=candidate.memory_type,
             domain_key=candidate.domain_key,
             slot_key=candidate.slot_key,
+            scope_type=candidate.scope_type,
+            scope_project_id=candidate.scope_project_id,
         )
         if len(matches) != 1:
             return _rejected(
@@ -1200,6 +1212,8 @@ def _plan_restore(
             memory_type=required.memory_type,
             domain_key=required.domain_key,
             slot_key=required.slot_key,
+            scope_type=required.scope_type,
+            scope_project_id=required.scope_project_id,
         )
         if occupied:
             return _rejected(
@@ -1236,6 +1250,8 @@ def _plan_restore(
         memory_type=required.memory_type,
         domain_key=required.domain_key,
         slot_key=required.slot_key,
+        scope_type=required.scope_type,
+        scope_project_id=required.scope_project_id,
     )
     if len(active) != 1:
         return _rejected(

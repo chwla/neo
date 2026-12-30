@@ -1,7 +1,7 @@
 export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
 export function csrfHeaders(method) {
-  if (["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase())) return {};
+  if (["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase())) return { ...(whose && { "X-Neo-Profile": whose }) };
   if (typeof document === "undefined") return {};
   const entry = document.cookie.split("; ").find((item) => item.startsWith("neo_csrf="));
   const token = entry?.slice("neo_csrf=".length);
@@ -12,9 +12,16 @@ export function csrfHeaders(method) {
 }
 
 // The profile this page shows. All tabs share one session, so after a switch in another tab
-// what is changed here would be changed in the other profile: the server refuses it.
+// what is read or changed here would be the other profile's: the server refuses it, and the
+// page is told (`whenAnotherProfile`).
 let whose = "";
 export const pageOf = (profile) => { whose = String(profile?.id ?? ""); };
+let tellPage = null;
+export const whenAnotherProfile = (tell) => { tellPage = tell; };
+const checked = (response) => {
+  if (response.headers?.get("x-neo-another-profile")) tellPage?.();
+  return response;
+};
 
 function errorDetail(value, fallback) {
   if (typeof value === "string" && value.trim()) return value;
@@ -48,14 +55,14 @@ async function request(path, options = {}) {
   let response;
   try {
     const isForm = options.body instanceof FormData;
-    response = await fetch(`${API_BASE}${path}`, {
+    response = checked(await fetch(`${API_BASE}${path}`, {
       ...options,
       headers: {
         ...(isForm ? {} : { "Content-Type": "application/json" }),
         ...(options.headers ?? {}),
         ...csrfHeaders(options.method),
       },
-    });
+    }));
   } catch (error) {
     // A request its caller cancelled is not an outage: it is passed through as
     // the AbortError it is, so the caller can tell "superseded" from "down".
@@ -95,12 +102,12 @@ async function request(path, options = {}) {
 async function streamRequest(path, payload, onEvent, signal) {
   let response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
+    response = checked(await fetch(`${API_BASE}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...csrfHeaders("POST") },
       body: JSON.stringify(payload),
       signal,
-    });
+    }));
   } catch (error) {
     if (error?.name === "AbortError") return;
     throw new Error(
@@ -153,7 +160,7 @@ async function streamRequest(path, payload, onEvent, signal) {
 async function streamGet(path, onEvent, signal) {
   let response;
   try {
-    response = await fetch(`${API_BASE}${path}`, { signal });
+    response = checked(await fetch(`${API_BASE}${path}`, { signal, headers: csrfHeaders("GET") }));
   } catch (error) {
     if (error?.name === "AbortError") return;
     throw new Error(
@@ -203,12 +210,12 @@ async function streamGet(path, onEvent, signal) {
 async function streamBinaryRequest(path, body, onEvent, signal) {
   let response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
+    response = checked(await fetch(`${API_BASE}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream", ...csrfHeaders("POST") },
       body,
       signal,
-    });
+    }));
   } catch (error) {
     if (error?.name === "AbortError") return;
     throw new Error(
@@ -1170,7 +1177,7 @@ export const api = {
   },
   /** A stored file's bytes (an attachment to encrypt, decrypt or check). */
   fileBytes: async (fileId) => {
-    const response = await fetch(`${API_BASE}/files/${encodeURIComponent(fileId)}/download`);
+    const response = checked(await fetch(`${API_BASE}/files/${encodeURIComponent(fileId)}/download`, { headers: csrfHeaders("GET") }));
     if (!response.ok) {
       const error = new Error(`Couldn't read an attachment (${response.status}).`);
       error.status = response.status;
@@ -1300,15 +1307,18 @@ export const api = {
   calendarEvent: (eventId) => request(`/calendar/events/${eventId}`),
   createCalendarEvent: (payload) =>
     request("/calendar/events", { method: "POST", body: JSON.stringify(payload) }),
-  updateCalendarEvent: (eventId, payload) =>
-    request(`/calendar/events/${eventId}`, { method: "PATCH", body: JSON.stringify(payload) }),
-  deleteCalendarEvent: (eventId) => request(`/calendar/events/${eventId}`, { method: "DELETE" }),
+  // `only` (YYYY-MM-DD): just that date of an event that repeats.
+  updateCalendarEvent: (eventId, payload, only = null) =>
+    request(`/calendar/events/${eventId}${only ? `?only=${only}` : ""}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  deleteCalendarEvent: (eventId, only = null) =>
+    request(`/calendar/events/${eventId}${only ? `?only=${only}` : ""}`, { method: "DELETE" }),
   // Resolving a chat proposal goes through the proposal itself, not the generic
   // event routes: the server writes the event and records the decision on the
   // proposal message in one request, so the card can never disagree with the
   // calendar after a reload.
-  approveCalendarProposal: (messageId) =>
-    request(`/calendar/proposals/${messageId}/approve`, { method: "POST" }),
+  // `scope`, for an event that repeats: "one" (the date on the card) or "all".
+  approveCalendarProposal: (messageId, scope = null) =>
+    request(`/calendar/proposals/${messageId}/approve`, { method: "POST", body: JSON.stringify({ scope }) }),
   declineCalendarProposal: (messageId) =>
     request(`/calendar/proposals/${messageId}/decline`, { method: "POST" }),
   calendarPendingReminders: () => request("/calendar/reminders/pending"),

@@ -95,6 +95,9 @@ class PendingCalendarProposal:
     source_message_id: int
     #: How many times Neo has already pointed at this card without acting.
     reask_count: int = 0
+    #: The event repeats, and this is the date of it that was meant (none if it is over).
+    repeats: bool = False
+    occurrence: str | None = None
 
 
 def calendar_proposal_metadata(message: ChatMessage) -> dict | None:
@@ -139,6 +142,8 @@ def _proposal_from_metadata(
         draft=proposal.get("draft"),
         source_message_id=message_id,
         reask_count=reask_count,
+        repeats=bool(proposal.get("repeats")),
+        occurrence=proposal.get("occurrence"),
     )
 
 

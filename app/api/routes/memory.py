@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -342,12 +343,14 @@ def create_memory(payload: MemoryCreateRequest, request: Request, db: Database) 
     return _record_or_404(runtime, db, _create(runtime, payload, db))
 
 
-def _kept_as(said: str) -> Sensitivity:
+def _kept_as(said: str, value: Any = None) -> Sensitivity:
     """Health, an address, an account number: kept encrypted, as when it is said in a chat."""
 
-    found = classify_sensitivity(said)
+    written = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    # Each by itself: two short numbers in a row would read as a long one.
+    found = {classify_sensitivity(one) for one in {said, written}}
     # What may not be kept at all is refused where every memory is checked.
-    return found if found is Sensitivity.SENSITIVE else Sensitivity.NORMAL
+    return Sensitivity.SENSITIVE if Sensitivity.SENSITIVE in found else Sensitivity.NORMAL
 
 
 def _create(runtime: MemoryRuntime, payload: MemoryCreateRequest, db: Session) -> UUID:
@@ -391,7 +394,7 @@ def _create(runtime: MemoryRuntime, payload: MemoryCreateRequest, db: Session) -
                 display_text=payload.display_text,
                 scope_type=scope_type,
                 scope_project_id=project_id,
-                sensitivity=_kept_as(payload.display_text),
+                sensitivity=_kept_as(payload.display_text, payload.value),
                 confidence=payload.confidence,
                 importance=payload.importance,
                 explicit_user_request=True,
@@ -471,25 +474,29 @@ def import_memory(payload: ImportRequest, request: Request, db: Database) -> dic
     what Neo has already, or may not keep, is left out and counted."""
 
     runtime = _runtime(request)
-    known = {keeping.same(item["display_text"]) for item in _records(runtime, db)}
+    known = {
+        (keeping.same(item["display_text"]), item["scope"].get("project_id"))
+        for item in _records(runtime, db)
+    }
     own = {str(one["name"]).casefold(): str(one["key"]) for one in shelf.categories(db)}
     projects = defaultdict(list)
     for project in db.scalars(select(Project)):
         projects[project.name.casefold()].append(str(project.id))
     done = {"added": 0, "known": 0, "refused": [], "not_pinned": 0, "projects": []}
     for item in keeping.read(payload.memories, payload.text):
-        if keeping.same(item.text) in known:
-            done["known"] += 1
-            continue
-        if item.until is not None and item.until <= datetime.now(UTC):
-            done["refused"].append(item.text[:200])  # its last day has passed
-            continue
         # One that counts in a project only must not begin to count everywhere.
         its = projects[item.project.casefold()] if item.project else []
         if item.project and len(its) != 1:
             done["refused"].append(item.text[:200])
             if item.project not in done["projects"]:
                 done["projects"].append(item.project)
+            continue
+        this = (keeping.same(item.text), its[0] if its else None)
+        if this in known:
+            done["known"] += 1
+            continue
+        if item.until is not None and item.until <= datetime.now(UTC):
+            done["refused"].append(item.text[:200])  # its last day has passed
             continue
         try:
             category = own.get(item.category.casefold())
@@ -510,7 +517,7 @@ def import_memory(payload: ImportRequest, request: Request, db: Database) -> dic
             done["refused"].append(item.text[:200])
             continue
         done["not_pinned"] += item.pinned and not pinned
-        known.add(keeping.same(item.text))
+        known.add(this)
         done["added"] += 1
     return done
 
@@ -649,29 +656,55 @@ def accept_candidate(
         proposal_id=candidate_id,
     )
     context = _context(runtime, f"candidate-accept:{candidate_id}:{candidate.revision}")
-    targets = tuple(
-        TargetRevision(memory_id=UUID(row.id), expected_revision=row.revision)
-        for row in db.scalars(
-            select(MemoryRecord).where(
-                MemoryRecord.owner_id == runtime.execution.owner_id,
-                MemoryRecord.id.in_(candidate.trusted_target_ids or []),
+    active = select(MemoryRecord).where(
+        MemoryRecord.owner_id == runtime.execution.owner_id,
+        MemoryRecord.status == MemoryLifecycleState.ACTIVE.value,
+    )
+    rows: list[MemoryRecord] = []
+    if CandidateIntent(candidate.intent) is CandidateIntent.REPLACE:
+        rows = list(
+            db.scalars(active.where(MemoryRecord.id.in_(candidate.trusted_target_ids or [])))
+        )
+    if not rows and item.cardinality is Cardinality.EXCLUSIVE:
+        # There is room for one name, and a yes to another is a yes to it in the old one's
+        # place, also when that was changed after the question.
+        rows = list(
+            db.scalars(
+                active.where(
+                    MemoryRecord.subject_key == candidate.subject_key,
+                    MemoryRecord.memory_type == candidate.memory_type,
+                    MemoryRecord.domain_key == candidate.domain_key,
+                    MemoryRecord.slot_key == candidate.slot_key,
+                    MemoryRecord.scope_type == candidate.scope_type,
+                    MemoryRecord.scope_project_id.is_(None)
+                    if candidate.scope_project_id is None
+                    else MemoryRecord.scope_project_id == candidate.scope_project_id,
+                )
             )
         )
+    targets = tuple(
+        TargetRevision(memory_id=UUID(row.id), expected_revision=row.revision) for row in rows
     )
-    if CandidateIntent(candidate.intent) is CandidateIntent.REPLACE and targets:
-        result = runtime.adapter.replace(
-            context,
-            item,
-            targets,
-            authority=ReplacementAuthority.REVIEWED,
-            idempotency_key=f"candidate-accept:{candidate_id}:{candidate.revision}",
-        )
-    else:
-        result = runtime.adapter.create(
-            context,
-            item,
-            idempotency_key=f"candidate-accept:{candidate_id}:{candidate.revision}",
-        )
+    until = (candidate.grounding_evidence_json or {}).get("expires_at")
+
+    def with_its_last_day(session: Session, kept: MemoryCommandResult) -> None:
+        if until and kept.outcome not in _NOT_DONE and kept.active_memory_ids:
+            session.flush()
+            made = session.get(MemoryRecord, str(kept.active_memory_ids[-1]))
+            made.expires_at = datetime.fromisoformat(until)
+
+    key = f"candidate-accept:{candidate_id}:{candidate.revision}"
+    with together_with(with_its_last_day):
+        if targets:
+            result = runtime.adapter.replace(
+                context,
+                item,
+                targets,
+                authority=ReplacementAuthority.REVIEWED,
+                idempotency_key=key,
+            )
+        else:
+            result = runtime.adapter.create(context, item, idempotency_key=key)
     _ensure_applied(result)
     return result.mutation.model_dump(mode="json")
 
@@ -741,11 +774,21 @@ def update_memory(
     changes.pop("project_id", None)
     context = _context(runtime, f"update:{memory_id}:{current['revision']}")
     placed: set[UUID] = set()
+    # New words can put another memory in this one's place, which has its last day and its pin.
+    chosen = {name: changes[name] for name in ("pinned", "expires_at") if name in changes}
 
     def place_with_it(session: Session, kept: MemoryCommandResult) -> None:
-        if decided and kept.outcome not in _NOT_DONE and kept.active_memory_ids:
-            shelf.place(session, str(kept.active_memory_ids[-1]), **decided)
-            placed.add(kept.active_memory_ids[-1])
+        if kept.outcome in _NOT_DONE or not kept.active_memory_ids:
+            return
+        its = kept.active_memory_ids[-1]
+        if chosen and its != memory_id:
+            session.flush()
+            made = session.get(MemoryRecord, str(its))
+            for name, value in chosen.items():
+                setattr(made, name, value)
+        if decided:
+            shelf.place(session, str(its), **decided)
+            placed.add(its)
 
     with _said_plainly(), together_with(place_with_it):
         if changes:
@@ -825,7 +868,8 @@ def _later(until: datetime | None) -> datetime | None:
 def _change(
     runtime: MemoryRuntime, context, memory_id: UUID, revision: int, changes: dict[str, Any]
 ):
-    if _kept_as(changes.get("display_text") or "") is Sensitivity.SENSITIVE:
+    private = _kept_as(changes.get("display_text") or "", changes.get("canonical_value"))
+    if private is Sensitivity.SENSITIVE:
         changes = changes | {"sensitivity": Sensitivity.SENSITIVE}
     return runtime.adapter.update(
         context,
@@ -854,7 +898,8 @@ def _replace(
     if record is None:
         raise HTTPException(status_code=404, detail="memory_not_found")
     said = changes.get("display_text", current["display_text"])
-    private = Sensitivity.SENSITIVE in (_kept_as(said), current["sensitivity"])
+    value = changes.get("canonical_value", current["canonical_value"])
+    private = Sensitivity.SENSITIVE in (_kept_as(said, value), current["sensitivity"])
     return runtime.adapter.replace(
         context,
         StructuredMemoryInput(
@@ -862,13 +907,13 @@ def _replace(
             domain_key=current["domain"],
             slot_key=current["slot"],
             cardinality=Cardinality(current["cardinality"]),
-            canonical_value=changes.get("canonical_value", current["canonical_value"]),
+            canonical_value=value,
             display_text=said,
             scope_type=current["scope"]["type"],
             scope_project_id=current["scope"].get("project_id"),
             sensitivity=Sensitivity.SENSITIVE if private else Sensitivity.NORMAL,
-            confidence=record.confidence,
-            importance=record.importance,
+            confidence=changes.get("confidence") or record.confidence,
+            importance=changes.get("importance") or record.importance,
             explicit_user_request=True,
         ),
         (TargetRevision(memory_id=UUID(current["id"]), expected_revision=revision),),

@@ -105,6 +105,8 @@ class Computer:
         self.told_about_return = False
         #: Whether it was told that a text of the person's is where it is about to write.
         self.told_about_text = False
+        #: Whether it was told that what it is about to send has no text.
+        self.told_about_empty = False
         #: What this task did, one line a step, as the results say it.
         self.did: list[str] = []
         #: What stands in the fields this task wrote in, by number.
@@ -161,6 +163,7 @@ class Computer:
                 self._owner, self._context = session_id, contextvars.copy_context()
                 self._blank()
                 self.told_about_return = self.told_about_text = False
+                self.told_about_empty = False
 
     def _forget(self, session_id: str) -> None:
         self._read.pop(session_id, None)
@@ -228,6 +231,12 @@ class Computer:
             return self.screen.controls.get(int(number))
         except (TypeError, ValueError):
             return None
+
+    def other_screens(self) -> list[Screen]:
+        """What this task saw last in the apps that it is not in now."""
+
+        return [seen for seen in self._screens.values()
+                if self.screen is None or seen.app != self.screen.app]
 
     def places(self, session_id: str | None = None) -> set[str]:
         return set(self._read.get(session_id or self._owner or "", ()))
@@ -365,11 +374,14 @@ class Computer:
                 return changes(None, self._saw(session_id, screen))
         return ""
 
-    def act(self, session_id: str, do: str, did: str, *, app: str = "", **details: Any) -> str:
+    def act(
+        self, session_id: str, do: str, did: str, *, app: str = "", shown: str | None = None,
+        **details: Any,
+    ) -> str:
         """One step in an app: ``did`` says it in words, and then follows what it changed.
 
         A model that only sees the window afterwards does not know that its message went out,
-        and sends it again.
+        and sends it again. ``shown``: what the person was told would go out with this step.
         """
 
         name = self.app(app)["name"] if app else self.screen.app
@@ -381,6 +393,16 @@ class Computer:
             self._check_place(name, details.get("keys"), details.get("path"), helper)
         elif do == "type" and details.get("enter"):
             self._check_place(name, "return", None, helper)
+        if shown is not None and (goes := policy.what_goes(now := self._glance(name, helper))) != (
+            shown
+        ):
+            self._saw(session_id, now)
+            other = [line for line in goes.split("\n") if line and line not in shown.split("\n")]
+            raise ComputerError(
+                f"Nothing was sent: what stands in {name} now is not what the person was shown"
+                f" ({'; '.join(other)[:300] or 'something is gone'}). Do the same again if it "
+                "should go like this.", "changed"
+            )
         helper.call(do, seconds=60 if do == "type" else 15, **details)
         self.did.append(did)
         try:
@@ -390,7 +412,9 @@ class Computer:
                 raise
             return f"{did}\nWhat the app shows now could not be read: {exc}"  # it was done
         if do == "type" and (item := self.item(details["number"])):
-            self.wrote[item["id"]] = item.get("value")
+            stood = before.controls.get(item["id"]) if before is not None else None
+            if not (stood and stood.get("value")) or stood["value"] != item.get("value"):
+                self.wrote[item["id"]] = item.get("value")  # else nothing of it arrived
         return said
 
 

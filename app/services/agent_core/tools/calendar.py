@@ -44,8 +44,56 @@ _DRAFT_PROPERTIES = {
 }
 
 
+#: Of an event that repeats, a change says which of its dates it is about.
+_WHICH_DATES = {
+    "only_on": {
+        "type": "string",
+        "description": "For an event that repeats: only this date of it, as YYYY-MM-DD.",
+    },
+    "every_date": {
+        "type": "boolean",
+        "description": "For an event that repeats: true to change all of its dates.",
+    },
+}
+
+
 def _service() -> CalendarService:
     return CalendarService()
+
+
+def _one_date(arguments: dict, event_id: str) -> str | None:
+    """The one date a change is about, or ``None`` for the whole event."""
+
+    event = _service().get_event(event_id)
+    if event is None or event.recurrence is None:
+        return None
+    if only := str(arguments.get("only_on") or "")[:10]:
+        return only
+    if arguments.get("every_date") is True:
+        return None
+    raise ValueError(
+        f"'{event.title}' repeats. Pass `only_on` with one date (YYYY-MM-DD), or "
+        "`every_date`: true if the user means all of its dates."
+    )
+
+
+def _spoken_of(verb: str):
+    """What the person is asked to allow, with the event's name and the dates."""
+
+    def summary(arguments: dict) -> str:
+        event_id = str(arguments.get("event_id") or "")
+        try:
+            event = _service().get_event(event_id)
+        except Exception:  # noqa: BLE001 - the question is asked either way
+            event = None
+        if event is None:
+            return f"{verb} calendar event {event_id}"
+        if event.recurrence is None:
+            return f"{verb} '{event.title}' ({event.start_at})"
+        only = str(arguments.get("only_on") or "")[:10]
+        return f"{verb} '{event.title}', {f'only on {only}' if only else 'on every date'}"
+
+    return summary
 
 
 def list_calendar_events(arguments: dict, context: ToolContext) -> str:
@@ -56,7 +104,11 @@ def list_calendar_events(arguments: dict, context: ToolContext) -> str:
     occurrences = _service().list_events(str(start), str(end))
     if not occurrences:
         return "No events in that range."
-    lines = [f"{occ.id}: {occ.title} ({occ.occurrence_start})" for occ in occurrences]
+    lines = [
+        f"{occ.id}: {occ.title} ({occ.occurrence_start}"
+        f"{', one date of an event that repeats' if occ.is_recurring_instance else ''})"
+        for occ in occurrences
+    ]
     return "\n".join(lines)
 
 
@@ -73,14 +125,23 @@ def update_calendar_event(arguments: dict, context: ToolContext) -> str:
     event_id = arguments.get("event_id")
     if not event_id:
         raise ValueError("`event_id` is required.")
-    fields = {key: value for key, value in arguments.items() if key != "event_id"}
+    only = _one_date(arguments, str(event_id))
+    # A model that fills every field in means nothing by an empty one.
+    fields = {
+        key: value
+        for key, value in arguments.items()
+        if key not in {"event_id", *_WHICH_DATES} and value is not None
+    }
     try:
         payload = CalendarEventUpdate.model_validate(fields)
     except ValidationError as exc:
         raise ValueError(f"Invalid update: {exc}") from exc
-    event = _service().update_event(str(event_id), payload)
+    if only:
+        event = _service().change_date(str(event_id), only, payload)
+    else:
+        event = _service().update_event(str(event_id), payload)
     if event is None:
-        raise ValueError(f"No event with id '{event_id}'.")
+        raise ValueError(f"No event with id '{event_id}'{f' on {only}' if only else ''}.")
     return f"Updated '{event.title}', now at {event.start_at}."
 
 
@@ -88,9 +149,12 @@ def delete_calendar_event(arguments: dict, context: ToolContext) -> str:
     event_id = arguments.get("event_id")
     if not event_id:
         raise ValueError("`event_id` is required.")
+    only = _one_date(arguments, str(event_id))
     event = _service().get_event(str(event_id))
-    if event is None or not _service().delete_event(str(event_id)):
-        raise ValueError(f"No event with id '{event_id}'.")
+    if only and event is not None and _service().skip_date(str(event_id), only):
+        return f"Removed '{event.title}' on {only}. Its other dates stay."
+    if only or event is None or not _service().delete_event(str(event_id)):
+        raise ValueError(f"No event with id '{event_id}'{f' on {only}' if only else ''}.")
     return f"Removed '{event.title}'."
 
 
@@ -133,12 +197,12 @@ TOOLS = [
         ),
         parameters={
             "type": "object",
-            "properties": {"event_id": {"type": "string"}, **_DRAFT_PROPERTIES},
+            "properties": {"event_id": {"type": "string"}, **_WHICH_DATES, **_DRAFT_PROPERTIES},
             "required": ["event_id"],
         },
         risk="external_write",
         handler=update_calendar_event,
-        summary=lambda a: f"Update calendar event {a.get('event_id', '')}",
+        summary=_spoken_of("Change"),
     ),
     AgentTool(
         name="delete_calendar_event",
@@ -148,11 +212,11 @@ TOOLS = [
         ),
         parameters={
             "type": "object",
-            "properties": {"event_id": {"type": "string"}},
+            "properties": {"event_id": {"type": "string"}, **_WHICH_DATES},
             "required": ["event_id"],
         },
         risk="external_write",
         handler=delete_calendar_event,
-        summary=lambda a: f"Remove calendar event {a.get('event_id', '')}",
+        summary=_spoken_of("Remove"),
     ),
 ]

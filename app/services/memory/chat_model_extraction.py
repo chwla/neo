@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from typing import Any
 
 import requests
@@ -34,6 +35,19 @@ _TIMEOUT_SECONDS = 60
 #: Whether the model for memories is there is asked again after this long.
 _LOOK_AGAIN_SECONDS = 60.0
 _ready: dict[tuple[str, str], tuple[float, bool]] = {}
+#: The online model that the message being read was said to (``factory.who_was_asked``).
+said_to: ContextVar[str | None] = ContextVar("memory_said_to", default=None)
+
+
+class SaidToAnother(Exception):
+    """The chat was set to another online model while the message waited to be read. That one
+    is not shown it: the message waits for the model it was said to."""
+
+
+def _only_who_was_asked(chosen: dict[str, Any]) -> None:
+    who = said_to.get()
+    if who is not None and who != f"{chosen.get('provider_id')}/{chosen.get('model_id')}":
+        raise SaidToAnother
 
 
 def online_reader(route: str | None, settings: MemorySettings) -> ChatModelExtraction | None:
@@ -53,12 +67,14 @@ def online_reader(route: str | None, settings: MemorySettings) -> ChatModelExtra
         name = str(chosen["model_record"]["model_name"])
     except Exception:  # noqa: BLE001 - nothing usable is connected
         return None
+    _only_who_was_asked(chosen)
     return ChatModelExtraction(
         name,
         get_llm_client(
             num_predict=_MAX_OUTPUT_TOKENS, timeout=_TIMEOUT_SECONDS, route_name=route,
             disable_thinking=True,
         ),
+        still=lambda: _only_who_was_asked(select("chat", route)),
     )
 
 
@@ -88,14 +104,18 @@ class ChatModelExtraction(TwoStageExtraction):
     #: would have to be shown the saved one. Without it the rules decide.
     compare = None
 
-    def __init__(self, model: str, client: Any) -> None:
+    def __init__(
+        self, model: str, client: Any, still: Callable[[], None] = lambda: None
+    ) -> None:
         self.model, self._client, self.call_count = model, client, 0
+        self._still = still
 
     def _chat_json(
         self, *, system: str, user: str, schema: dict[str, Any], forbidden_texts: Sequence[str]
     ) -> dict[str, Any]:
         from app.services.llm import LLMMessage
 
+        self._still()
         self.call_count += 1
         shape = f"Answer only with JSON of this shape: {json.dumps(schema, ensure_ascii=False)}"
         try:

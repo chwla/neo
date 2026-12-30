@@ -54,7 +54,8 @@ def changes_since(session: Session, owner_id: str, said_at: datetime) -> Changes
         UUID(memory_id)
         for memory_id, observed in session.execute(
             select(MemorySource.memory_id, func.max(MemorySource.observed_at))
-            .where(MemorySource.owner_id == owner_id, MemorySource.is_active.is_(True))
+            # Also what a deleted conversation said: it was said, and the memory stayed.
+            .where(MemorySource.owner_id == owner_id)
             .group_by(MemorySource.memory_id)
         )
         if _second(observed) > said

@@ -66,6 +66,8 @@ export default function ProfilePicker({ onSignedIn }) {
     setBusy(true); setError("");
     try {
       await api.deleteAccountProfile(selected.id, password);
+      // The unsaved note text this browser kept for it goes too.
+      import("./notes/recoveryJournal.js").then(({ deleteJournal }) => deleteJournal(selected.id)).catch(() => {});
       setPassword(""); setSelected(null); setMode("choose");
       await loadProfiles();
     } catch (requestError) {

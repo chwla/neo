@@ -100,6 +100,9 @@ export async function indexedDbJournalAdapter(profileId, idb = globalThis.indexe
     return null;
   }
 
+  // The profile is being deleted: an open connection would hold that up.
+  db.onversionchange = () => db.close();
+
   function transaction(stores, mode, strict) {
     // Browsers without the durability option ignore the third argument.
     return db.transaction(stores, mode, { durability: strict ? "strict" : "relaxed" });
@@ -171,6 +174,18 @@ export function deleteJournal(profileId, idb = globalThis.indexedDB, timeoutMs =
       resolve(false);
     };
   });
+}
+
+/** Guests are kept in memory only. Earlier versions wrote their text down: whatever is left of it goes. */
+export async function forgetGuests(idb = globalThis.indexedDB) {
+  try {
+    const names = ((await idb?.databases?.()) ?? []).map((database) => database.name ?? "");
+    const prefix = journalName("");
+    const left = names.filter((name) => name.startsWith(`${prefix}guest-`)).map((name) => name.slice(prefix.length));
+    await Promise.all(left.map((id) => deleteJournal(id, idb)));
+  } catch {
+    /* tried again the next time Notes opens */
+  }
 }
 
 /** Hold this tab's lock until the page goes away. Returns a release function. */

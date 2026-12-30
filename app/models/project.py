@@ -2,6 +2,7 @@ from sqlalchemy import CheckConstraint, Enum, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+from app.db.numbers import given_once
 from app.models.enums import ProjectStatus, enum_values
 from app.models.mixins import TimestampMixin
 
@@ -26,3 +27,6 @@ class Project(TimestampMixin, Base):
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
 
     chats = relationship("Chat", back_populates="project")
+
+
+given_once(Project)

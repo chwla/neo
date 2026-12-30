@@ -55,6 +55,7 @@
 .cal-form .cal-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .cal-form fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 2px 0; border: 0; padding: 0; }
 .cal-form legend { margin-bottom: 8px; padding: 0; color: var(--neo-fg-9); font-size: 13px; font-weight: 500; }
+.cal-form .cal-note { margin: 0; color: var(--neo-fg-6); font-size: 13px; line-height: 1.5; }
 .cal-form .dialog-actions { margin-top: 4px; }
 .cal-form .dialog-actions .danger { margin-left: auto; }
 .cal-days { display: flex; flex-wrap: wrap; gap: 4px; }

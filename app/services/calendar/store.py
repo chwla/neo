@@ -99,23 +99,46 @@ def _row_to_event(row: sqlite3.Row) -> dict:
     }
 
 
+def _insert(conn: sqlite3.Connection, event: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO calendar_events (
+            id, title, description, location, start_at, end_at, all_day, timezone,
+            recurrence_json, reminder_minutes_before_json, source, created_via_json,
+            deleted, created_at, updated_at
+        ) VALUES (
+            :id, :title, :description, :location, :start_at, :end_at, :all_day, :timezone,
+            :recurrence_json, :reminder_minutes_before_json, :source, :created_via_json,
+            :deleted, :created_at, :updated_at
+        )
+        """,
+        {**event, "all_day": 1 if event["all_day"] else 0, "deleted": 0},
+    )
+
+
+def split_event(event_id: str, recurrence_json: str, own: dict) -> dict | None:
+    """Give a series its new rule and one of its dates an event of its own, both or neither."""
+
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE calendar_events SET recurrence_json = ?, updated_at = ? "
+            "WHERE id = ? AND deleted = 0",
+            (recurrence_json, now_iso(), event_id),
+        )
+        if not changed.rowcount:
+            return None
+        _insert(conn, own)
+        conn.commit()
+        return get_event(own["id"])
+    finally:
+        conn.close()
+
+
 def insert_event(event: dict) -> dict:
     conn = _connect()
     try:
-        conn.execute(
-            """
-            INSERT INTO calendar_events (
-                id, title, description, location, start_at, end_at, all_day, timezone,
-                recurrence_json, reminder_minutes_before_json, source, created_via_json,
-                deleted, created_at, updated_at
-            ) VALUES (
-                :id, :title, :description, :location, :start_at, :end_at, :all_day, :timezone,
-                :recurrence_json, :reminder_minutes_before_json, :source, :created_via_json,
-                :deleted, :created_at, :updated_at
-            )
-            """,
-            {**event, "all_day": 1 if event["all_day"] else 0, "deleted": 0},
-        )
+        _insert(conn, event)
         conn.commit()
         return get_event(event["id"], include_deleted=True) or event
     finally:
@@ -136,6 +159,9 @@ def get_event(event_id: str, *, include_deleted: bool = False) -> dict | None:
 
 def list_events_starting_before(end: str) -> list[dict]:
     """A safe superset for a [start, end) range query.
+
+    Times are compared as they are written, each with the offset of its own place, so
+    ``end`` has to be a day later than the end that is meant.
 
     An occurrence of a series can never precede the series' own ``start_at``,
     so any event (recurring or not) that could produce an occurrence inside

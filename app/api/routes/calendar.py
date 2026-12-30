@@ -48,6 +48,12 @@ class PendingRemindersResponse(BaseModel):
     reminders: list[PendingReminder]
 
 
+class CalendarProposalApproval(BaseModel):
+    """Of an event that repeats: only the date on the card, or every date."""
+
+    scope: Literal["one", "all"] | None = None
+
+
 class CalendarProposalResolutionResponse(BaseModel):
     """What the card should now show, straight from what was persisted."""
 
@@ -105,22 +111,28 @@ def get_event(event_id: str):
 
 
 @router.patch("/events/{event_id}", response_model=CalendarEventResponse)
-def update_event(event_id: str, payload: CalendarEventUpdate):
+def update_event(event_id: str, payload: CalendarEventUpdate, only: str | None = None):
+    """Change an event; with ``only`` (YYYY-MM-DD), just that date of one that repeats."""
     service = _service()
     try:
-        event = service.update_event(event_id, payload)
+        if only:
+            event = service.change_date(event_id, only, payload)
+        else:
+            event = service.update_event(event_id, payload)
     except CalendarValidationError as exc:
         raise HTTPException(400, str(exc)) from exc
     if event is None:
         raise HTTPException(404, "Event not found.")
-    service.verify_mutation("update", event=event, proposed=payload.model_dump(mode="json"))
+    proposed = payload.model_dump(mode="json", exclude_unset=True)
+    service.verify_mutation("update", event=event, proposed=proposed)
     return CalendarEventResponse(event=event)
 
 
 @router.delete("/events/{event_id}")
-def delete_event(event_id: str):
+def delete_event(event_id: str, only: str | None = None):
+    """Delete an event; with ``only`` (YYYY-MM-DD), just that date of one that repeats."""
     service = _service()
-    if not service.delete_event(event_id):
+    if not (service.skip_date(event_id, only) if only else service.delete_event(event_id)):
         raise HTTPException(404, "Event not found.")
     service.verify_mutation("delete", deleted=True)
     return {"deleted": True}
@@ -139,7 +151,9 @@ def acknowledge_reminder(delivery_id: str):
 
 
 @router.post("/proposals/{message_id}/approve", response_model=CalendarProposalResolutionResponse)
-def approve_proposal(message_id: int, store: StoreDependency):
+def approve_proposal(
+    message_id: int, store: StoreDependency, choice: CalendarProposalApproval | None = None
+):
     """Carry out a proposal, and record that it was carried out, in one request.
 
     Clicking Approve is the authorization -- there is no typed equivalent.
@@ -149,10 +163,12 @@ def approve_proposal(message_id: int, store: StoreDependency):
     ``POST /calendar/events`` route and kept the decision in React state.
     """
     with _deciding:
-        return _approve(message_id, store)
+        return _approve(message_id, store, choice.scope if choice else None)
 
 
-def _approve(message_id: int, store: AppStore) -> CalendarProposalResolutionResponse:
+def _approve(
+    message_id: int, store: AppStore, scope: Literal["one", "all"] | None
+) -> CalendarProposalResolutionResponse:
     message = store.get_chat_message(message_id)
     if message is None or message.response_kind != "calendar_proposal":
         raise HTTPException(404, "Proposal not found.")
@@ -162,7 +178,7 @@ def _approve(message_id: int, store: AppStore) -> CalendarProposalResolutionResp
     if pending is None:
         raise HTTPException(422, "That proposal can no longer be read.")
 
-    outcome = execute_calendar_proposal(pending, _service())
+    outcome = execute_calendar_proposal(pending, _service(), scope)
     if outcome.status == "failed":
         # Nothing usable landed, so the proposal stays open and the card keeps
         # its buttons -- the user can retry or decline.

@@ -7,6 +7,8 @@ import FileAttachments from "./FileAttachments.jsx";
 import PatchApplications from "./PatchApplications.jsx";
 import RelatedMemories from "./RelatedMemories.jsx";
 import Icon from "./WorkspaceIcon.jsx";
+import BackToList from "./BackToList.jsx";
+import { keepDraft, keptDraft } from "./keptDrafts.js";
 import "./workspace.css";
 
 const STATUSES = { todo: "To do", doing: "Doing", blocked: "Blocked", done: "Done" };
@@ -135,7 +137,14 @@ export default function Tasks({ initialTaskId = null, initialProjectId = null, o
   const bare = loaded && tasks.length === 0 && !filtered && !editing;
   const free = notes.filter((note) => !linkedNotes.some((linked) => linked.id === note.id));
   const change = (field) => (event) => { const { value } = event.target; setDraft((now) => ({ ...now, [field]: value })); };
-  const canLeave = () => !dirty || window.confirm("Leave without saving your changes to this task?");
+  const draftKey = isNew ? "task:new" : selected ? `task:${selected.id}` : null;
+  useEffect(() => keepDraft(draftKey, dirty ? draft : null), [draftKey, dirty, draft]);
+  const canLeave = () => {
+    if (!dirty) return true;
+    if (!window.confirm("Leave without saving your changes to this task?")) return false;
+    keepDraft(draftKey, null);
+    return true;
+  };
 
   async function doing(what, work) {
     setBusy(what); setError(""); setNotice("");
@@ -148,14 +157,19 @@ export default function Tasks({ initialTaskId = null, initialProjectId = null, o
     if (!canLeave()) return undefined;
     return doing("open", async () => {
       const [data, runs] = await Promise.all([api.task(taskId), api.agentSessions({ taskId, limit: 20 })]);
-      show(data.task); setLinkedNotes(data.notes || []); setSubtasks(data.subtasks || []); setSessions(runs.sessions || []);
+      show(data.task); setDraft(keptDraft(`task:${taskId}`) ?? toDraft(data.task)); setLinkedNotes(data.notes || []); setSubtasks(data.subtasks || []); setSessions(runs.sessions || []);
       setNoteId(""); setObjective(""); onTaskChange?.(data.task.id);
     });
   }
   function startNew() {
     if (!canLeave()) return;
-    setSelected(null); setIsNew(true); setDraft(toDraft(null, projectId)); setTab("task");
+    setSelected(null); setIsNew(true); setDraft(keptDraft("task:new") ?? toDraft(null, projectId)); setTab("task");
     setLinkedNotes([]); setSubtasks([]); setSessions([]); setObjective(""); setError(""); setNotice("");
+    onTaskChange?.(null);
+  }
+  function leave() {
+    if (!canLeave()) return;
+    setSelected(null); setIsNew(false); setDraft(toDraft(null)); setError(""); setNotice("");
     onTaskChange?.(null);
   }
   const save = () => doing("save", async () => {
@@ -180,6 +194,7 @@ export default function Tasks({ initialTaskId = null, initialProjectId = null, o
     if (!window.confirm(`Delete “${selected.title}”?`)) return;
     doing("delete", async () => {
       await api.deleteTask(selected.id);
+      keepDraft(draftKey, null);
       setSelected(null); setLinkedNotes([]); setSubtasks([]); setSessions([]); onTaskChange?.(null);
       await loadTasks();
     });
@@ -216,7 +231,7 @@ export default function Tasks({ initialTaskId = null, initialProjectId = null, o
   );
 
   return (
-    <main className={`ws${tasks.length || filtered || editing ? "" : " is-bare"}`}>
+    <main className={`ws${editing ? " is-open" : tasks.length || filtered ? "" : " is-bare"}`}>
       <aside className="ws-rail">
         <header className="ws-rail-head">
           <div className="ws-rail-top"><h1 className="ws-rail-title">Tasks</h1></div>
@@ -295,6 +310,7 @@ export default function Tasks({ initialTaskId = null, initialProjectId = null, o
           </div>
         ) : (
           <>
+            <BackToList to="Tasks" onBack={leave} />
             <div className="ws-toolbar">
               <div className="ws-toolbar-state">
                 {!isNew && tab !== "task" && <span className="ws-toolbar-title">{selected.title}</span>}

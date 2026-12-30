@@ -16,7 +16,7 @@ from app.services.agent_core.tools.base import AgentTool, ToolContext
 from app.services.computer import policy
 from app.services.computer.client import ComputerError
 from app.services.computer.policy import BROKEN, PLAIN, Ruling
-from app.services.computer.screen import NO_CHANGE, Screen, answers, changes
+from app.services.computer.screen import NO_CHANGE, Screen, answers, changes, only_the_cursor
 from app.services.computer.service import CHANGED, COMPUTER
 
 NAMES = (
@@ -64,6 +64,38 @@ def _control(arguments: dict[str, Any]) -> tuple[Screen, dict[str, Any]]:
     return screen, item
 
 
+#: What the buttons for these are called where the sign itself is not the name.
+_SPOKEN = {
+    "+": ("add", "plus"), "-": ("subtract", "minus"), "*": ("multiply", "multiply by", "times"),
+    "/": ("divide", "divide by"), "=": ("equals",), "%": ("per cent", "percent"),
+    ".": ("point", "decimal point", "decimal separator"),
+    **{str(number): (word,) for number, word in enumerate(
+        "zero one two three four five six seven eight nine".split()
+    )},
+}
+_SPOKEN |= {"\u2212": _SPOKEN["-"], "\u00d7": _SPOKEN["*"], "\u00f7": _SPOKEN["/"]}
+
+
+def _as_buttons(screen: Screen, text: Any, enter: bool = False) -> list[str]:
+    """The buttons that spell a text, as in a calculator, or none if one of them is missing."""
+
+    named: dict[str, list[dict[str, Any]]] = {}
+    for item in screen.controls.values():
+        named.setdefault(item["name"].casefold(), []).append(item)
+    if not all(any(name in named for name in (one, *_SPOKEN[one])) for one in "0123456789"):
+        return []  # no keypad: "+" is not the button Add of any other window
+    wanted = [(one, *_SPOKEN.get(one, ())) for one in str(text or "") if not one.isspace()]
+    if enter:
+        wanted.append(("=", "equals", "enter", "return"))
+    names = []
+    for one in wanted:
+        found = next((named[name.casefold()] for name in one if name.casefold() in named), [])
+        if len(found) != 1 or found[0]["role"] != "button" or found[0].get("off"):
+            return []
+        names.append(found[0]["name"])
+    return names if len(names) <= MOST_PRESSES else []
+
+
 def _buttons(screen: Screen, text: Any = "") -> str:
     """What can be pressed, for a model that looks for a button that is not there.
 
@@ -73,11 +105,21 @@ def _buttons(screen: Screen, text: Any = "") -> str:
         item["name"] for item in screen.controls.values()
         if item["role"] == "button" and item["name"] and not item.get("off")
     ]
-    letters = [letter for letter in str(text or "") if not letter.isspace()][:20]
-    if letters and all(letter in pressed for letter in letters):
+    if letters := _as_buttons(screen, text):
         return f"Press the buttons with computer_press instead: names {json.dumps(letters)}."
     names = [f"“{name}”" for name in pressed]
     return f"The buttons are {', '.join(names)}." if 0 < len(names) <= 12 else "Look again."
+
+
+def _seen_elsewhere(name: Any) -> str:
+    """Where a control is that a model looks for in the wrong app."""
+
+    apps = [
+        seen.app for seen in COMPUTER.other_screens()
+        if any(item["name"] and _plain(item["name"]) in {_plain(name), _plain(name, item["role"])}
+               for item in seen.controls.values())
+    ]
+    return f"It was in {apps[0]}. Open {apps[0]} with computer_open first." if apps else ""
 
 
 def _by_name(
@@ -87,16 +129,27 @@ def _by_name(
         item for item in screen.controls.values()
         if _plain(item["name"] or item["role"]) in {_plain(name), _plain(name, item["role"])}
     ]
+    if not found and _said(name) in _SPOKEN:
+        found = [
+            item for item in screen.controls.values()
+            if item["role"] == "button" and item["name"].casefold() in _SPOKEN[_said(name)]
+        ]
     if len(found) == 1:
         return found[0]
+    if writes and not found and not any(
+        one["role"] in _TAKES_TEXT for one in screen.controls.values()
+    ) and (spelled := _as_buttons(screen, text)):
+        return next(one for one in screen.controls.values() if one["name"] == spelled[0])
     if not found and _plain(name) in {"return", "enter", "return key", "enter key"}:
         raise ComputerError(
             "Return is a key, not a button. What you wrote is already there without it. Go on with "
             "what is left, or end.", "changed"
         )
     if not found:
-        what_now = answers(screen) or _buttons(screen, text)
-        if writes and not any(one["role"] in _TAKES_TEXT for one in screen.controls.values()):
+        elsewhere = _seen_elsewhere(name)
+        what_now = answers(screen) or elsewhere or _buttons(screen, text)
+        takes = any(one["role"] in _TAKES_TEXT for one in screen.controls.values())
+        if writes and not takes and not elsewhere:
             what_now = f"{_NO_FIELD} {what_now}"
         raise ComputerError(
             f"Nothing in {screen.app} is called “{_said(name)}”. {what_now}", "changed"
@@ -168,6 +221,22 @@ def _own(item: dict[str, Any]) -> bool:
     return bool(value) and not cut and COMPUTER.wrote.get(item["id"]) == item["value"]
 
 
+def _did_not_arrive(before: dict[str, Any], after: dict[str, Any] | None, text: str) -> bool:
+    """Whether a field shows what stood there before, and nothing of what was written.
+
+    One that shows nothing, or only the start of a long text, does not tell.
+    """
+
+    stands = str(before.get("value") or "")
+    plain = re.sub(r"\W", "", text).casefold()
+    return (
+        before["role"] in {"text field", "text area"} and bool(stands) and bool(plain)
+        and not (stands.endswith("…") and len(stands) in {200, 600})
+        and after is not None and after.get("value") == before.get("value")
+        and plain not in re.sub(r"\W", "", stands).casefold()
+    )
+
+
 def _replaces(arguments: dict[str, Any], item: dict[str, Any]) -> bool:
     """Whether somebody's text would be gone, and not only what Neo wrote a moment ago."""
 
@@ -188,6 +257,38 @@ def _another_text(arguments: dict[str, Any], item: dict[str, Any]) -> bool:
         return False
     old, new = _said(item["value"]).casefold(), _said(arguments.get("text")).casefold()
     return difflib.SequenceMatcher(None, old.split(), new.split()).ratio() < 0.5
+
+
+def _still_empty(screen: Screen | None, names: list[str]) -> str:
+    """The field for the text that a button is about to send empty. Said once in a task: some
+    messages are meant to go without one."""
+
+    if screen is None or COMPUTER.told_about_empty or not any(map(policy.sends, names)):
+        return ""
+    return policy.nothing_to_send(screen)
+
+
+def _nothing_sent(field: str) -> ComputerError:
+    COMPUTER.told_about_empty = True
+    return ComputerError(
+        f"Nothing was sent yet: “{field}” is still empty. Write the text there with "
+        "computer_type first. Do the same again only if it should go without a text.", "changed",
+    )
+
+
+def _asked_with(ruling: Ruling, screen: Screen | None, names: list[str]) -> Ruling:
+    """The question before something is sent says what is sent."""
+
+    if ruling.risk != "computer_careful" or screen is None or not any(map(policy.sends, names)):
+        return ruling
+    return Ruling(ruling.risk, "\n".join(filter(None, [ruling.why, policy.what_goes(screen)])))
+
+
+def _in(app: str) -> Screen | None:
+    """What was seen last, if it was this app."""
+
+    screen = COMPUTER.screen
+    return screen if screen and screen.app == app else None
 
 
 def _lines(arguments: dict[str, Any], item: dict[str, Any]) -> str:
@@ -236,6 +337,10 @@ _MARGIN = "    "
 #: From harmless to never.
 _RISKS = ("read", "computer", "computer_careful", "forbidden")
 MOST_PRESSES = 30
+
+
+def _needs_a_yes(screen: Screen, item: dict[str, Any]) -> bool:
+    return _RISKS.index(policy.press(screen, item).risk) > _RISKS.index("computer")
 
 
 def _app(name: Any) -> tuple[Ruling | None, str]:
@@ -315,21 +420,31 @@ def _rule(tool: str, arguments: dict[str, Any]) -> Ruling:
                 return closed or PLAIN
             if tool == "computer_key":
                 return policy.key(app, _said(arguments.get("keys")), COMPUTER.screen)
-            return policy.menu(app, _said(arguments.get("path")))
+            path = _said(arguments.get("path"))
+            if _still_empty(_in(app), [path]):
+                return BROKEN
+            return _asked_with(policy.menu(app, path), _in(app), [path])
         steps = _presses(arguments) if tool == "computer_press" else [arguments]
         find = _to_scroll if tool == "computer_scroll" else _control
         controls = [find(steps[0])]
         for one in steps[1:]:
             try:
-                controls.append(find(one))
+                screen, item = find(one)
             except ComputerError:
                 break  # ``press`` stops there too, after the ones that are judged here
+            if _needs_a_yes(screen, item):
+                break  # and there: it is pressed by itself
+            controls.append((screen, item))
         screen, item = controls[0]
         if why := policy.closed(screen):
             return Ruling("forbidden", why)
         if tool == "computer_press":
+            names = [one["name"] for _, one in controls]
+            if _still_empty(screen, names):
+                return BROKEN
             rulings = [policy.press(*one) for one in controls]
-            return max(rulings, key=lambda ruling: _RISKS.index(ruling.risk))
+            worst = max(rulings, key=lambda ruling: _RISKS.index(ruling.risk))
+            return _asked_with(worst, screen, names)
         if tool == "computer_type":
             if (
                 _only_a_new_line(arguments, item) or _no_place_for_text(screen, item)
@@ -419,16 +534,28 @@ def open_page(arguments: dict, context: ToolContext) -> str:
 def press(arguments: dict, context: ToolContext) -> str:
     before, steps, done, said = COMPUTER.screen, _presses(arguments), [], ""
     app = before.app if before else ""
+    if field := _still_empty(before, [_control(steps[0])[1]["name"], *(
+        _said(one.get("name")) for one in steps[1:]
+    )]):
+        raise _nothing_sent(field)
     allowed = _RISKS.index(rule("computer_press", arguments).risk)
     for one in steps:
         try:
             screen, item = _control(one)
             risk = policy.press(screen, item).risk
+            if done and _needs_a_yes(screen, item):
+                raise ComputerError(
+                    f"{screen.app} asks something now. That is for the person to answer."
+                    if screen.question else
+                    f"“{item['name'] or item['role']}” is pressed by itself. The person is asked "
+                    "about it first, and sees how things stand by then.", "changed"
+                )
             if done and _RISKS.index(risk) > allowed:
                 raise ComputerError("The app shows something else now.", "changed")
             said = COMPUTER.act(
                 context.session_id, "press", _did("computer_press", one), number=item["id"],
                 careful=risk != "computer",
+                shown=policy.what_goes(screen) if policy.sends(item["name"]) else None,
             )
         except ComputerError as exc:
             if exc.kind == "off":
@@ -467,6 +594,13 @@ def type_text(arguments: dict, context: ToolContext) -> str:
     (text, whole), enter = _then(arguments, item), arguments.get("enter") is True
     if why := _no_place_for_text(screen, item):
         raise ComputerError(why, "changed")
+    may_press = "computer_press" not in context.extras.get("disabled", ())
+    if may_press and item["role"] not in _TAKES_TEXT and (
+        names := _as_buttons(screen, text, enter)
+    ):
+        # The Mac's calculator hears no keys from another program. Its buttons it does.
+        if _rule("computer_press", {"names": names}).risk == "computer":
+            return press({"names": names}, context)
     if _only_a_new_line(arguments, item):
         COMPUTER.told_about_return = True
         raise ComputerError(
@@ -494,10 +628,16 @@ def type_text(arguments: dict, context: ToolContext) -> str:
         context.session_id, "type", _did("computer_type", arguments), number=item["id"], text=text,
         add=arguments.get("add") is True, enter=enter, careful=ruling.risk != "computer",
     )
-    if item["role"] not in _TAKES_TEXT and NO_CHANGE in said:
+    if item["role"] not in _TAKES_TEXT and only_the_cursor(screen, COMPUTER.screen):
         COMPUTER.did.pop()
         raise ComputerError(
             f"Nothing was written. {_NO_FIELD} {_buttons(screen, arguments.get('text'))}", "changed"
+        )
+    if not enter and _did_not_arrive(item, COMPUTER.item(item["id"]), text):
+        COMPUTER.did.pop()
+        raise ComputerError(
+            f"Nothing was written: “{_said(item['value'])[:80]}” stands there as before. Look at "
+            "the app, or press what opens the text first.", "changed"
         )
     if goes_on:
         said += f"\nIt went on after “{stood[-80:]}”, which you wrote there before."
@@ -515,16 +655,30 @@ def type_text(arguments: dict, context: ToolContext) -> str:
 
 
 def key(arguments: dict, context: ToolContext) -> str:
-    return COMPUTER.act(
+    said = COMPUTER.act(
         context.session_id, "key", _did("computer_key", arguments),
         app=_need(arguments, "app"), keys=_need(arguments, "keys"),
     )
+    if policy.copies(arguments["keys"]):
+        said += (
+            "\nTo have this text in another app as well, open that app and write it there with "
+            "computer_type."
+        )
+    elif policy.pastes(arguments["keys"]) and NO_CHANGE in said:
+        COMPUTER.did.pop()
+        said += "\nNothing was put in. Write the text there with computer_type."
+    return said
 
 
 def menu(arguments: dict, context: ToolContext) -> str:
+    app = _app(_need(arguments, "app"))[1]
+    if field := _still_empty(_in(app), [_need(arguments, "path")]):
+        raise _nothing_sent(field)
+    path, seen = _need(arguments, "path"), _in(app)
     return COMPUTER.act(
         context.session_id, "menu", _did("computer_menu", arguments),
-        app=_need(arguments, "app"), path=_need(arguments, "path"),
+        app=_need(arguments, "app"), path=path,
+        shown=policy.what_goes(seen) if seen is not None and policy.sends(path) else None,
     )
 
 

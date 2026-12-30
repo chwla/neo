@@ -13,6 +13,8 @@ RunStatus = Literal["running", "waiting", "done", "failed", "stopped"]
 Trigger = Literal["click", "schedule"]
 
 MAX_STEPS = 12
+#: Why a run ended whose chat is gone.
+CHAT_DELETED = "The conversation was deleted."
 
 
 class Step(BaseModel):

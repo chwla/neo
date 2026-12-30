@@ -130,12 +130,16 @@ button.ws-tile:hover strong { color: var(--neo-fg-1); }
 .ws-repo-filters .ws-search { flex: 2 1 220px; }
 .ws-repo-filters select { flex: 1 1 130px; }
 
+/* On a phone there is room for one of the two: the list, or what is open. */
+.ws-back { display: none; }
 @media (max-width: 1000px) { .ws { grid-template-columns: 260px minmax(0, 1fr); } }
 @media (max-width: 640px) {
   .ws { display: block; overflow: auto; }
-  .ws-rail { max-height: 52vh; border-right: 0; border-bottom: 1px solid var(--neo-line-bright); }
-  /* Nothing in the list and nothing open: the page is the first step, not two halves. */
-  .ws.is-bare .ws-rail { border-bottom: 0; }
+  .ws-rail { border-right: 0; }
+  .ws-list { overflow: visible; }
+  .ws.is-open .ws-rail { display: none; }
+  .ws:not(.is-open, .is-bare) .ws-main:not(:has(.ws-error)) { display: none; }
+  .ws-back { display: inline-flex; min-height: 44px; align-items: center; gap: 6px; margin: 8px 0 0; border: 0; background: transparent; padding: 0 16px; color: var(--neo-fg-3); font-size: 14px; }
   .ws-blank { height: auto; padding: 48px 24px; }
   .ws-toolbar, .ws-tabs { padding-right: 16px; padding-left: 16px; }
   .ws-doc { padding: 20px 16px 40px; }
