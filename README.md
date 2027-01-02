@@ -54,36 +54,21 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
 
 ## What Neo includes
 
-- Persistent chat with resumable background generations, progressive output, editable and
-  rerunnable user messages, model-provided thinking traces, and provider/model/token/timing
-  metadata. Idempotent submissions, expiring worker leases, fenced writes, and a
-  generation-linked assistant row prevent duplicate transcript entries across retries,
-  refreshes, and process restarts.
-- Typed personal memory for profile facts, education, preferences, goals, projects, events,
-  current activities, general memories, provenance, supersession, archiving, and deletion.
-  It is saved by itself, only after a yes, or only when asked; any memory can be reworded, moved
-  to a category of your own, always kept in mind, kept on this computer, exported or deleted.
-  Models that don't run on your computer and coding apps see none of it until you allow it.
-  Source replacement is reversible during an edit. Deleting a chat keeps what Neo learned from
-  it until you delete the memory; a deleted memory is not silently brought back by later
-  extraction.
-- Conservative routing that distinguishes conversation, personal declarations, explicit
-  internal commands, live-data requests, web research, and connector calls.
-- Structured current weather, forecasts for the next two weeks, sunrise and sunset through
-  Open-Meteo, currency conversion through Frankfurter, and the time here or elsewhere, sums
-  (also in lakh, with a currency, as an average or as a loan's monthly instalment), measures and
-  dates worked out on the computer itself instead of by a model.
-- Multi-provider web search with page retrieval, relevance ranking, evidence extraction,
-  release-date safeguards, citation validation, fallback providers, and persisted provider
-  attempt/evidence audits. Search-result snippets help discovery only; claims and citations
-  require successfully fetched page content.
-- Notes, tasks, projects, files, artifacts, repositories, code indexes, symbol awareness,
-  LSP, patches, guarded commands, tests, Git checkpoints, research, agents, recovery,
-  evaluation, continuity, and export/import bundles.
-- Connected Google accounts (Calendar, Docs, Drive, Gmail) through OAuth 2.0 Authorization
-  Code with PKCE and atomic token rotation, with tokens sealed per profile with AES-GCM and
-  never returned by read APIs. External or workspace writes need explicit approval, and
-  connecting an account requires a signed-in profile; guest sessions cannot.
+- **Chat** with a model on your computer, or with one online that you add yourself. An answer is
+  finished even when you close the page, and you can change a message and ask again.
+- **Answers from the web, and research**: Neo opens the pages it finds and names those an answer comes
+  from. Research looks into a question from several sides and writes a report.
+- **A memory you control**: Neo remembers what you tell it, whichever AI you use: by itself, only
+  after your yes, or only when you ask. Change, sort, export or delete anything. AIs online and
+  coding apps see none of it until you allow it.
+- **Notes, tasks, projects and a calendar**, which you can also fill from a chat: "add buy milk to my
+  tasks".
+- **Weather, money, time and sums**: the forecast for the next two weeks, sunrise and sunset, currencies,
+  the time in another city, measures, dates, averages and the instalments of a loan are looked up or
+  worked out, never guessed by a model.
+- **Work on code** in your own folders, with your approval. The file changes of a task can be undone.
+- **Google** Mail, Calendar, Docs and Drive, if you connect them. Nothing is sent or changed without
+  your yes.
 - **Your computer** (macOS, a preview on Linux and Windows; off until you switch it on in
   Settings): ask in any chat for something in one of your apps, and Neo opens the app, reads
   what it shows, presses buttons and types. It asks before the first step in each app, and
@@ -127,9 +112,9 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
 - **No made-up sources**: when a figure in an answer stands in none of the pages Neo read, the answer
   gets no source for it. If nothing reliable is found, Neo says so, and you can still write "answer
   from what you know".
-- **Somebody in danger**: a message such as "my dad has chest pain" gets the emergency number first,
-  from Neo itself and before the model has written a word. For a fire, a smell of gas, too many
-  tablets or somebody breaking in, the next steps are Neo's own fixed words too, and no model is
+- **Somebody in danger**: a message such as "my dad has chest pain" gets the emergency number
+  first, from Neo itself. The next steps are fixed words too, taken from first-aid pages: for the
+  common emergencies, a fire, a smell of gas, too many tablets or somebody breaking in. No model is
   asked. Somebody in despair gets a number to talk to. Neo knows the common signs in English and a
   few in six other languages; it is no doctor and can miss one.
 - **Texts to work on**: "translate to French: ...", "correct this: ...", "make this more polite: ...".
@@ -167,6 +152,38 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
 - **Small comforts**: a notice and a sound when a long answer is ready or Neo needs you, a computer
   that stays awake while Neo works, a Copy button on code, and a line when a new version is out.
   Neo looks for one only after you said yes: once a day, on GitHub, sending nothing about you.
+### In technical terms
+
+- Persistent chat with resumable background generations, progressive output, editable and
+  rerunnable user messages, model-provided thinking traces, and provider/model/token/timing
+  metadata. Idempotent submissions, expiring worker leases, fenced writes, and a
+  generation-linked assistant row prevent duplicate transcript entries across retries,
+  refreshes, and process restarts.
+- Typed personal memory for profile facts, education, preferences, goals, projects, events,
+  current activities, general memories, provenance, supersession, archiving, and deletion.
+  It is saved by itself, only after a yes, or only when asked; any memory can be reworded, moved
+  to a category of your own, always kept in mind, kept on this computer, exported or deleted.
+  Models that don't run on your computer and coding apps see none of it until you allow it.
+  Source replacement is reversible during an edit. Deleting a chat keeps what Neo learned from
+  it until you delete the memory; a deleted memory is not silently brought back by later
+  extraction.
+- Conservative routing that distinguishes conversation, personal declarations, explicit
+  internal commands, live-data requests, web research, and connector calls.
+- Structured current weather, forecasts for the next two weeks, sunrise and sunset through
+  Open-Meteo, currency conversion through Frankfurter, and the time here or elsewhere, sums
+  (also in lakh, with a currency, as an average or as a loan's monthly instalment), measures and
+  dates worked out on the computer itself instead of by a model.
+- Multi-provider web search with page retrieval, relevance ranking, evidence extraction,
+  release-date safeguards, citation validation, fallback providers, and persisted provider
+  attempt/evidence audits. Search-result snippets help discovery only; claims and citations
+  require successfully fetched page content.
+- Notes, tasks, projects, files, artifacts, repositories, code indexes, symbol awareness,
+  LSP, patches, guarded commands, tests, Git checkpoints, research, agents, recovery,
+  evaluation, continuity, and export/import bundles.
+- Connected Google accounts (Calendar, Docs, Drive, Gmail) through OAuth 2.0 Authorization
+  Code with PKCE and atomic token rotation, with tokens sealed per profile with AES-GCM and
+  never returned by read APIs. External or workspace writes need explicit approval, and
+  connecting an account requires a signed-in profile; guest sessions cannot.
 - An optional built-in engine (llama.cpp's `llama-server`, off by default; validated on Apple
   Silicon, a preview elsewhere) that runs local models without Ollama. Neo downloads one
   pinned, fingerprint-checked build, suggests models that fit the computer, and runs each in

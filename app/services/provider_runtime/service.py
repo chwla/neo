@@ -629,12 +629,21 @@ class ProviderRuntimeService:
         def finish_cancelled(partial: str | None = None) -> RuntimeResult:
             # The caller stopped it on purpose; nothing failed and nothing is retried.
             _LOG.info("provider_request_cancelled request=%s", request["id"])
+            if partial and served.get("elsewhere"):
+                count_hosted(served)  # it was asked, and it wrote this much
             return self._finish(
-                request["id"], "cancelled", route, None, None, attempts, fallback_chain,
+                request["id"], "cancelled", served, None, None, attempts, fallback_chain,
                 redaction, partial=partial,
             )
 
+        def count_hosted(by: dict[str, Any]) -> None:
+            store.record_rate(
+                route["route_name"], by["provider"], by["model"],
+                estimates["total_tokens_estimate"], False,
+            )
+
         attempts, fallback_chain, started = 0, [], time.perf_counter()
+        served = route  # the one that is asked now, which a fallback changes
         fallback_withheld = False
         targets = [(route["provider_record"], route["model_record"], False)]
         raw = route["route_record"]
@@ -720,7 +729,16 @@ class ProviderRuntimeService:
                     finished = False
                     stream_usage: dict[str, int | None] = {}
                     finish_reason: str | None = None
-                    store.update_request(request["id"], status="streaming", metadata=safe_metadata)
+                    # Who answers is written down before the first word. An answer that Neo ends
+                    # early and keeps would else be said to come from the model that failed.
+                    store.update_request(
+                        request["id"], status="streaming", provider_name=served["provider"],
+                        model_name=served["model"], fallback_chain=fallback_chain,
+                        metadata={
+                            **safe_metadata,
+                            **{key: served[key] for key in ("cloud", "elsewhere") if key in served},
+                        },
+                    )
                     for event in client.chat_stream(
                         sent, **_stream_options(client, max_tokens, metadata, cancelled)
                     ):
@@ -758,14 +776,8 @@ class ProviderRuntimeService:
                     usage = _result_usage(result)
                     finish_reason = result.finish_reason
                 _observe(provider, model, usage)
-                if not runs_on_this_machine(provider, model):
-                    store.record_rate(
-                        route["route_name"],
-                        provider["provider_type"],
-                        model["model_name"],
-                        estimates["total_tokens_estimate"],
-                        False,
-                    )
+                if served.get("elsewhere"):
+                    count_hosted(served)
                 return self._finish(
                     request["id"],
                     "completed",
@@ -803,12 +815,14 @@ class ProviderRuntimeService:
                     # read cannot be taken back, so the request fails with what arrived
                     # kept and they can ask again.
                     category = "incomplete_response"
+                    if served.get("elsewhere"):
+                        count_hosted(served)
                     return self._finish(
                         request["id"],
                         "failed",
-                        route,
+                        served,
                         category,
-                        user_message(category, route.get("provider")),
+                        user_message(category, served.get("provider")),
                         attempts,
                         fallback_chain,
                         redaction,
@@ -848,6 +862,8 @@ class ProviderRuntimeService:
                             client, sent, max_tokens, tools, metadata, json_schema, call_stop
                         )
                         _observe(provider, model, _result_usage(result))
+                        if served.get("elsewhere"):
+                            count_hosted(served)
                         return self._finish(
                             request["id"],
                             "completed",
@@ -893,7 +909,9 @@ class ProviderRuntimeService:
             category,
             (
                 (explained if category == "out_of_memory" else "")
-                or user_message(category, route.get("provider"))
+                or user_message(
+                    category, route.get("provider"), route["provider_record"].get("base_url")
+                )
                 or ""
             )
             + (_FALLBACK_WITHHELD if fallback_withheld else ""),

@@ -64,7 +64,6 @@ export function KeyboardRow({
     <div className={`kb-row${conflict ? " has-conflict" : ""}`}>
       <span className="kb-row-text">
         <strong>{command.title}</strong>
-        <small>{command.section}</small>
       </span>
 
       {conflict ? (

@@ -43,7 +43,12 @@ class Fact(NamedTuple):
 FACTS: dict[str, Fact] = {
     "overview": Fact(
         (
-            rf"what (?:can|could|do) {_NEO} do(?: for me)?",
+            rf"what (?:all )?(?:can|could|do|does) {_NEO} (?:all )?do(?: for me)?",
+            rf"what (?:are|is) {_NEO} able to do(?: for me)?",
+            r"show me what you can do|what (?:things|all things|kind of things) can you do",
+            rf"what (?:can|could|should) i (?:do|try|use) (?:with|in) {_NEO}(?: first)?",
+            r"what (?:can|could|should) i ask you(?: first)?",
+            rf"(?:how|where) (?:do|should|can) i (?:start|begin) with {_NEO}",
             rf"what (?:can|could) {_NEO} help (?:me )?with",
             r"what(?:'s| is| are) (?:you|neo|(?:this|the) app)(?: (?:for|good at|capable"
             r" of))?",
@@ -78,9 +83,14 @@ FACTS: dict[str, Fact] = {
             rf"(?:do|does|can|will) {_NEO} (?:send|share|sell|upload|store|save|collect|keep|"
             rf"track|see|read|log) (?:any of |all )?(?:{_MY_WORDS})(?: .{{1,25}})?",
             rf"(?:do|does|can|will) {_NEO} (?:spy on|listen to|watch|track) me",
-            r"(?:what happens to|what do you do with|where (?:is|are|do you (?:keep|store|"
-            r"save))) my (?:data|chats?|messages|conversations?|notes)(?: (?:stored|saved|"
-            r"kept))?",
+            rf"(?:do|does|did|will|can|are|is) (?:any of )?(?:{_MY_WORDS}) (?:ever )?(?:being )?"
+            r"(?:go(?:es|ing)?(?: out)?|get|gets|leaves?(?: (?:my|this|the) (?:computer|device|mac|"
+            r"pc|laptop))?|sent|shared|uploaded|stay|stays|"
+            r"kept|stored|saved|end up)(?: (?:sent|shared|uploaded|stored|saved))?(?: (?:to|on|in|"
+            r"over|with) (?:the |a |my |this |some |your )?(?:internet|cloud|web|server|servers|"
+            r"computer|device|anyone|someone|somebody|company|companies|online))?(?: online)?",
+            r"(?:what happens to|what do you do with) my (?:data|chats?|messages|conversations?|"
+            r"notes)",
             rf"who (?:can |else can )?(?:sees?|reads?) (?:{_MY_WORDS})",
         ),
         "Your chats, notes and memories are files on your computer. With a model on your "
@@ -88,6 +98,44 @@ FACTS: dict[str, Fact] = {
         "about weather or exchange rates go out. With an online model or a coding app, your "
         "messages go to the company behind it. Settings, \"AI and privacy\" shows what can "
         "leave your computer.",
+    ),
+    "where": Fact(
+        (
+            r"(?:where|in which folder|in what folder) (?:is|are|do you (?:keep|store|save|put)|"
+            r"does neo (?:keep|store|save|put)) (?:all )?(?:of )?(?:my |the |your )?(?:data|files?|"
+            r"chats?|messages|conversations?|notes|memories|documents|everything|it all)"
+            rf"(?: (?:stored|saved|kept|located))?(?:{_IN}| on (?:my|this) (?:computer|mac|pc|"
+            r"laptop))?",
+            rf"where (?:can|do) i find (?:my |the )?(?:data|files|chats|notes){_IN}",
+        ),
+        "Your chats, notes, memories and the files you gave me are in Neo's own folder on your "
+        "computer, not in a cloud. If you used the installer, that is Library/Application "
+        "Support/Neo in your home folder on a Mac, AppData\\Local\\Neo on Windows, and "
+        ".local/share/neo on Linux. \"Files\" in the side menu shows the files.",
+    ),
+    "others": Fact(
+        (
+            r"(?:can|could|will|do|does) (?:other people|others|other users|anyone(?: else)?|"
+            r"anybody(?: else)?|someone(?: else)?|somebody(?: else)?|my (?:\w+ )?\w+|people) "
+            rf"(?:see|read|access|open|look at|find) (?:{_MY_WORDS})(?:{_IN})?",
+        ),
+        "Other profiles in Neo cannot see your chats, notes and memories: yours open with your "
+        "password. Log out when you leave a shared computer. Nobody on the internet sees them "
+        "here either. Only with an online model or a coding app do your messages go to the "
+        "company behind it.",
+    ),
+    "length": Fact(
+        (
+            rf"{_HOW}(?:make|get|tell|have|ask) {_NEO} (?:to )?(?:answer|reply|write|respond|talk|"
+            r"speak|be)(?: to me| me)? (?:\w+ ){0,2}?(?:shorter|longer|briefer|brief|short|shortly|"
+            r"briefly|in (?:more|less) detail|detailed|less|more|simpler|simply|formal(?:ly)?|"
+            r"friendlier|in (?:hindi|english|spanish|french|german|marathi|tamil|my language))",
+            rf"{_HOW}(?:change|set) (?:the |your )?(?:answer (?:style|length)|length of (?:the |"
+            rf"your )?answers|tone|way {_NEO} (?:answers?|talks?|writes?))(?:{_IN})?",
+        ),
+        "Write how you want it, such as: Always answer me briefly. I keep it for "
+        "every chat. Under \"Memory\" you can change or delete it. Below the message box you can "
+        "also choose \"Quick answer\" or \"Detailed answer\".",
     ),
     "offline": Fact(
         (
@@ -203,6 +251,38 @@ FACTS: dict[str, Fact] = {
         "Press the three dots beside a chat in the side menu and choose \"Delete\". There is "
         "no button for all chats at once.",
     ),
+    "profile": Fact(
+        (
+            rf"{_HOW}(?:delete|remove|close|erase|deactivate|cancel) (?:my|this|the) (?:neo )?"
+            rf"(?:profile|user|account)(?:{_IN})?",
+            rf"{_HOW}(?:delete|remove|close) (?:my|this|an?) profile",
+        ),
+        "Press the round button at the bottom of the side menu, with your picture or your first "
+        "letter, and log out. Choose the profile, open "
+        "\"Profile options\" under the password and press \"Delete this profile\". Its chats, "
+        "memories, files and settings are then gone from this computer for good.",
+    ),
+    "switch": Fact(
+        (
+            rf"{_HOW}(?:log ?out|sign ?out|log off)(?: of (?:my )?(?:profile|{_NEO}))?(?:{_IN})?",
+            rf"{_HOW}(?:switch|change) (?:to )?(?:my |the |another |a different )?"
+            rf"(?:profiles?|users?)(?:{_IN})?",
+            rf"{_HOW}(?:make|create|add) (?:a |an |another |a new |a second )*(?:profile|user)"
+            rf"(?: for (?:my |our )?\w+)?(?:{_IN})?",
+        ),
+        "Press the round button at the bottom of the side menu, with your picture or your first "
+        "letter, and log out. There you can choose another profile or press \"Create profile\". "
+        "Each has its own chats, memories and password.",
+    ),
+    "password": Fact(
+        (
+            rf"{_HOW}(?:change|set|reset|update) (?:my |the |a (?:new )?)?(?:neo |profile )?"
+            rf"(?:password|user ?name|display name|(?:profile )?picture|avatar)(?:{_IN})?",
+        ),
+        "Under Settings, \"Account\": your name, your picture and \"Change password\", which asks "
+        "for the current one. Without the current password nobody can open the profile, and I "
+        "cannot either.",
+    ),
     "import": Fact(
         (
             rf"{_HOW}(?:import|bring|move|transfer|copy|get) (?:in )?(?:all )?(?:(?:my|the|"
@@ -218,7 +298,8 @@ FACTS: dict[str, Fact] = {
         (
             rf"(?:can|could|do|does) {_NEO} (?:read|open|see|look at|analy[sz]e|understand|"
             r"view) (?:my |a |an )?(?:pdfs?|files?|documents?|photos?|pictures?|images?|"
-            r"word files?|excel files?|spreadsheets?|screenshots?)",
+            r"word files?|excel files?|spreadsheets?|screenshots?)(?: files?)?(?: for me| that i "
+            r"(?:send|give|upload|attach)(?: you)?)?",
             rf"{_HOW}(?:upload|attach) (?:a |an |my )?(?:pdfs?|files?|documents?|photos?|"
             rf"pictures?|images?|screenshots?)(?:{_IN})?",
             rf"{_HOW}(?:add|send|give|share|show) (?:{_NEO} )?(?:a |an |my )?(?:pdfs?|files?|"
@@ -229,6 +310,21 @@ FACTS: dict[str, Fact] = {
         "Yes. Attach documents, tables, scans and photos with + in the message box, or drop "
         "them into the chat. Their text is read on your computer. To describe what a photo "
         "shows, I need a model that can see pictures.",
+    ),
+    "chats": Fact(
+        (
+            rf"{_HOW}(?:save|keep|store|find|rename|delete|archive|pin) (?:this|a|an|the|my|old|"
+            r"our|these|past|previous)(?: old)? (?:chats?|conversations?)"
+            rf"(?:{_IN})?",
+            r"(?:is|are|will) (?:this|my|our|the|these) (?:chats?|conversations?) (?:be )?(?:saved|"
+            rf"kept)(?:{_IN})?",
+            r"where (?:are|do i find|can i find) (?:my |the )?(?:old|past|previous) (?:chats?|"
+            r"conversations?)",
+        ),
+        "Every chat is kept by itself and stays in the side menu, except for a guest: those are "
+        "cleared when the guest leaves or Neo closes. The small menu beside a chat's name "
+        "has \"Rename\", \"Pin chat\", \"Archive\" and \"Delete\". To keep one answer as a file, "
+        "press \u22ef under it.",
     ),
     "keep": Fact(
         (
@@ -302,7 +398,7 @@ FACTS: dict[str, Fact] = {
     ),
     "cost": Fact(
         (
-            rf"(?:is|are) {_NEO} (?:really |completely )?free(?: to use)?",
+            rf"(?:is|are) {_NEO} (?:really |completely )?free(?: to use| of charge)?",
             rf"(?:how much|what) (?:do|does) {_NEO} cost",
             rf"do i (?:have|need) to pay for {_NEO}",
         ),
@@ -334,11 +430,41 @@ FACTS: dict[str, Fact] = {
     ),
 }
 
+#: "Is it free?" means Neo in the first message of a chat and after Neo has told about itself,
+#: and anything else otherwise.
+_IT = {
+    "overview": r"(?:how|where) (?:do|should|can) i (?:start|begin)|what (?:can|could|should) i "
+                r"(?:(?:do|ask|try)(?: here)? first|(?:do|ask|try) here)|how does (?:it|this) work|"
+                r"how do i use (?:it|this)|what (?:can|does) (?:it|this) do",
+    "cost": r"is (?:it|this|that|all (?:this|that|of it)) (?:really |completely |all )?free(?: to "
+            r"use| of charge)?|(?:how much|what) does (?:it|this) cost|do i (?:have|need) to pay"
+            r"(?: for (?:it|this|that|anything))?",
+    "privacy": r"is (?:it|this|that|all (?:this|that)) (?:really |completely )?(?:private|safe|"
+               r"secure|confidential)(?: to use)?",
+    "offline": r"(?:does|will|can) (?:it|this|that) (?:work|run) (?:offline|without (?:the |an? )?"
+               r"(?:internet|wi-?fi|connection))",
+    "phone": r"(?:does|will|can) (?:it|this|that) (?:work|run) on (?:my |a )?(?:phone|iphone|ipad|"
+             r"android|tablet)",
+}  # fmt: skip
+#: Told before the question, and no question itself.
+_NEW_HERE = re.compile(
+    rf"^\W*(?:(?:hi|hey|hello|ok|okay|so|neo)\b[\s,.!]*)*(?:"
+    rf"(?:i|we)(?:'ve| have)? (?:just |only just |only )?(?:now )?(?:installed|downloaded|got|"
+    rf"set up|started|opened) {_NEO}(?: (?:today|now|yesterday|for the first time))?|"
+    rf"(?:i'm|i am|we are|we're) new (?:here|to (?:this|neo|you|ai|all this))|"
+    rf"(?:this|it)(?: is|'s) my first time(?: (?:here|(?:using|with|in) {_NEO}))?|"
+    rf"nice to meet you)(?:[\s.!,]+(?:and |so )?|$)", re.I,
+)  # fmt: skip
+
 _PATTERNS = {
     name: re.compile(
         rf"^\W*{_LEAD}(?:{'|'.join(fact.asked)})(?: please| then| now| exactly)?[\s?!.]*$", re.I
     )
     for name, fact in FACTS.items()
+}
+_ABOUT_IT = {
+    name: re.compile(rf"^\W*{_LEAD}(?:{it})(?: too| as well| then| now)?[\s?!.]*$", re.I)
+    for name, it in _IT.items()
 }
 #: "Who made you and are you ChatGPT?" is two questions.
 _BETWEEN = re.compile(
@@ -346,15 +472,17 @@ _BETWEEN = re.compile(
 )
 
 
-def asked(message: str) -> list[str]:
+def asked(message: str, it_is_neo: bool = False) -> list[str]:
     """The names of the facts this message asks for, if all of it is about Neo."""
 
     text = " ".join(message.replace("\u2019", "'").split())
     if not 0 < len(text) <= _MOST_CHARS:
         return []
+    if (new := _NEW_HERE.match(text)) is not None:
+        text, it_is_neo = text[new.end() :], True
     found: list[str] = []
-    for part in [text] if _named(text) else _BETWEEN.split(text):
-        names = _named(part)
+    for part in [text] if _named(text, it_is_neo) else _BETWEEN.split(text):
+        names = _named(part, it_is_neo)
         if not names and not _HELLO.match(part):
             return []
         found += names
@@ -364,12 +492,21 @@ def asked(message: str) -> list[str]:
 _HELLO = re.compile(r"^(?:hi|hey|hello|ok|okay|thanks|thank you|good \w+)\b[\w\s,!.]{0,20}$", re.I)
 
 
-def _named(text: str) -> list[str]:
-    return [name for name, pattern in _PATTERNS.items() if pattern.match(text)]
+def _named(text: str, it_is_neo: bool) -> list[str]:
+    return [name for name, pattern in _PATTERNS.items() if (
+        pattern.match(text) or it_is_neo and name in _ABOUT_IT and _ABOUT_IT[name].match(text)
+    )]  # fmt: skip
 
 
-def answer(message: str) -> str | None:
-    """What is so, or ``None`` for a message that is not about Neo."""
+def _shown(says: str) -> str:
+    return re.sub(r'"([^"]+)"', r"**\1**", says)
 
-    names = asked(message)
-    return re.sub(r'"([^"]+)"', r"**\1**", "\n\n".join(FACTS[name].says for name in names)) or None
+
+def answer(message: str, before: str | None = None) -> str | None:
+    """What is so, or ``None`` for a message that is not about Neo. ``before`` is the answer it
+    comes after, and empty for the first message of a chat."""
+
+    it_is_neo = before == "" or before is not None and any(
+        _shown(fact.says) in before for fact in FACTS.values()
+    )
+    return _shown("\n\n".join(FACTS[name].says for name in asked(message, it_is_neo))) or None

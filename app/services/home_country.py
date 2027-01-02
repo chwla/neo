@@ -17,7 +17,7 @@ from app.services.llm import GenerationCancelled, LLMMessage
 from app.services.provider_runtime.scheduler import Preempted
 from app.services.search import places
 from app.services.search.follow_up import names
-from app.services.search.intent import only_tells_of_me
+from app.services.search.intent import only_tells_of_me, won_last
 
 if TYPE_CHECKING:
     from app.services.llm import LLMClient
@@ -58,6 +58,25 @@ _EVERYWHERE_ANOTHER = re.compile(
     r"a holiday (?:on|today|tomorrow)|(?:it|today|tomorrow) a holiday|holidays (?:this|next) \w+|"
     r"minimum wages?|(?:legal )?(?:drinking|driving|voting) age|speed limits?|income tax|"
     r"emergency number)\b", re.I,
+)
+#: Papers, law and money: what a bank wants to see is another thing in every country.
+_BY_LAW = re.compile(
+    r"\b(?:bank accounts?|passports?|driv(?:ing|er'?s?) licen[cs]es?|licen[cs]es?|id cards?|"
+    r"tax(?:es)?|insurance|pensions?|legal(?:ly)?|illegal|laws?|allowed to|rent(?:al)? "
+    r"(?:agreement|contract|deposit)|sim cards?|power plugs?|voltage|(?:birth|marriage|death) "
+    r"certificates?|citizenship|work permits?|start (?:a|my own) (?:company|business)|notice "
+    r"period|(?:maternity|paternity|sick|paid) leave|police|ambulance|helplines?)\b", re.I,
+)
+#: "My bank account is 12345" and "call the police" ask for nothing that a country decides.
+_ASKS_IT = re.compile(
+    r"^(?:(?:hi|hey|hello|ok|so|and|but|please|neo|tell me)\b[\s,]*)*(?:how|what|which|when|"
+    r"where|who|can i|may i|must i|should i|do i (?:need|have to|pay)|is (?:it|there|a|the)|"
+    r"are (?:there|the)|am i|(?:write|draft|make|create) (?:me )?an? (?:rental|lease|tenancy|"
+    r"work|employment))\b", re.I,
+)
+_A_DEFINITION = re.compile(
+    r"^(?:what(?:'s| is| are| does) (?:an? |the )?[\w -]{2,40}(?: mean)?|"
+    r"(?:define|explain) .*)[?.!\s]*$", re.I,
 )
 #: "How high is Kilimanjaro?", "who founded Nestle?": a fact about one named thing is the same
 #: for everybody. What it costs, or whether it is a holiday, is not.
@@ -159,10 +178,17 @@ def needed(question: str, *, llm: LLMClient | None, label: Label, land: str = ""
         return False
     if _EVERYWHERE_ANOTHER.search(asked) and not _WITH_WORDS_GIVEN.match(asked):
         return True
+    if _BY_LAW.search(asked) and _ASKS_IT.match(asked) and not (
+        _WITH_WORDS_GIVEN.match(asked) or _A_DEFINITION.match(asked) or names(asked)
+        or only_tells_of_me(asked)
+    ):  # fmt: skip
+        return True
     if llm is None:
         return False
     if _WITH_WORDS_GIVEN.match(asked) or _NEWEST.match(asked) or only_tells_of_me(asked):
         return False  # a small model says yes to these, and then "a cat in India"
+    if won_last(asked) is not None:
+        return False  # the winner is the same everywhere
     if _ABOUT_THE_THING.match(asked) and names(asked):
         return False  # and "to climb Kilimanjaro in India"
     try:

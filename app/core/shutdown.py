@@ -23,6 +23,12 @@ _REQUESTED = threading.Event()
 SHUTDOWN_EVENT = {"type": "server.shutdown"}
 SHUTDOWN_LINE = json.dumps(SHUTDOWN_EVENT) + "\n"
 
+#: What a stream hands over between two looks when there is nothing to say. No byte of it is
+#: sent. But only then does the server notice that the page is gone, and until it does, the
+#: stream keeps one of the forty threads that every other request needs: loading a page again
+#: forty times within a minute and a half left none, and Neo answered nothing at all.
+NOTHING_YET = ""
+
 
 def begin() -> None:
     _REQUESTED.set()

@@ -20,7 +20,8 @@ import contextvars
 import json
 import logging
 import threading
-from collections.abc import Generator
+import uuid
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -28,10 +29,11 @@ import requests
 
 from app.core import shutdown
 from app.core.config import active_profile_database_url, active_profile_storage_dir, get_settings
-from app.services import stay_awake
+from app.services import stay_awake, stoppable_http
 from app.services.llm import LLMRegistry
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.types import ProviderCreate
+from app.services.provider_runtime import ollama_here
 
 _LOG = logging.getLogger(__name__)
 
@@ -58,12 +60,15 @@ class Install:
 
     def __init__(self, model: dict[str, Any]) -> None:
         self.model_id = str(model.get("id"))
+        #: This attempt and no other: a page that comes back follows it, and starts nothing.
+        self.attempt = uuid.uuid4().hex
         self.cancelled = threading.Event()
+        self.ended = threading.Event()
         self._model = model
         self._changed = threading.Condition()
         self._event: Event = {"type": "checking", "message": "Checking your computer is ready"}
         self._count = 0
-        self._over = False
+        self._over = self._settled = False
         #: Whether anybody was told how it ended.
         self.told = False
 
@@ -83,7 +88,7 @@ class Install:
     def _run(self) -> None:
         try:
             with stay_awake.working():
-                for event in install(self._model, self.cancelled):
+                for event in install(self._model, self.cancelled, self._settle):
                     self._say(event)
         except Exception:  # noqa: BLE001 - whoever waits is told that it ended
             _LOG.exception("Setting up %s failed", self.model_id)
@@ -92,9 +97,32 @@ class Install:
             with self._changed:
                 self._over = True
                 self._changed.notify_all()
+            self.ended.set()
+
+    def _settle(self) -> bool:
+        """The model is here. From now on it is set up, unless it was cancelled before."""
+
+        with self._changed:
+            self._settled = not self.cancelled.is_set()
+            return self._settled
+
+    def cancel(self) -> bool:
+        """Whether it is cancelled now. Who watches is told at once, and not only when Ollama
+        says its next word."""
+
+        with self._changed:
+            if self._settled or not self.running:
+                return False
+            self.cancelled.set()
+            self._event = {"type": "cancelled", "message": "Download cancelled."}
+            self._count += 1
+            self._changed.notify_all()
+            return True
 
     def _say(self, event: Event) -> None:
         with self._changed:
+            if self.cancelled.is_set() and event["type"] != "cancelled":
+                return
             self._event, self._count = event, self._count + 1
             self._changed.notify_all()
 
@@ -114,13 +142,17 @@ class Install:
                 event, seen = self._event, self._count
             yield event
             # Asked for more, so this one has arrived.
-            self.told = self.told or event["type"] in ENDS
+            if event["type"] in ENDS:
+                self.told = True
+                break
 
 
 #: How an install can end.
 ENDS = frozenset({"done", "error", "cancelled", "needs_engine", "manual_only"})
 #: The last one of each profile, which is also the only one.
 _installs: dict[str, Install] = {}
+#: Profiles that are being deleted: a start that waited for its turn must not come after that.
+_gone: set[str] = set()
 _installs_lock = threading.Lock()
 
 
@@ -132,6 +164,12 @@ def begin(model: dict[str, Any]) -> Install:
     """Start setting this model up, or join what is under way for it already."""
 
     with _installs_lock:
+        known = _installs.get(_whose())
+    if known is not None and known.cancelled.is_set():
+        known.ended.wait(3)  # until its line to Ollama is closed
+    with _installs_lock:
+        if _whose() in _gone:
+            raise AlreadyInstalling("This profile is being deleted.")
         known = _installs.get(_whose())
         if known is not None and known.running:
             if known.model_id == str(model.get("id")):
@@ -152,24 +190,40 @@ def current() -> Install | None:
     return known if known.running or not known.told else None
 
 
-def cancel(key: str) -> bool:
-    """Ask the install of model ``key`` to stop. Returns whether one was running."""
+def attempt(which: str) -> Install | None:
+    """This one attempt, also when it is over by now."""
 
     with _installs_lock:
         known = _installs.get(_whose())
-    if known is None or not known.running or known.model_id != key:
+    return known if known is not None and known.attempt == which else None
+
+
+def cancel(key: str, which: str | None = None) -> bool:
+    """Ask the install of model ``key`` to stop. Returns whether one was running. ``which`` is
+    the attempt that was on the screen: a later one of the same model goes on."""
+
+    with _installs_lock:
+        known = _installs.get(_whose())
+    if known is None or known.model_id != key or which not in (None, known.attempt):
         return False
-    known.cancelled.set()
-    return True
+    return known.cancel()
 
 
 def stop() -> None:
     """The profile goes away: nobody is left who could cancel what it was fetching."""
 
     with _installs_lock:
+        _gone.add(_whose())
         known = _installs.pop(_whose(), None)
-    if known is not None:
+    if known is not None and not known.cancel():
         known.cancelled.set()
+
+
+def not_gone(whose: str) -> None:
+    """The profile could not be deleted after all."""
+
+    with _installs_lock:
+        _gone.discard(whose)
 
 
 def _base_url() -> str:
@@ -268,15 +322,36 @@ def _lines(response: requests.Response) -> Generator[bytes, None, None]:
 def _pull(tag: str, cancel_event: threading.Event) -> Generator[Event, None, bool]:
     """Stream Ollama's pull, yielding progress. Returns True if the model is present."""
 
+    # Ollama can be silent for minutes while it checks what it fetched. Cancelling hangs up at
+    # once all the same, which is also what stops it.
+    with (
+        stoppable_http.mount(requests.Session()) as session,
+        stoppable_http.watching(cancel_event.is_set) as watch,
+    ):
+        return (yield from _pulled(tag, cancel_event, session, watch))
+
+
+def _pulled(
+    tag: str, cancel_event: threading.Event, session: requests.Session,
+    watch: stoppable_http.StopWatch | None,
+) -> Generator[Event, None, bool]:
+    if cancel_event.is_set():
+        yield {"type": "cancelled", "message": "Download cancelled."}
+        return False
     try:
-        response = requests.post(
+        response = stoppable_http.send(
+            session,
             f"{_base_url()}/api/pull",
+            watch=watch,
             json={"model": tag, "stream": True},
             stream=True,
             timeout=_CHUNK_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
     except requests.RequestException as exc:
+        if cancel_event.is_set():
+            yield {"type": "cancelled", "message": "Download cancelled."}
+            return False
         _LOG.warning("The download of a model could not be started: %s", exc)
         yield {
             "type": "error",
@@ -329,6 +404,10 @@ def _pull(tag: str, cancel_event: threading.Event) -> Generator[Event, None, boo
         if status == "success":
             return True
 
+    if cancel_event.is_set():
+        response.close()
+        yield {"type": "cancelled", "message": "Download cancelled."}
+        return False
     # The stream ended without saying so; trust what is actually on disk.
     if tag in installed_tags():
         return True
@@ -383,7 +462,8 @@ def _select_in_picker(tag: str) -> None:
 
 
 def install(
-    model: dict[str, Any], cancel_event: threading.Event | None = None
+    model: dict[str, Any], cancel_event: threading.Event | None = None,
+    settle: Callable[[], bool] | None = None,
 ) -> Generator[Event, None, None]:
     """Download ``model`` and make it the model Neo is using.
 
@@ -409,14 +489,20 @@ def install(
         # Not an error. Neo cannot install this itself -- it needs an administrator --
         # so this is the one point where the user may have to leave the app, and it
         # deserves explaining rather than reporting as a failure.
+        gone = ollama_here.missing(_base_url())
+        if gone:
+            state = "is not installed yet. Install it, open it"
+        elif gone is None:
+            state = "does not answer. Check that it is installed and running"
+        else:
+            state = f"is not running. {ollama_here.how_to_open()}"
         yield {
             "type": "needs_engine",
             "message": (
-                "Neo runs local models through a free program called Ollama, which is "
-                "not installed yet. Install it, then come back to this page and try "
-                "again."
+                f"Neo runs local models through a free program called Ollama, which {state}, "
+                "then come back to this page and try again."
             ),
-            "download_url": OLLAMA_DOWNLOAD_URL,
+            "download_url": None if gone is False else OLLAMA_DOWNLOAD_URL,
         }
         return
 
@@ -428,7 +514,7 @@ def install(
         if not downloaded:
             return
 
-    if cancel_event is not None and cancel_event.is_set():
+    if (settle is not None and not settle()) or (cancel_event and cancel_event.is_set()):
         yield {"type": "cancelled", "message": "Download cancelled."}
         return
     folder = active_profile_storage_dir.get()

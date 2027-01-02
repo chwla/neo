@@ -56,11 +56,20 @@ class Installed:
     def versions(self) -> list[str]:
         return sorted(p.name for p in self.home.glob("app-*"))
 
+    def entry(self) -> str:
+        return str(self.home / ("neo.cmd" if WINDOWS else "neo"))
+
+    def told(self, *words: str) -> str:
+        """What Neo says to words that start nothing."""
+        done = subprocess.run([self.entry(), *words], env=self.env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                              timeout=60)
+        return done.stdout + done.stderr
+
     def start(self) -> tuple[subprocess.Popen, str]:
-        entry = str(self.home / ("neo.cmd" if WINDOWS else "neo"))
         options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS
                    else {"start_new_session": True})
-        process = subprocess.Popen([entry, "--no-browser"], env=self.env, text=True,
+        process = subprocess.Popen([self.entry(), "--no-browser"], env=self.env, text=True,
                                    encoding="utf-8", errors="replace",
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, **options)
@@ -142,6 +151,10 @@ def main() -> None:
              "from app.services.search.searxng_embedded import _settings_path as path; "
              "assert path().is_file(), path()"],
             cwd=app, env={**neo.env, "NEO_DATA_DIR": str(work / "check")}, check=True)
+
+        for words, said in ((["--version"], "Neo 0."), (["--help"], "neo ask"),
+                            (["app", "--help"], "neo ask"), (["strat"], 'not know "strat"')):
+            assert said in neo.told(*words), (words, neo.told(*words))
 
         first, _ = neo.start()
         page = get(PORT)

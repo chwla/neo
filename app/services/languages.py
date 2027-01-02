@@ -39,9 +39,19 @@ _OFTEN = {
     "Hindi": frozenset((
         "kya kaise kahan kab kaun kyun kyu hai hain ka ki ke ko mein mujhe mera meri mere "
         "batao karo karna banate banane nahi nahin se aur tum aap hum yeh woh kitna "
-        "chahiye"
+        "chahiye ho raha rahi rahe hota hoti kaisa kaisi aaj kal kar kare karein kuch koi agar "
+        "lekin bahut sirf abhi phir liye hoon tha thi apna apni aapka aapki tumhara accha "
+        "theek thik namaste kiya gaya gayi diya wala wali bhi ghar saaf rakhe rakhna seekhe "
+        "sikhe seekhna jaldi tarika khana neend aati aata paani likh madad zyada kaam"
     ).split()),
 }
+
+#: These are English words as well: "a workout at home, no equipment" is not Portuguese.
+_ENGLISH_TOO = frozenset((
+    "a an as i in is me no on or so do to the am at be by he if it my of up us we was were want "
+    "will who what ho chi come con die dim den do dos mine more pour quid son tu van wean wet te "
+    "y o e"
+).split())
 
 
 def named(text: str) -> str:
@@ -51,4 +61,5 @@ def named(text: str) -> str:
     words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", said)
     counts = sorted((sum(word in often for word in words), name) for name, often in _OFTEN.items())
     (next_most, _), (most, name) = counts[-2:]
-    return name if most >= 2 and most > next_most else ""
+    own = set(words) & _OFTEN[name] - _ENGLISH_TOO
+    return name if own and most >= 2 and most > next_most else ""

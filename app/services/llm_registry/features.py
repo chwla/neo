@@ -87,7 +87,13 @@ def _problem(
     elif traits.local:
         names = _ollama_models(str(provider.get("base_url") or "").rstrip("/"), seen)
         if names is None:
-            return "Ollama is not running.", "Start Ollama, or choose another model."
+            from app.services.provider_runtime import ollama_here
+
+            if ollama_here.missing(provider.get("base_url")):
+                return ollama_here.NOT_FOUND, "Set one up, or add an online AI."
+            return "Ollama is not running.", (
+                f"{ollama_here.how_to_open()}, or choose another model."
+            )
         if not names:  # somebody's first minutes: no name they have never heard
             return "No AI model has been downloaded.", "Download one, or add an online AI."
         if model["model_name"] not in names:

@@ -144,6 +144,7 @@ class RepoWorkspaceService:
             "unsupported_files": scan.unsupported_files,
             "large_files": scan.large_files,
             "more": scan.more,
+            "unread_dirs": scan.unread_dirs,
         }
         return (
             store.update_repo(

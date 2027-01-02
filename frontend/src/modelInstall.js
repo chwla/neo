@@ -9,6 +9,7 @@ const STATUS = { done: "done", error: "failed", cancelled: "cancelled", needs_en
 export function installState(id, event) {
   return {
     id,
+    attempt: event.attempt,
     status: STATUS[event.type] ?? "working",
     message: event.message || "",
     percent: typeof event.percent === "number" ? event.percent : undefined,
@@ -27,11 +28,17 @@ export function createModelInstall(calls = api) {
     for (const listener of listeners) listener();
   }
 
-  async function follow(id) {
+  function hear(id, event) {
+    const next = installState(id, event);
+    // What is said about cancelling stays under the progress.
+    tell(next.status === "working" ? { ...next, cancelling: state?.cancelling, problem: state?.problem } : next);
+  }
+
+  async function follow(id, join) {
     const mine = new AbortController();
     reading = mine;
     try {
-      await calls.installLocalModel(id, (event) => { if (reading === mine) tell(installState(id, event)); }, mine.signal);
+      await join((event) => { if (reading === mine) hear(id, event); }, mine.signal);
       if (reading === mine && state.status === "working") throw new Error("The download broke off. Try again.");
     } catch (error) {
       if (reading === mine) tell({ id, status: "failed", message: error.message || "The setup did not finish." });
@@ -49,21 +56,36 @@ export function createModelInstall(calls = api) {
     start(id) {
       if (reading) return Promise.resolve();
       tell({ id, status: "working", message: "Starting", percent: 0 });
-      return follow(id);
+      return follow(id, (onEvent, signal) => calls.installLocalModel(id, onEvent, signal));
     },
     /** After a reload: join what is under way, or hear how it ended. */
     async resume() {
       if (reading || state) return;
       const found = await calls.localModelInstall().catch(() => null);
       if (!found?.model_id || reading || state) return;
-      tell(installState(found.model_id, found.event));
-      if (found.running) await follow(found.model_id);
+      tell(installState(found.model_id, { ...found.event, attempt: found.attempt }));
+      if (found.running) await follow(found.model_id, (onEvent, signal) => calls.followLocalModel(found.attempt, onEvent, signal));
       else if (state.status === "done") for (const call of ready) call();
     },
-    cancel() {
-      if (!state || state.status !== "working") return;
-      const { id } = state;
-      calls.cancelLocalModelInstall(id).catch(() => {});
+    /** Says so only when Neo has: gigabytes may go on behind a page that lost the line. */
+    async cancel() {
+      if (state?.status !== "working" || state.cancelling) return;
+      const { id, attempt } = state;
+      const mine = reading;
+      tell({ ...state, cancelling: true, problem: "" });
+      let problem = "It is here already and is being set up, so it cannot be cancelled now.";
+      let stopped = false;
+      try {
+        stopped = (await calls.cancelLocalModelInstall(id, attempt)).cancelled;
+      } catch {
+        problem = "Neo did not answer, so the download may still go on. Try again.";
+      }
+      // It ended by itself, or another one runs by now.
+      if (reading !== mine || state.status !== "working") return;
+      if (!stopped) {
+        tell({ ...state, cancelling: false, problem });
+        return;
+      }
       reading?.abort();
       reading = null;
       tell({ id, status: "cancelled", message: "Download cancelled." });

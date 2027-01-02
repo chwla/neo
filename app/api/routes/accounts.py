@@ -154,15 +154,27 @@ def share_session(response: Response, token: str) -> bool:
     return True
 
 
-def _start_session(response: Response, profile: dict) -> None:
-    _give_csrf(response, profile)
+def _start_session(request: Request, response: Response, profile: dict) -> None:
     if profile.get("is_guest"):
         token = secrets.token_urlsafe(32)
         with _session_lock:
             _sessions[token] = profile
     else:
         token = create_profile_session(profile)
+    _give_csrf(response, profile)
     _give_session(response, profile, token)
+    _guest_leaves(request)  # last: until here it may fail, and then the guest stays
+
+
+def _guest_leaves(request: Request) -> None:
+    """Another window still showed the choice of profiles. What is opened there takes the place
+    of the guest, whom nobody can get back to: what was being fetched for them ends too."""
+
+    with _session_lock:
+        guest = _sessions.pop(request.cookies.get(SESSION_COOKIE) or "", None)
+    if guest is not None and guest.get("is_guest"):
+        pages.revoke(guest["id"])
+        delete_guest(guest["id"])
 
 
 def _end_sessions_for_profile(profile_id: str) -> None:
@@ -180,23 +192,27 @@ def profiles() -> dict:
 
 
 @router.post("", status_code=201)
-def register_profile(payload: ProfileCreateRequest, response: Response) -> dict:
+def register_profile(
+    payload: ProfileCreateRequest, request: Request, response: Response
+) -> dict:
     profile = create_profile(payload.username, payload.password, payload.avatar_data)
-    _start_session(response, profile)
+    _start_session(request, response, profile)
     return {"profile": profile}
 
 
 @router.post("/guest")
-def start_guest(response: Response) -> dict:
+def start_guest(request: Request, response: Response) -> dict:
     profile = create_guest()
-    _start_session(response, profile)
+    _start_session(request, response, profile)
     return {"profile": profile}
 
 
 @router.post("/{profile_id}/unlock")
-def unlock_profile(profile_id: str, payload: UnlockRequest, response: Response) -> dict:
+def unlock_profile(
+    profile_id: str, payload: UnlockRequest, request: Request, response: Response
+) -> dict:
     profile = authenticate(profile_id, payload.password)
-    _start_session(response, profile)
+    _start_session(request, response, profile)
     return {"profile": profile}
 
 

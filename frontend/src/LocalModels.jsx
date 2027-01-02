@@ -191,7 +191,8 @@ export function InstallProgress({ state, onCancel, onChat }) {
     <div className="la-install">
       <p className={state.status === "failed" ? "la-problem" : "la-small"} role="status">{state.message}</p>
       {state.status === "working" && typeof state.percent === "number" ? <Progress percent={state.percent} label="Downloading the model" /> : null}
-      {state.status === "working" ? <div className="la-buttons"><button type="button" className="neo-button" onClick={onCancel}>Cancel</button></div> : null}
+      {state.problem ? <p className="la-problem" role="alert">{state.problem}</p> : null}
+      {state.status === "working" ? <div className="la-buttons"><button type="button" className="neo-button" onClick={onCancel} disabled={state.cancelling}>{state.cancelling ? "Cancelling" : "Cancel"}</button></div> : null}
       {state.status === "done" && onChat ? <div className="la-buttons"><button type="button" className="neo-button primary" onClick={onChat}>Start a chat</button></div> : null}
     </div>
   );
@@ -224,7 +225,7 @@ export function InstallButton({ item, state, onInstall, onCancel, onChat, primar
         >
           {busy ? "Setting up" : "Set this up for me"}
         </button>
-        {busy ? <button type="button" className="neo-button" onClick={() => onCancel(item)}>Cancel</button> : null}
+        {busy ? <button type="button" className="neo-button" onClick={() => onCancel(item)} disabled={state.cancelling}>{state.cancelling ? "Cancelling" : "Cancel"}</button> : null}
         {state?.downloadUrl ? (
           <a className="la-link" href={state.downloadUrl} target="_blank" rel="noreferrer">Get Ollama</a>
         ) : null}
@@ -232,6 +233,7 @@ export function InstallButton({ item, state, onInstall, onCancel, onChat, primar
       {state?.message ? (
         <p className={state.status === "failed" ? "la-problem" : "la-small"} role="status">{state.message}</p>
       ) : null}
+      {busy && state.problem ? <p className="la-problem" role="alert">{state.problem}</p> : null}
       {busy && typeof state.percent === "number" ? <Progress percent={state.percent} label={`Downloading ${item.model.display_name}`} /> : null}
     </div>
   );

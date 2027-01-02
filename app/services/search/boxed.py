@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from app.services.search import places
 from app.services.search.content import KEY_FACTS_PREFIX
-from app.services.search.intent import changes_with_time
+from app.services.search.intent import changes_with_time, won_last
 
 if TYPE_CHECKING:
     from app.services.search.types import EvidenceChunk
@@ -86,6 +86,52 @@ def office_holder(query: str, chunks: list[EvidenceChunk]) -> tuple[str, str, in
                 if len(names) == 1:
                     shown = role.upper() if role == "ceo" else role
                     return names[0], f"{names[0]} is the {shown} of {title}", chunk.source_index
+    return None
+
+
+#: The row of a cup or a league that says who won it last, and what stands in it.
+_LAST_WINNER = re.compile(
+    r"(?:^|[:;,] )(?:(?:current|defending|reigning) champions?|(?:current )?holders?|most recent|"
+    r"(?:currently )?held by): (?P<who>[^;\n]{1,200})", re.I | re.M,
+)
+_ONE_WINNER = re.compile(r"(?P<name>[^\W\d_][^()]{1,60}?)(?P<more>(?: ?\([^()]{1,30}\))*)\s*")
+#: Said or left out of the name of a cup without meaning another one.
+_SAID_OR_NOT = {"icc", "uefa", "men"}
+
+
+def _the_same_cup(name: str, title: str) -> bool:
+    """"IPL" is the Indian Premier League, and the T20 World Cup is the men's."""
+
+    asked, its = _meant_by(name) - _SAID_OR_NOT, _meant_by(title) - _SAID_OR_NOT
+    return bool(asked) and (asked == its or is_short_for(name, title))
+
+
+def is_short_for(name: str, title: str) -> bool:
+    if re.search(r"\d", title):
+        return False  # "2026 Indian Premier League" is one year of it
+    words = [word for word in re.findall(r"[^\W_]+", title) if word[0].isupper()]
+    return 3 <= len(name) <= 6 and name.casefold() == "".join(word[0] for word in words).casefold()
+
+
+def last_winner(query: str, chunks: list[EvidenceChunk]) -> tuple[str, int] | None:
+    """Who won a cup or a league last, as the box of its article says: a sentence and the page."""
+
+    name = won_last(query)
+    if name is None:
+        return None
+    for chunk in chunks:
+        title = re.sub(r" [-\u2013|] Wikipedia$", "", chunk.source_title or "")
+        if KEY_FACTS_PREFIX not in chunk.text or not title or not _the_same_cup(name, title):
+            continue
+        found = _LAST_WINNER.findall(chunk.text)
+        # One for men and one for women, or for singles and doubles: the page has to be read.
+        one = _ONE_WINNER.fullmatch(found[0]) if len(found) == 1 else None
+        if one is not None:
+            more = re.sub(r"\(\s+|\s+\)", lambda m: m[0].strip(), one["more"]).strip()
+            winner = f"{one['name'].strip()} {more}".strip()
+            line = f"{title}: the current champion is {winner}"
+            when = re.search(r"(?:; |: )(?:latest|last) edition: (20\d\d)\b", chunk.text, re.I)
+            return f"{line}. Latest edition: {when[1]}" if when else line, chunk.source_index
     return None
 
 
@@ -178,6 +224,8 @@ def article(query: str, home: str | None = None) -> str | None:
     asked = without_home(query, home)
     if (land := visa_for(asked)) is not None:
         return f"Visa policy of {land}"
+    if (cup := won_last(asked)) is not None:
+        return cup
     found = next((m for each in _WHEN if (m := each.match(asked))), None)
     if found is not None:
         return found["what"].strip()
@@ -191,7 +239,8 @@ def article(query: str, home: str | None = None) -> str | None:
 
 
 def is_it(name: str, title: str) -> bool:
-    return bool(name) and _meant_by(name) == _meant_by(title.removesuffix(" - Wikipedia"))
+    title = title.removesuffix(" - Wikipedia")
+    return bool(name) and (_meant_by(name) == _meant_by(title) or _the_same_cup(name, title))
 
 
 def _first_day(written: str, year: int) -> date | None:

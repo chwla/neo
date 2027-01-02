@@ -248,6 +248,23 @@ class ProviderRuntimeClient(BaseLLMClient):
             decode_ms=result.usage.get("decode_ms"),
         )
 
+    def _note_who_answered(self, session: dict[str, Any]) -> None:
+        """Also for a stream that was left: what it said may be kept, with who said it."""
+
+        metadata = session.get("metadata") or {}
+        self.last_metadata = {
+            "provider_request_id": session.get("id"),
+            "route_name": session.get("route_name") or self.route_name,
+            "provider": session.get("provider_name"),
+            "model": session.get("model_name"),
+            "fallback_used": bool(session.get("fallback_chain")),
+            "finish_reason": metadata.get("finish_reason"),
+        }
+        if cloud := metadata.get("cloud"):
+            self.cloud[session["id"]] = cloud
+        if metadata.get("elsewhere"):
+            self.elsewhere.add(session["id"])
+
     def chat_stream(
         self, messages: list[LLMMessage], temperature: float = 0.4, num_predict: int | None = None
     ) -> Iterator[dict[str, Any]]:
@@ -285,26 +302,15 @@ class ProviderRuntimeClient(BaseLLMClient):
                 # pressed Stop, or the turn was cancelled. Stop the model as well,
                 # rather than let it keep generating a reply nobody will see.
                 self.runtime.cancel_stream(session["id"])
+                self._note_who_answered(session)
             self.runtime.release(session["id"])
         scope = streaming.current_scope()
         if session["status"] == "cancelled" and scope is not None and scope.stopped:
             raise streaming.StreamStopped("the caller stopped this model call")
         if session["status"] == "completed":
             usage = session.get("provider_usage") or {}
-            self.last_metadata = {
-                "provider_request_id": session.get("id"),
-                "route_name": session.get("route_name") or self.route_name,
-                "provider": session.get("provider_name"),
-                "model": session.get("model_name"),
-                "fallback_used": bool(session.get("fallback_chain")),
-                "finish_reason": (session.get("metadata") or {}).get("finish_reason"),
-            }
+            self._note_who_answered(session)
             thinking = (session.get("metadata") or {}).get("thinking")
-            cloud = (session.get("metadata") or {}).get("cloud")
-            if cloud:
-                self.cloud[session["id"]] = cloud
-            if (session.get("metadata") or {}).get("elsewhere"):
-                self.elsewhere.add(session["id"])
             yield {
                 "type": "done",
                 "prompt_tokens": usage.get("prompt_tokens"),

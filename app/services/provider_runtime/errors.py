@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import requests
 
+from app.services.llm_registry.engines import engine_traits
 from app.services.llm_registry.providers import ProviderConfigurationError
+from app.services.provider_runtime import ollama_here
 from app.services.provider_runtime.redaction import safe_text
 
 
@@ -61,6 +63,7 @@ _RESTART_HINTS = {
     "native": "Check the built-in engine in Settings, then try again.",
 }
 _DEFAULT_RESTART_HINT = "Check that it is reachable, then try again."
+_NONE_HERE = "Set one up under Local Models, or add an online AI, then try again."
 
 #: A connection that never reached the provider. ``requests`` wraps the urllib3 cause in
 #: its own type, so match on both the type and the text the cause leaves behind.
@@ -144,12 +147,20 @@ def classify(exc: Exception) -> str:
     return "provider_error"
 
 
-def user_message(category: str | None, provider_type: str | None = None) -> str:
-    """The one sentence a failed provider request is allowed to show the user."""
+def user_message(
+    category: str | None, provider_type: str | None = None, address: str | None = None
+) -> str:
+    """The one sentence a failed provider request is allowed to show the user.
+
+    ``address`` is where the provider was asked. It is never shown; it tells an Ollama that
+    does not answer from one that was never installed."""
 
     label = provider_label(provider_type)
     key = str(provider_type or "").strip().lower()
     if category == "provider_unavailable":
+        traits = engine_traits(key)
+        if traits.local and not traits.managed and address and ollama_here.missing(address):
+            return f"{ollama_here.NOT_FOUND} {_NONE_HERE}"
         return f"{label} is unavailable. {_RESTART_HINTS.get(key, _DEFAULT_RESTART_HINT)}"
     if category == "timeout":
         return (

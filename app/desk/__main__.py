@@ -15,7 +15,7 @@ import signal
 import sys
 import webbrowser
 
-from app.cli.launch import HOST, choose_port
+from app.cli.launch import HOST, choose_port, only_asked
 from app.desk.found import running
 from app.desk.keeper import Keeper
 
@@ -49,6 +49,8 @@ def _face():
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if only_asked(arguments):
+        return 0
     ask, show = "ask" in arguments, "--no-browser" not in arguments
     if "--data" in arguments:
         os.environ.setdefault("NEO_DATA_DIR", arguments[arguments.index("--data") + 1])

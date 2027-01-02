@@ -119,6 +119,13 @@ def country(code: str | None) -> Clocks | None:
     return _tables()[1].get(code or "")
 
 
+def code_of(land: str) -> str | None:
+    """The code of a country by its name."""
+
+    clocks = known_country(land)
+    return clocks and next((row[0] for row in country_rows() if country(row[0]) == clocks), None)
+
+
 def country_rows() -> list[list[str]]:
     """Code and name of every country that has a clock."""
 

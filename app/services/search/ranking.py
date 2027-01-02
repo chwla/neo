@@ -485,6 +485,21 @@ def _only_the_country(profile: QueryRelevanceProfile, title: str) -> bool:
     return compact(title) == compact(home)
 
 
+_OFFICIAL = re.compile(r"(?:^|\.)(?:(?:gov|mil|gouv|gob|govt|go)\.(?P<land>[a-z]{2})|gov|mil)$")
+
+
+def _official_elsewhere(profile: QueryRelevanceProfile, url: str) -> bool:
+    """A page of another country's government: a form of Northern Ireland gets nobody in India
+    a driving licence. Not for a question about going there, which ends in "from India"."""
+
+    if profile.home is None or profile.query.endswith(f" from {profile.home}"):
+        return False
+    site = _OFFICIAL.search((urlparse(url).hostname or "").casefold())
+    if site is None or (own := places.code_of(profile.home)) is None:
+        return False
+    return {"UK": "GB"}.get(whose := (site["land"] or "us").upper(), whose) != own
+
+
 def holds_a_name(profile: QueryRelevanceProfile, *texts: str) -> bool:
     """Whether a text names what the question names: a wage in the Netherlands is no answer for
     India. True for every text when the question names nothing.
@@ -562,6 +577,7 @@ def rank_results(profile: QueryRelevanceProfile, results: list[SearchResult]) ->
         )
         and not is_low_quality_result(result, profile)
         and not _only_the_country(profile, result.title)
+        and not _official_elsewhere(profile, result.url)
         and not (is_video_or_social_result(result) and not _asks_for_video(profile.query))
         and (
             not profile.requires_freshness

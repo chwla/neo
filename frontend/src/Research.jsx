@@ -470,8 +470,9 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
   const reportTitle = useMemo(() => tidyTitle(parseReport(run?.report).title), [run?.report]);
   const failed = run?.status === "failed";
   const confidence = failed ? "" : run?.metadata?.confidence || "";
-  // It ended before it had a plan or a page: why is all there is to show.
-  const nothing = failed && !legacy && !sources.length && !evidence.length && !run.plan;
+  // It ended before it read a page: why, and the plan where there was one, is all there is to show.
+  const unread = failed && !legacy && !sources.length && !evidence.length;
+  const nothing = unread && !run.plan;
 
   const stages = useMemo(() => stagesOf(run), [run]);
   const soFar = [
@@ -632,7 +633,8 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
     ["evidence", "Evidence", live ? accepted.length : linkedEvidence.length],
     ["sources", "Sources", reviewed.length],
     ["plan", "Plan", (run?.plan?.targets || []).filter((t) => !t.parent_id).length],
-  ];
+  ].filter(([value]) => !unread || value === "plan");
+  const shown = unread ? "plan" : tab;
 
   const depthLabel = DEPTHS.find(([value]) => value === depth)?.[1] || depth;
   const messages = (
@@ -939,8 +941,8 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
                       <button
                         key={value}
                         type="button"
-                        className={`rs-tab ${tab === value ? "on" : ""}`.trim()}
-                        aria-current={tab === value ? "true" : undefined}
+                        className={`rs-tab ${shown === value ? "on" : ""}`.trim()}
+                        aria-current={shown === value ? "true" : undefined}
                         onClick={() => setTab(value)}
                       >
                         {label}
@@ -949,7 +951,7 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
                     ))}
                   </nav>
 
-                  {tab === "report" && (
+                  {shown === "report" && (
                     run.report ? (
                       <ResearchReport markdown={run.report} />
                     ) : (
@@ -959,7 +961,7 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
                     )
                   )}
 
-                  {tab === "evidence" && (
+                  {shown === "evidence" && (
                     legacy ? (
                       <Placeholder>This one is from before Neo kept its evidence. Only the report is here.</Placeholder>
                     ) : (
@@ -967,7 +969,7 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
                     )
                   )}
 
-                  {tab === "sources" && (
+                  {shown === "sources" && (
                     legacy ? (
                       <Placeholder>This one is from before Neo kept a list of its sources.</Placeholder>
                     ) : (
@@ -975,9 +977,9 @@ export default function Research({ opens = null, onOpenNote, onOpenAiSettings, m
                     )
                   )}
 
-                  {tab === "plan" && (
+                  {shown === "plan" && (
                     run.plan ? (
-                      <PlanView plan={run.plan} trace={trace} completion={completion} stopDetail={run.metadata?.stop_detail} />
+                      <PlanView plan={run.plan} trace={trace} completion={unread ? null : completion} stopDetail={run.metadata?.stop_detail} />
                     ) : (
                       <Placeholder>{live ? "Neo is still working out the plan." : "No plan was kept for this one."}</Placeholder>
                     )

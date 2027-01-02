@@ -12,6 +12,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
+from app.services import languages
 from app.services.llm import GenerationCancelled, LLMMessage
 from app.services.memory.contracts import Sensitivity
 from app.services.memory.policy import keyword_sensitivity, turn_may_contain_memory
@@ -82,6 +83,40 @@ _OWN_SUBJECT = re.compile(
     r"some|all|both|really|ever|always|now|the|an?|my)\b)[a-z]{3,}",
     re.I,
 )
+#: The same in other languages, for a message that is in none of the English words.
+_THEM_ELSEWHERE = frozenset((
+    "allí alli allá ahí él ella ellos ellas eso esto "
+    "dort ihn ihm dessen deren damit "
+    "là-bas elle elles celui-ci celle-ci ça cela "
+    "lì laggiù lui lei loro quello quella "
+    "lá ele ela eles elas isso "
+    "wahan wahaan vahan uska uski uske usko usme unka unki unke iska iski iske isko isme "
+    "वहाँ वहां उसका उसकी उसके उसे इसका इसकी इसके इसे "
+    "там его её ее него он она они их"
+).split())
+#: "How long for soft ones?", "and the red one".
+_ONES = re.compile(
+    r"\b(?!(?:no|loved|little|young|dear|sick|which|any|every)\b)[a-z]+ ones\b(?! who\b)|"
+    r"\b(?:the|an?) (?!(?:only|first|last|best|right|wrong)\b)[a-z]+ one[\s?.!]*$", re.I,
+)
+#: "I think number 1 is Jupiter", after Neo asked something.
+_MY_ANSWER = re.compile(
+    r"^(?:(?:hm+|ok(?:ay)?|well|um+|so|for)[\s,]+)*(?:"
+    r"(?:i (?:think|guess|say|choose|pick|believe|would say)|i'd say|my (?:guess|answer))\b"
+    r".{1,90}|"
+    r"(?:number|question|q|no\.?) ?\d{1,2}\b.{1,90}|(?:the )?answers? (?:is|are|to)\b.{1,90}|"
+    r"is it (?:the |an? )?[\w'-]+(?: [\w'-]+){0,3}|(?:option )?[a-d][.)]?|\d{1,2}[.):] ?\S.{0,90})"
+    r"[\s?.!]*$", re.I,
+)
+_AN_OFFER = re.compile(
+    r"\b(?:would you (?:like|prefer)|(?:do you |you )?want (?:me|to|some|a|another|more)|shall i|"
+    r"should i|can i (?:help|do|get)|(?:do you )?need (?:any|me|more|help)|anything else|"
+    r"interested in|how can i help)\b", re.I,
+)
+_OF_TODAY = re.compile(
+    r"\b(?:now|today|tonight|tomorrow|currently|yet|still|already|this (?:week|month|year)|"
+    r"at the moment|these days|open|closed)\b", re.I,
+)
 #: "Why?", "tell me more", "which one is cheaper?": nothing in it says of what.
 _OF_WHAT = re.compile(
     rf"{_LEAD}(?:(?:why|how|when|where|who|which|how come|how so|since when|really|like what|"
@@ -92,6 +127,11 @@ _OF_WHAT = re.compile(
     r"three|\d+)(?: more| other)? examples?(?: please)?[\s.!?]*$|"
     r"(?:(?:what else|which|what) (?:can|could|should|do) (?:i|we)|(?:what else|which|what) (?:do|"
     r"would) you (?=recommend|suggest|prefer|advise)) ?\w+(?: then| now)?[\s.!?]*$|"
+    r"(?:which|what) [a-z]+ (?:can|could|should|may) (?:i|we|he|she|they) (?:take|use|try|eat|"
+    r"drink|do|wear|give)(?: for (?:it|this|that))?(?: then| now)?[\s.!?]*$|"
+    r"(?:should|can|may|could) (?:i|we|he|she|they) (?:still )?(?:(?:see|call|visit|go to) (?:a|an|"
+    r"the|my) (?:doctor|dentist|hospital)|go to (?:work|school)|exercise|sleep|drive|wait)"
+    r"(?: then| now| today| tomorrow)?[\s.!?]*$|"
     r"(?:(?:give|show|find|tell) me )?(?:(?:something|anything|one|some) )?"
     r"(?:cheaper|faster|bigger|smaller|older|newer|better|closer|\w+ more)"
     r"(?: ones?| options?)?(?: please)?[\s.!?]*$)",
@@ -156,12 +196,104 @@ def leans(text: str) -> bool:
         return True
     if (_HALF.match(said) or _AND.match(said)) and words <= 9:
         return True
+    ones = _ONES.search(said)
+    if ones is not None and not _OWN_SUBJECT.search(said[: ones.start()]):
+        return True
+    bare = {word.strip("?!.,;:¿¡।\"'") for word in said.casefold().split()}
+    if not _ASKS.match(said) and bare & _THEM_ELSEWHERE:
+        return True
     if _IT_OF_NOTHING.search(said):
         return False
     found = _THEM.search(said)
     return found is not None and not (
         _OWN_SUBJECT.search(said[: found.start()]) or names(said[: found.start()])
     )
+
+
+def answers_back(text: str, told: str) -> bool:
+    """Whether it may be the answer to something that Neo has just asked, as in a quiz."""
+
+    said = " ".join(text.replace("\u2019", "'").split())
+    asked = [one for one in re.findall(r"[^.?!\n]*\?", told) if not _AN_OFFER.search(one)]
+    if re.match(r"(?:\w+[\s,]+)?is it\b", said, re.I) and (not asked or _OF_TODAY.search(said)):
+        return False  # "is it Ramadan right now?", after "would you like a recipe?"
+    return "?" in told and len(said) <= 140 and bool(
+        _MY_ANSWER.match(said) and not _IT_OF_NOTHING.search(said)
+    )
+
+
+#: "Add packing the kitchen", after a list that Neo wrote.
+_CHANGES = re.compile(
+    rf"{_LEAD}(?:(?:can|could|would) you |please )*(?:also )?"
+    r"(?:add|include|insert|put in|remove|delete|drop|take out|take off|leave out|skip|replace|"
+    r"swap|change|move)\b(?! (?:me|us|you|\d+ (?:and|to|from)|it all|everything|"
+    r"all)\b) [^.?!\n]{2,90}[.!?\s]*$", re.I,
+)
+#: A file, an event or something in an app is no line of that list.
+_ELSEWHERE_KEPT = re.compile(
+    r"\b(?:calendar|reminders?|alarm|timer|events?|meetings?|appointments?|notes?|tasks?|"
+    r"my (?:\w+ )?lists?|memory|files?|folders?|apps?|settings?|contacts?|cart|basket|playlist|"
+    r"chats?|photos?|"
+    r"pictures?|today|tonight|tomorrow|(?:mon|tues|wednes|thurs|fri|satur|sun)day|at \d|"
+    r"\d ?[ap]\.?m)\b|"
+    r"\d:\d\d|[/\\]", re.I,
+)
+_A_LINE_OF_IT = re.compile(r"^\s*(?:[-*\u2022+]|\d{1,3}[.)])\s+\S", re.M)
+
+
+def changes_the_list(text: str, told: str) -> bool:
+    """Whether a line is to be added to or taken from the list that was just written."""
+
+    said = " ".join(text.split())
+    return len(_A_LINE_OF_IT.findall(told)) >= 3 and bool(
+        _CHANGES.match(said) and not _ELSEWHERE_KEPT.search(said)
+    )
+
+
+_WHICH = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7,
+    "eighth": 8, "ninth": 9, "tenth": 10, "last": -1,
+}  # fmt: skip
+_TAKE_OUT = re.compile(
+    rf"{_LEAD}(?:(?:can|could|would) you |please )*(?:remove|delete|drop|take out|leave out|skip) "
+    r"(?:the )?(?:(?:number|no\.?|point|item|step|line|#) ?(?P<number>\d{1,2})|"
+    rf"(?P<word>{'|'.join(_WHICH)}|(?P<n>\d{{1,2}})(?:st|nd|rd|th))"
+    r"(?: (?:one|item|point|step|line|entry|thing))?)(?: (?:from|of|in) (?:the|that|this) list)?"
+    r"(?: please)?[.!?\s]*$", re.I,
+)
+_TOP_LINE = re.compile(r"^(?P<lead>\*{0,2})(?P<n>\d{1,3})(?P<mark>[.)]) |^(?P<dot>[-*\u2022]) ")
+
+
+def without_a_line(text: str, told: str) -> str | None:
+    """The list that was just written without the line that was named, or ``None``."""
+
+    found = _TAKE_OUT.match(" ".join(text.split()))
+    if found is None or "```" in told or "|--" in told.replace(" ", ""):
+        return None
+    lines = told.split("\n")
+    starts = [i for i, line in enumerate(lines) if _TOP_LINE.match(line)]
+    which = int(found["number"] or found["n"] or _WHICH.get((found["word"] or "").casefold(), 0))
+    at = len(starts) if which == -1 else which
+    if len(starts) < 2 or not 1 <= at <= len(starts):
+        return None
+    numbers = [_TOP_LINE.match(lines[i])["n"] for i in starts]
+    if any(numbers) and numbers != [str(n + 1) for n in range(len(starts))]:
+        return None  # two lists, or one that starts elsewhere
+    begin = starts[at - 1]
+    end = starts[at] if at < len(starts) else next(
+        # What stands below the last line of the list is no part of it.
+        (i for i in range(begin + 1, len(lines))
+         if not lines[i].strip() or not lines[i][0].isspace()), len(lines),
+    )  # fmt: skip
+    kept = lines[:begin] + lines[end:]
+    count, out = 0, []
+    for line in kept:
+        top = _TOP_LINE.match(line)
+        if top is not None and top["n"]:
+            count += 1
+            line = f"{top['lead']}{count}{top['mark']} {line[top.end() :]}"
+        out.append(line)
+    return "\n".join(out).strip()
 
 
 #: "Who was the top scorer?", after the world cup. Alone it can stand for anything.
@@ -190,6 +322,28 @@ def about_the_world(text: str) -> bool:
         0 < len(said) <= _MOST_CHARS_BEFORE and _ASKS.match(re.sub(_LEAD, "", said, flags=re.I))
         and not _OF_A_PERSON.search(said) and not re.search(r"[.!?]\s+\S", said)
         and keyword_sensitivity(said) is Sensitivity.NORMAL and not turn_may_contain_memory(said)
+    )  # fmt: skip
+
+
+#: What changes, and who somebody is, is looked up in Hindi too.
+_LOOKED_UP_IN_HINDI = re.compile(
+    r"\b(?:price|daam|rate|bhav|kitne (?:ka|ki|ke|mein)|ki?mat|keemat|news|khabar\w*|samachar|"
+    r"aadhaa?r|pan card|passport|licen[cs]e|sarkari|yojana|score|match|election|chunav|jeet\w*|"
+    r"kab|mausam|latest|naya|naye|nayi|new|kaun|kisne|ceo|pm|cm|president|minister|mantri|result|"
+    r"20[2-9]\d|search|google|online|website|link|abhi|aajkal|aaj kal|train|flight|film|movie|"
+    r"dukan|shop|hotel|paas|nazdeek|near)\b|https?:|www\.", re.I,
+)
+_LANGUAGES_SAID = re.compile(r"\b(?:english|hindi|urdu|marathi|tamil|telugu|french|german)\b", re.I)
+
+
+def known_in_hindi(text: str) -> bool:
+    """"Mujhe chai banane ka tarika batao": words that no search engine has pages for, and that
+    a model can answer from what it knows."""
+
+    said = " ".join(text.split())
+    return bool(
+        0 < len(said) <= 300 and said.isascii() and languages.named(said) == "Hindi"
+        and not _LOOKED_UP_IN_HINDI.search(said) and not names(_LANGUAGES_SAID.sub("", said))
     )  # fmt: skip
 
 
@@ -250,6 +404,22 @@ def who_it_was(asked: str, told: str) -> str | None:
 
     found = _IT_WAS.match(told) if re.search(r"\bwho\b", asked, re.I) else None
     return found["name"] if found and len(found["name"]) <= 60 else None
+
+
+_WON_BY = re.compile(
+    r"[^:\n]{3,80}: the current champion is (?P<name>[^(\[\n]{2,60}?)"
+    r"(?: \([^()\n]{1,30}\))*(?:\. Latest edition: (?P<year>20\d\d))? \[\d+\]\."
+)
+
+
+def with_the_winner(asked: str, told: str) -> str:
+    """"Who won the last World Cup? It was Spain, in 2026.": the next question has a name."""
+
+    found = _WON_BY.match(told)
+    if found is None:
+        return asked
+    when = f", in {found['year']}" if found["year"] else ""
+    return f"{asked.rstrip(' ?!.')}? It was {found['name']}{when}."
 
 
 def in_full(prompt: str, before: str, *, llm: LLMClient | None, label: Label) -> str:

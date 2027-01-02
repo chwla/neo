@@ -185,9 +185,42 @@ _JUST_HAPPENED = re.compile(
 )
 
 
+#: "Who won the last Cricket World Cup?", "who are the current Premier League champions?".
+_WON_LAST = re.compile(
+    rf"{_MAY_I_ASK}(?:who|which (?:team|country|club|side|player)|what (?:team|country|club))"
+    r"(?:['\u2019]?s| is| are)? (?:(?:won|has won|holds)\s+)?(?:the )?(?:"
+    r"(?P<when>last(?! (?:night|week\w*|month|year|time|summer|winter|spring|autumn|\w+day)\b)|"
+    r"latest|most recent|current|reigning|defending|present) "
+    r"(?:(?:champions?|winners?|(?:title ?)?holders?) (?:of|in) (?:the )?(?P<of>[^?!\n]{3,50}?)|"
+    r"(?P<its>[^?!\n]{3,50}?)(?: (?P<won>champions?|winners?|title ?holders?))?)|"
+    r"(?P<then>[^?!\n]{3,50}?) (?P<ago>last time|most recently))[\s?.!]*$", re.I,
+)  # fmt: skip
+_NO_CONTEST = re.compile(
+    r"\b(?:match|game|race|election|elections|episode|season|debate|fight|test|series|war|battle|"
+    r"round|set|point|lottery|argument|vote|(?:19|20)\d\d)\b", re.I,
+)
+
+
+def won_last(text: str) -> str | None:
+    """The cup or league whose last winner somebody asks for."""
+
+    found = _WON_LAST.match(" ".join(text.split()))
+    if found is None or _FIRST_PERSON.search(text):
+        return None
+    if found["its"] and not (found["won"] or re.search(r"\bwon\b", found[0], re.I)):
+        return None  # "Who is the current president?" asks for something else
+    if found["then"] and not re.search(r"\bwon\b", found[0], re.I):
+        return None
+    name = found["of"] or found["its"] or found["then"]
+    return None if _NO_CONTEST.search(name) else name
+
+
 def changes_with_time(text: str) -> str | None:
     """Who holds an office, on which day a festival falls, and who won yesterday: a model has
     learned it once, and it was different by then."""
+
+    if won_last(text) is not None:
+        return "last winner"
 
     happened = _JUST_HAPPENED.match(text)
     if happened is not None and not _FIRST_PERSON.search(text):
@@ -680,10 +713,30 @@ _WANTS_TO_KNOW = re.compile(
 )
 
 
+#: "My son has fever 102": how high it is, and no question.
+_UNWELL = re.compile(
+    r"\b(?:fever|temperature|headache|cough\w*|a cold|sore throat|pains?|hurts?|rash|vomit\w*|"
+    r"diarrh\w+|stomach ache|stomachache|migraine|toothache|period|dizzy|nausea|nauseous)\b", re.I,
+)
+
+
+#: "Mere pet mein dard hai, kya khana chahiye": "pet" is the stomach, and no page that a search
+#: in English letters finds is about it.
+_UNWELL_HINDI = re.compile(
+    r"^(?:mere|mera|meri|mujhe|mujhko|hamare|hamari)\b[^\n]{0,60}\b(?:dard|bukhar|bukhaar|khansi|"
+    r"khaansi|ulti|dast|sardard|zukam|jukaam|jukam|chakkar|kamzori|thakan|neend nah?i[n]?)\b|"
+    r"^neend (?:bilkul )?nah?in? (?:aati|aa rahi|aa rhi)\b", re.I,
+)
+
+
 def only_tells_of_me(query: str) -> bool:
     """"I have chest pain and my left arm hurts": told to somebody, and asked of no website."""
 
     said = request_text(query).replace("\u2019", "'")
+    if len(said) <= 300 and _UNWELL_HINDI.match(said):
+        return True
+    if _UNWELL.search(said):
+        said = re.sub(r"\d+(?:[.,/]\d+)?", "", said)
     return bool(
         len(said) <= 300 and _TELLS_OF_ME.match(said) and not _WANTS_TO_KNOW.search(said)
         and not _CURRENT_WEB_SIGNAL.search(said) and current_status_cue(said) is None
@@ -706,13 +759,38 @@ _KIND_WORDS = (
     r"riddle|pun|dialogue|rhyme|slogan|compliment|thank[- ]you)"
 )
 #: Made up, not looked up: "write a short email to my landlord", "three names for a cat".
+#: From common sense, and not from the page of a removal firm in another country.
+_LIST_OR_PLAN = (
+    r"(?:(?:to-? ?do|packing|shopping|grocery|cleaning|chores?|bucket) lists?\b|check ?lists?\b|"
+    r"(?:meal|study|workout|exercise|revision|lesson|weekly|daily|cleaning) (?:plans?|routines?|"
+    r"timetables?)\b)"
+)
+_QUIZ = r"(?:quiz(?:zes)?\b|(?:quiz|trivia|practice|exam|revision|riddle) questions?\b)"
+#: "Quiz me on space", "give me three quiz questions about rivers", without their answers.
+_QUIZZES = re.compile(
+    r"^(?:(?:please|hey|hi|ok|neo|can you|could you|i want you to|let's (?:do|play|have))\b"
+    r"[\s,]*)*"
+    r"(?:(?:quiz|test) me\b(?! for\b)|"
+    r"(?:(?:give|ask|make|write|create)(?: me| us)?|play|i want|i'd like)\b"
+    rf"[\w\s-]{{0,40}}?\b{_QUIZ}|(?:an?|another|some|\d+) (?:\w+ )?{_QUIZ})", re.I,
+)  # fmt: skip
+
+
+def wants_a_quiz(query: str) -> bool:
+    asked = request_text(query).replace("\u2019", "'")
+    return bool(
+        len(asked) <= 200 and _QUIZZES.match(asked)
+        and not re.search(r"\b(?:answers?|solutions?|online|website|app)\b", asked, re.I)
+    )
+
+
 _MADE_UP = re.compile(
     r"^(?:(?:please|hey|hi|ok|neo|can you|could you|would you|i need|i want|help me|give me|"
     r"suggest|think of|find|find me|come up with|make up|invent|tell me|tell|write|write me|draft|"
     r"compose|create|make|make me|show me|what(?:['\u2019]s| is| are))\b[\s,]*)+"
     r"(?:(?:to|an?|the|some|any|few|another|more|other|one|two|three|four|five|six|seven|eight|"
     rf"nine|ten|\d{{1,2}}|(?!of\b)[a-z-]+)\s+){{0,4}}?"
-    rf"(?:{_KIND_WORDS}s?\b(?! (?:of|from|by|board)\b)|"
+    rf"(?:{_KIND_WORDS}s?\b(?! (?:of|from|by|board)\b)|{_QUIZ}|{_LIST_OR_PLAN}|"
     r"(?:nick)?names? for\b|titles? for\b|ideas? for an?\b)",
     re.I,
 )
@@ -727,6 +805,8 @@ def made_up(query: str) -> bool:
     """Whether words alone answer this, so that no page on the web has to be read for it."""
 
     asked = request_text(query)
+    if wants_a_quiz(query):
+        return not _LOOKED_UP.search(asked) and not _CURRENT_WEB_SIGNAL.search(asked)
     found = _MADE_UP.match(asked)
     if found is not None and re.search(r"\b(?:write|draft|compose)\b", found[0], re.I):
         # "Write a message to my boss that I am sick today" tells when, and asks for no news.
@@ -736,6 +816,20 @@ def made_up(query: str) -> bool:
         )  # fmt: skip
     return bool(
         found is not None and not _LOOKED_UP.search(asked)
+        and not _CURRENT_WEB_SIGNAL.search(asked) and current_status_cue(asked) is None
+    )  # fmt: skip
+
+
+def about_a_fault_at_home(query: str) -> bool:
+    """"My wifi is slow, what can I try?": the usual things to try are known without a page, and
+    a search finds whatever else is slow. An error code, a model or a version is looked up."""
+
+    asked = request_text(query)
+    return bool(
+        len(asked) <= 160 and text_task.tells_of_a_fault(asked)
+        and not re.search(r"\d|\b(?:error|near|nearby|shop|outage|down for)\b", asked, re.I)
+        and not re.search(r"(?<=[\w,] )(?!I\b|I'|Wi-?Fi\b|PC\b|TV\b|Mac\b)[A-Z]\w", asked)
+        and not _LOOKED_UP.search(re.sub(r"\b(?:internet|online)\b", " ", asked, flags=re.I))
         and not _CURRENT_WEB_SIGNAL.search(asked) and current_status_cue(asked) is None
     )  # fmt: skip
 
@@ -1019,6 +1113,12 @@ class SearchIntentResolver:
         # message contains. Pasted material -- a document, a log, code -- can hold
         # any of these phrases ("released on", "convert", "what time") without the
         # user asking for that operation, so such messages go to the router.
+        if exact.counted(query) is not None:  # that text is only counted
+            return self._result(
+                SearchIntentKind.EXACT, query, cleaned[:160],
+                "Letters or words to count.", 0.99, route="exact",
+                timezone=timezone, locale=locale, decision_source="structured",
+            )  # fmt: skip
         if not _is_single_request(query):
             return None
         context = {"timezone": timezone, "locale": locale}

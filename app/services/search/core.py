@@ -735,6 +735,10 @@ def _comprehensive_web_search(
             time_sensitive=bool(profile.requires_freshness),
             reserved=reserved,
             also_read=article,
+            named=(
+                article is not None and named_article is not None
+                and boxed.is_it(named_article, article.title)
+            ),
             retry_search=lambda title, provider=provider: provider.search(
                 title, _CANDIDATE_POOL, None
             ),
@@ -961,6 +965,8 @@ _OWN_PROVIDERS = frozenset({"searxng", "duckduckgo", "bing_html"})
 _ENCYCLOPEDIA_RESULTS = 5
 #: How long a finished web search waits for Wikipedia, which was asked at the same moment.
 _ENCYCLOPEDIA_GRACE_SECONDS = 1.0
+#: The same for the article that has the answer in its box: nothing else is as good.
+_NAMED_ARTICLE_GRACE_SECONDS = 3.0
 
 
 def _ask_encyclopedia(
@@ -1000,7 +1006,7 @@ def _encyclopedia_article(
     """
 
     started = time.perf_counter()
-    grace = _ENCYCLOPEDIA_GRACE_SECONDS
+    grace = _NAMED_ARTICLE_GRACE_SECONDS if name else _ENCYCLOPEDIA_GRACE_SECONDS
     if deadline is not None:
         grace = max(0.0, min(grace, deadline - time.monotonic()))
     trace: dict[str, object] = {"provider": "wikipedia", "results": 0, "relevant": 0, "added": 0}
@@ -1092,6 +1098,7 @@ def _build_verified_search_result(
     time_sensitive: bool = False,
     reserved: list[str] | None = None,
     also_read: SearchResult | None = None,
+    named: bool = False,
     retry_search=None,
     selection_label: Label | None = None,
 ) -> ComprehensiveSearchResult:
@@ -1102,7 +1109,8 @@ def _build_verified_search_result(
     from all coming first, and a page that cannot be used is replaced from the next
     candidates. ``reserved`` results (the best result of a second query) are read within
     the first ``max_pages``. ``also_read`` is one more result, read beside those unless it is
-    among them, so it takes no other page's place. ``retry_search`` runs the one
+    among them, so it takes no other page's place; ``named`` says
+    that it is the article of the name that was asked about. ``retry_search`` runs the one
     readable-copy search, when the best match could not be opened. What happened to each
     candidate is recorded in ``debug["fetch_outcomes"]``.
     """
@@ -1118,6 +1126,7 @@ def _build_verified_search_result(
     outcomes, usable_pages = read_candidates(
         order, profile, answer_mode, max_pages=max_pages, deadline=deadline,
         selection_label=selection_label,
+        named=also_read.url if named and also_read is not None else None,
     )
     read_ms = int((time.perf_counter() - read_started) * 1000)
     readable_copy = None
@@ -1327,16 +1336,20 @@ def read_candidates(
     max_pages: int,
     deadline: float | None,
     selection_label: Label | None = None,
+    named: str | None = None,
 ) -> tuple[list[dict[str, object]], list[FetchedPage]]:
     """Read pages for ``order`` and say what became of each candidate.
 
     Returns the outcome of every candidate in the reading window (read, an HTTP status,
     a barrier such as a bot check, off-topic, or not tried) and the pages that can be used.
-    A single fact stops looking for replacements once two independent sites can be used.
+    A single fact stops looking for replacements once two independent sites can be used. The
+    page at ``named`` is the article of that name, so it is about the question whatever its words.
     """
 
     def judged(page: FetchedPage, result: SearchResult) -> str:
         reason = page_usability(profile, result, page)
+        if result.url == named and reason in {"usable", "off_topic"}:
+            return "usable"  # "IPL" may not stand in the article on the Indian Premier League
         if (
             reason == "usable"
             and host_group(urlparse(result.url).netloc) == _WORD_MATCHING_SITE

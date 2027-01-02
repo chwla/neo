@@ -1571,7 +1571,10 @@ _LEAD_CHUNK_CHARS = 600
 _INCUMBENT = re.compile(r"Incumbent:? (?=[^\W\d_])(.+)", re.S)
 _SINCE = re.compile(r"since \w")
 #: What small models get wrong from memory: who it is now, and the day it falls on this time.
-_FIRST_OF_ALL = re.compile(r"Incumbent: |20\d\d date: ")
+_FIRST_OF_ALL = re.compile(
+    r"Incumbent: |20\d\d date: |(?:[^:;]{1,80}, )?(?:(?:current|defending|reigning) champions?|"
+    r"holders?|most recent): ", re.I,
+)  # fmt: skip
 #: Notes of the encyclopedia about its own page, which would end the box before it begins.
 _ABOUT_THE_PAGE = re.compile(r"Checked$|This is the latest accepted revision\b")
 

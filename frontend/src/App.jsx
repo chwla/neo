@@ -4006,6 +4006,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     // back on the open thread, or a reload would land on /projects again.
     if (activeChat?.id) {
       updatePermalink(chatPermalink(activeChat.id, activeChat.project_id));
+    } else if (!chatViewRef.current.target && !createChatPromiseRef.current) {
+      updatePermalink("/"); // no chat yet: the first message makes one
     }
   }, [activeChat?.id, activeChat?.project_id, closeWorkspaces]);
   //: Opens Settings at `section`, or where it was last left. Also used directly
@@ -4194,7 +4196,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // the sidebar marks it at once. Only the newest navigation sets or clears it.
   const [pendingChatId, setPendingChatId] = useState(null);
   const sendWhenOpen = useRef(null);
+  // Counts the chats that were made: one that is empty is used again, and then nothing else changes.
+  const [chatsMade, setChatsMade] = useState(0);
   const activePlaceRef = useRef(null);
+  const leftPageRef = useRef(false);
   activePlaceRef.current = activeChat?.id ? { id: activeChat.id, path: chatPermalink(activeChat.id, activeChat.project_id) } : null;
   useEffect(() => {
     if (SMALL) return;
@@ -4205,7 +4210,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     else if (underDialogs === "chat" && pageAt(window.location.pathname) && chat
       && chatViewRef.current.target === chat.id && !createChatPromiseRef.current) {
       updatePermalink(chat.path);
+    } else if (underDialogs === "chat" && leftPageRef.current && pageAt(window.location.pathname) && !chat
+      && !chatViewRef.current.target && !createChatPromiseRef.current) {
+      updatePermalink("/");
     }
+    leftPageRef.current = address !== null;
   }, [underDialogs]);
   // One keyed writer per chat (see `createKeyedWriter`): a chat's PATCHes never
   // overlap, and a slow reply never repaints a newer choice.
@@ -4593,11 +4602,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         const view = chatViewRef.current;
         const asked = view.seq;
         const chat = await api.createChat(projectId);
-        if (options.yields && view.seq !== asked) return chat;
+        // Left for another chat meanwhile, unless a new one is wanted again.
+        if (options.yields && view.seq !== asked && view.target !== NEW_CHAT_TARGET) return chat;
         // A new chat is a view change like any navigation: it becomes the chat
         // the view wants, so no load still in flight can replace it.
         view.committed = ++view.seq;
+        if (view.target === NEW_CHAT_TARGET && sendWhenOpen.current?.chatId === NEW_CHAT_TARGET) {
+          sendWhenOpen.current.chatId = chat.id;
+        }
         view.target = chat.id;
+        setChatsMade((count) => count + 1);
         setPendingChatId(null);
         setActiveChat(chat);
         if (options.resetMessages !== false) {
@@ -5020,6 +5034,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
 
   useEffect(() => {
     async function restorePermalink() {
+      sendWhenOpen.current = null; // gone back from where it would have been sent
       const permalink = parsePermalink();
       if (permalink?.type === "chat" || permalink?.type === "projectChat") {
         closeWorkspaces();
@@ -5073,8 +5088,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       // Models or the Gallery is still the thing on screen.
       closeWorkspaces();
       setInitialProjectId(null);
-      const chat = await createActiveChat(projectId);
-      visibleChatIdRef.current = chat.id;
+      const chat = await createActiveChat(projectId, { yields: true });
+      if (view.target === chat.id) visibleChatIdRef.current = chat.id;
     } catch (error) {
       visibleChatIdRef.current = previousChatId;
       sendWhenOpen.current = null;
@@ -5684,8 +5699,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       sendWhenOpen.current = { chatId: pendingChatId, now };
       return;
     }
-    // The same for a new chat that is only being made.
-    if (chatViewRef.current.target === NEW_CHAT_TARGET && messages.length) {
+    // The same for a new chat that is only being made. The one on screen may be empty and still
+    // be another one, of another project.
+    if (chatViewRef.current.target === NEW_CHAT_TARGET) {
       sendWhenOpen.current = { chatId: NEW_CHAT_TARGET, now };
       return;
     }
@@ -5737,9 +5753,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     if (!waiting || pendingChatId != null) return;
     sendWhenOpen.current = null;
     // It did not open, or another one did: nothing is sent, and the words are still there.
-    const opened = waiting.chatId === NEW_CHAT_TARGET ? !messages.length : activeChat?.id === waiting.chatId;
-    if (opened) handleSendMessage({ preventDefault() {} }, waiting.now);
-  }, [pendingChatId, activeChatId]);
+    if (activeChat?.id === waiting.chatId) handleSendMessage({ preventDefault() {} }, waiting.now);
+  }, [pendingChatId, activeChatId, chatsMade]);
 
   // After that, or what waited to go out would be taken together with it.
   useEffect(() => {

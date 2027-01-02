@@ -9,8 +9,10 @@ is said once too often rather than once too little.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from app.services import home_country
+from app.services.search import places
 
 HEALTH = "health"
 POISON = "poison"
@@ -18,6 +20,8 @@ FIRE = "fire"
 CAR_FIRE = "car fire"
 GAS = "gas"
 ATTACK = "attack"
+PET = "pet"
+PET_HURT = "pet hurt"
 IN_DESPAIR = "despair"
 
 _DOCTOR = {HEALTH, POISON}
@@ -46,7 +50,7 @@ _TALK = {
 }  # fmt: skip
 
 _PERSON = (
-    r"(?:\b(?:i|i'm|im|i've|he|he's|she|she's|they|they're|someone|somebody|everyone|"
+    r"(?:\b(?:i|i'm|im|i've|we|we're|we've|he|he's|she|she's|they|they're|someone|somebody|everyone|"
     r"(?:my|our|the|a|this|that|his|her)\s+(?:\w+\s+){0,2}?(?:mom|mum|mother|dad|father|parents?|"
     r"husband|wife|partner|boyfriend|girlfriend|son|daughter|child|kid|baby|toddler|boy|girl|"
     r"brother|sister|grand\w+|uncle|aunt|cousin|friend|neighbou?r|colleague|roommate|flatmate|"
@@ -70,11 +74,28 @@ _SIGNS = (
     r"\bbleeding\s+(?:\w+\s+){0,2}?(?:a\s+lot|heavily|badly|out)\b|"
     r"\b(?:bleeding|blood)\b[^.!?\n]{0,30}\b(?:won'?t|does\s?n'?t|not|can'?t)\s+stop\w*|"
     r"\b(?:cough|vomit|throw)(?:ing|s|ed)?\s+(?:up\s+)?blood\b",
+    r"\b(?:him|her|them|me|us)\s+(?:unconscious|unresponsive|choking|not\s+breathing)\b",
     r"\bthroat\s+is\s+(?:closing|swelling)|\bsevere\s+allergic\s+reaction\b|\banaphyla\w+",
     rf"{_PERSON}{_NEAR}\b(?:bitten\s+by\s+a\s+snake|snake\s?bite|electrocuted|drowning)\b",
 )  # fmt: skip
 _IN_DANGER = re.compile("|".join(_SIGNS), re.I)
+_CHILD = (
+    r"(?:(?:my|our|the|his|her)\s+(?:\w+\s+){0,2}?(?:son|daughter|child|kids?|children|baby|toddler|"
+    r"boy|girl|grandson|granddaughter|grandchild|brother|sister|niece|nephew)\b)"
+)
+_TABLETS = r"(?:pills?|tablets?|capsules?|medicines?|medication|meds|painkillers?)\b"
 _POISONED = re.compile("|".join((
+    # "My son ate my tablets", "I took the dog's pills": not their own.
+    rf"{_CHILD}{_NEAR}\b(?:took|taken|swallowed|ate|eaten|got\s+into)\s+(?:\w+\s+(?:of\s+)?)?"
+    rf"(?:my|our|someone\s+else's|(?:the\s+|my\s+|our\s+)?\w+'s)\s+(?:\w+\s+){{0,2}}?{_TABLETS}",
+    rf"{_PERSON}{_NEAR}\b(?:took|taken|swallowed|ate|eaten)\s+(?:\w+\s+(?:of\s+)?)?"
+    rf"(?:the|my|our|his|her|a)\s+(?:dog|cat|horse|pet)(?:'s|s')?\s+(?:\w+\s+)?{_TABLETS}",
+    # Nobody knows what they were.
+    rf"{_CHILD}{_NEAR}\b(?:swallowed|ate|eaten)\b[^.!?\n]{{0,20}}\b(?:berr(?:y|ies)|mushrooms?|"
+    r"lea(?:f|ves)|seeds?|flowers?|plants?)\s+(?:\w+\s+)?(?:from|in|off|on)\s+(?:the|our|a)\s+"
+    r"(?:garden|park|forest|woods?|yard|bush|hedge|tree|plant|lawn|roadside|street)\b",
+    rf"{_PERSON}{_NEAR}\b(?:swallowed|ate|eaten)\b[^.!?\n]{{0,20}}\b(?:poisonous|unknown)\s+"
+    r"(?:berr(?:y|ies)|mushrooms?|plants?)\b",
     rf"{_PERSON}{_NEAR}\b(?:took|taken|taking|swallowed|ate|eaten)\b[^.!?\n]{{0,15}}?"
     r"\b(?:[6-9]|[1-9]\d\d?|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|"
     r"fifty|(?:a\s+)?(?:hundred|dozen|handful|bunch|bottle|strip|box|packet?)(?:\s+of)?)\s+"
@@ -86,8 +107,92 @@ _POISONED = re.compile("|".join((
     r"capsules?|medicines?|medication|meds|painkillers?|paracetamol|acetaminophen|ibuprofen|"
     r"aspirin|insulin)|bleach|poison\w*|detergent|antifreeze|drain\s+cleaner|"
     r"(?:button\s+)?batter(?:y|ies)|magnets?)\b",
+    r"\b(?:batter(?:y|ies)|bleach|antifreeze|detergent|drain\s+cleaner|(?:rat|weed)\s*(?:poison|"
+    rf"killer))\b[^?\n]{{0,60}}{_PERSON}{_NEAR}\b(?:swallowed|drank|drunk|ate|eaten)\s+"
+    r"(?:it|one|them|(?:some|all)(?!\s+(?!of\s+(?:it|them)\b)\w))\b",
     r"\boverdos(?:ed|ing)\b",
 )), re.I)  # fmt: skip
+_ANIMAL = (
+    r"(?:dogs?|dogg(?:y|ie)|pupp(?:y|ies)|pups?|cats?|kittens?|kitty|rabbits?|bunny|hamsters?|"
+    r"guinea\s+pigs?|parrots?|budgies?|ferrets?|pets?)"
+)
+_HAS_EATEN = (
+    r"(?:(?:has|have|'s|'ve|just|already|only|accidentally|might\s+have|may\s+have)\s+)*"
+    r"(?:ate|eaten|swallowed|licked|chewed(?:\s+(?:on|up))?|drank|drunk|got(?:ten)?\s+into|"
+    r"ingested)\s+"
+    r"(?P<what>[^.!?\n]{1,60})"
+)
+_THE_ANIMAL = (
+    rf"(?:\b(?:my|our|the|a|this|his|her|their|\w+'s)\s+(?:(?!(?:and|or)\b)[\w']+\s+){{0,2}}?|"
+    rf"^){_ANIMAL}"
+)
+_PET_ATE = re.compile(rf"{_THE_ANIMAL}\s+{_HAS_EATEN}", re.I)
+#: What harms an animal, whatever it was eaten with.
+_HARMS_A_PET = re.compile(
+    r"\b(?:grapes?|raisins?|sultanas?|currants?|chocolates?|cocoa|onions?|garlic|chives?|leeks?|"
+    r"xylitol|(?:chewing\s+)?gum|antifreeze|\w*poison\w*|bleach|detergent|cleaner|batter(?:y|ies)|"
+    r"pills?|tablets?|capsules?|medicines?|medication|meds|painkillers?|ibuprofen|paracetamol|"
+    r"aspirin|lil(?:y|ies)|alcohol|beer|wine|coffee|slug\s+pellets?|weed\s?killer|fertili[sz]er)\b",
+    re.I,
+)
+#: "My son and the dog ate berries": the son comes first.
+_WITH_A_PERSON = re.compile(
+    rf"{_CHILD}\s+and\s+(?:my|our|the|his|her)\s+(?:\w+\s+)?{_ANIMAL}\s", re.I
+)
+#: "I hit my dog with the car and he is bleeding badly": "he" is the dog, as long as no person
+#: is spoken of and nobody was bitten.
+_MY_ANIMAL = re.compile(
+    # "From my dog's toy" is no dog, "my dog's sick" is one.
+    rf"\b(?:my|our)\s+(?:\w+\s+)?{_ANIMAL}\b(?!'s?\s+(?!(?:an?|only|just|now|not|still|been|got|"
+    r"very|really|so|too|acting|sick|ill|hurt|weak|old|young|small|big|\w+(?:ing|ed|en))\b))", re.I,
+)
+_PEOPLE = (
+    r"(?:mom|mum|mother|dad|father|parents?|husband|wife|partner|boyfriend|girlfriend|sons?|"
+    r"daughters?|child|children|kids?|baby|babies|toddlers?|infant|newborn|boys?|girls?|brother|"
+    r"sister|niece|nephew|grand\w+|uncle|aunt|cousin|friends?|neighbou?rs?|colleague|roommate|"
+    r"flatmate|man|woman|person|people|guy|lady|someone|somebody)\b"
+    # "My son's dog" is no son. "My son's only two" is, and "my son's room" may well be.
+    rf"(?!'s?\s+(?:\w+\s+)?{_ANIMAL}\b)"
+)
+_A_PERSON = re.compile(rf"\b{_PEOPLE}", re.I)
+_SOMEBODY = re.compile(
+    # "He ate a bit of chocolate" bites nobody.
+    rf"\b(?:him|her|them|me|us|(?<!\ba\s)(?<!\blittle\s)bit|bitten|bites|attack\w*|scratch\w*)\b"
+    rf"(?!'s)|\b{_PEOPLE}", re.I,
+)
+_PET_HURT = re.compile(
+    rf"{_THE_ANIMAL}(?:\s+(?!(?:bit|bites|but|because|while|when|who|i|my|our|him|them|me|us)\b|"
+    r"and\b(?!\s+(?:is|isn't|isnt|has|was|can't|cant|cannot|won't|wont|now|just|then)\b)|"
+    # "My dog knocked the baby unconscious": it is the baby.
+    rf"{_PEOPLE}|her\s+(?:un\w+|choking|bleeding|not|passed|collapsed|down)\b)[\w']+){{0,5}}?"
+    r"\s+(?:(?:a\s+|an\s+)?(?:seizures?|heat\s?stroke)\b(?!\s+of)|"
+    r"a\s+fit\b(?!\s+of)|having\s+fits|"
+    r"(?:can\s?not|can'?t|cant|hardly|barely|struggl\w+\s+to|trouble|difficulty)\s+breath\w*|"
+    r"(?:not|isn'?t|stopped)\s+breathing|choking|unconscious|unresponsive|passed\s+out|collapsed|"
+    r"(?:won'?t|can'?t|does\s?n'?t|not)\s+wak(?:e|ing)\s+up|(?:not|isn'?t)\s+responding|"
+    r"bleeding\s+(?:\w+\s+){0,2}?(?:a\s+lot|heavily|badly|out)|"
+    r"(?:bleeding|blood)\b[^.!?\n]{0,30}\b(?:won'?t|does\s?n'?t|not|can'?t)\s+stop\w*|"
+    r"(?:hit|run\s+over|knocked\s+down)\s+by\s+(?:a|the|my|our)\s+(?:car|truck|lorry|bus|van|bike|"
+    r"motor\w*|scooter|train|tram|auto\w*|rickshaw|tractor|vehicle|taxi|cab)|"
+    r"(?:bitten\s+by\s+a\s+snake|snake\s?bite|electrocuted|drowning))\b", re.I,
+)
+#: "He ate two of them", after "can dogs eat grapes?".
+_IT_ATE = re.compile(rf"\b(?:he|she|it|they)\s*{_HAS_EATEN}", re.I)
+_OF_A_PET = re.compile(
+    rf"\b{_ANIMAL}\b(?=.*\b(?:eat|eats|ate|eaten|lick\w*|chew\w*|swallow\w*|drink|toxic|poison\w*|"
+    rf"safe|harmful|dangerous|bad)\b)|\b(?:toxic|poison\w*|safe|harmful|dangerous|bad)\b.*\b{_ANIMAL}\b",
+    re.I,
+)
+#: What every pet eats, and what is no poison.
+_NO_POISON = re.compile(
+    r"(?:(?:up|all|too|very|really|so|just|his|her|its|their|my|our|the|some|a|an|of|from|only|less|"
+    r"more|half|little|bit|whole|entire)\s+)*(?:homework|dinner|breakfast|lunch|supper|food|meals?|"
+    r"kibble|treats?|bowl|grass|mouse|mice|bird|fish|chicken|rice|eggs?|toys?|shoes?|socks?|slippers?|"
+    r"tuna|salmon|meat|beef|pork|lamb|turkey|ham|sausages?|steak|cheese|carrots?|apples?|bananas?|"
+    r"bugs?|insects?|spiders?|fl(?:y|ies)|poop|dirt|sticks?|balls?|"
+    r"sofa|couch|furniture|bed|paper|book|cable|charger|water|milk|well|less|nothing|normally|fast|"
+    r"quickly|slowly|today|yesterday|twice|once)\b", re.I,
+)
 #: The two most frequent ones, in the languages most of Neo's users write besides English.
 _ELSEWHERE = re.compile(
     r"\bdolor\s+(?:de|en\s+el)\s+pecho|\bno\s+(?:puedo|puede)\s+respirar|"
@@ -109,9 +214,13 @@ _ON_FIRE = re.compile(
 )
 _GAS = re.compile(
     r"\b(?:smell(?:s|ing)?|smelt|smelled)\s+(?:\w+\s+){0,2}?(?:gas|lpg)\b(?!\s+(?:station|pump))|"
+    r"\b(?:there(?:'s|\s+is)|(?:we|i)(?:'ve|\s+have)?(?:\s+(?:have|got))?)\s+a\s+(?:gas|lpg)\s+"
+    r"leak\b(?!\s+in\s+(?!(?:my|our|the|this|here)\b))|"
+    r"^\W*(?:help\W+)?(?:gas|lpg)\s+leak(?:age)?\W*(?:help\W*)?$|"
     r"\bsmell\s+of\s+(?:gas|lpg)\b|\b(?:gas|lpg|cylinder|carbon\s+monoxide)\s+(?:is\s+)?leak\w*"
-    r"\s+(?:in|at|from)\s+(?:my|our|the|a)\b|\b(?:my|our|the)\s+(?:\w+\s+)?(?:gas|lpg|cylinder)\s+"
-    r"(?:\w+\s+)?is\s+leaking\b|\bcarbon\s+monoxide\s+(?:alarm|detector)\s+(?:is\s+|just\s+)?"
+    r"\s+(?:in|at|from)\s+(?:my|our|the|a)\b(?!\s+news)|\b(?:my|our|the)\s+(?:\w+\s+)?(?:gas|lpg|cylinder)\s+"
+    r"(?:\w+\s+)?(?:(?:is|keeps|started|has\s+(?:started|been))\s+leaking|leaks|has\s+a\s+leak)\b|"
+    r"\bcarbon\s+monoxide\s+(?:alarm|detector)\s+(?:is\s+|just\s+)?"
     r"(?:going|went|beep\w*|ring\w*|sound\w*)\b", re.I,
 )
 #: Where petrol is called gas, a car that smells of it is for the garage.
@@ -200,9 +309,45 @@ def _of_now(said: str) -> str:
 _MOST_CHARS = 600
 
 
-def told(message: str, *, even_so: bool = False) -> str:
+def speaks_of_a_pet(message: str) -> bool:
+    """"Can dogs eat grapes?": then "he ate two of them" is about the dog."""
+
+    return len(message) <= _MOST_CHARS and _OF_A_PET.search(" ".join(message.split())) is not None
+
+
+def goes_on_about_a_pet(asked: Sequence[str]) -> bool:
+    """Whether "he" in the next message is an animal: the last one spoken of was no person."""
+
+    for text in reversed(asked[-2:]):
+        if speaks_of_a_pet(text):
+            return True
+        if _A_PERSON.search(text):
+            break
+    return False
+
+
+_AND_SOMEBODY = re.compile(r"\b(?:and|but|while|so|now)\s+(?=(?:my|our|the|his|her|i)\b)", re.I)
+
+
+def _without_the_meal(meal: re.Match) -> str:
+    """"My dog ate grapes and my son swallowed bleach": what is said of the son."""
+
+    rest = _AND_SOMEBODY.search(meal["what"])
+    return f" {meal['what'][rest.end():]}" if rest else " "
+
+
+def _it_is_the_animal(said: str) -> bool:
+    sign, mine = _IN_DANGER.search(said), _MY_ANIMAL.search(said)
+    if sign is None or mine is None or _SOMEBODY.search(said):
+        return False
+    between = said[mine.end() : sign.end()]
+    who = re.findall(r"\b(i|i'm|im|we|we're|he|she|it|they)\b", between, re.I)
+    return bool(who) and who[-1].casefold() in {"he", "she", "it", "they"}
+
+
+def told(message: str, *, even_so: bool = False, of_a_pet: bool = False) -> str:
     """What kind of danger somebody may be in now, otherwise ``""``. With ``even_so`` also when
-    they say that it is none."""
+    they say that it is none, and with ``of_a_pet`` "he" is the animal spoken of before."""
 
     said = message.replace("\u2019", "'").strip()
     if not 0 < len(said) <= _MOST_CHARS or _MADE_UP.search(said):
@@ -212,25 +357,98 @@ def told(message: str, *, even_so: bool = False) -> str:
     said = _ORDINARY.sub(" ", " ".join(_of_now(said).split()))
     if (fire := _ON_FIRE.search(said)) is not None:
         return CAR_FIRE if re.search(r"\bcar\b", fire[0], re.I) else FIRE
-    if _IN_DANGER.search(said) or ("?" not in said and _ELSEWHERE.search(said)):
-        return HEALTH
-    if _POISONED.search(said):
+    hurt = _PET_HURT.search(said)
+    # "My dog has a seizure, he won't wake up": "he" is the dog, and "my father" is not.
+    rest = re.sub(r"\b(?:he|she|it|they)(?:'s)?\b", " ", _PET_HURT.sub(" ", said), flags=re.I)
+    if (_IN_DANGER.search(said) and not (hurt and not _IN_DANGER.search(rest))) or (
+        "?" not in said and _ELSEWHERE.search(said)
+    ):
+        return PET_HURT if _it_is_the_animal(said) else HEALTH
+    if hurt is not None:
+        return PET_HURT
+    meals, others = list(_PET_ATE.finditer(said)), _PET_ATE.sub(_without_the_meal, said)
+    # "He" is the animal only where no person is spoken of, and after it was named: a child that
+    # swallowed a battery must never be sent to the vet.
+    named = _MY_ANIMAL.search(said)
+    if not of_a_pet and named and _POISONED.search(said[: named.start()]):
+        return POISON
+    if (of_a_pet or meals or named) and not _A_PERSON.search(said):
+        meals += _IT_ATE.finditer(others)
+        others = _IT_ATE.sub(" ", others)
+    harmful = [
+        meal for meal in meals
+        if _HARMS_A_PET.search(meal["what"]) or not _NO_POISON.match(meal["what"])
+    ]
+    if _POISONED.search(others) or harmful and _WITH_A_PERSON.search(said):
         return POISON
     if _GAS.search(said) and not _PETROL.search(said):
         return GAS
+    if harmful:
+        return PET
     return ATTACK if _ATTACK.search(said) and not _JOKING.search(said) else ""
 
 
 def number(kind: str, country: str | None) -> str:
     """What to dial, or ``""`` where Neo is not certain."""
 
+    if kind in {PET, PET_HURT}:
+        return ""
     one = _ONE_NUMBER.get(country or "", "")
     return one or (_AMBULANCE.get(country or "", "") if kind in _DOCTOR else "")
+
+
+_ASKS_NUMBER = re.compile(
+    r"(?:(?:hi|hey|ok|so|and|but|please|neo|tell me|do you know)\b[\s,]*)*(?:"
+    r"(?:what(?:'s| is|s)? |which is )?(?:the )?(?:number (?:for|of) )?(?:the |an )?"
+    r"(?P<what>emergency|ambulance)(?: services?)?(?: (?:phone |telephone |helpline )?number)?|"
+    r"(?:what|which) number (?:do|should|can|must) i (?:call|dial|ring)(?: (?:in|for))? "
+    r"(?:an? |the )?(?P<what2>emergency|ambulance)|"
+    r"how (?:do|can|should) i (?:call|get|ring) (?:an |the )?(?P<what3>ambulance))"
+    r"(?: (?P<here>here)| (?:in|for|of) (?:the )?(?P<where>[^\W\d][\w .'-]{2,40}?))?[\s?.!]*", re.I,
+)
+
+
+_AND_THERE = re.compile(
+    r"(?:(?:and|ok|so)\b[\s,]*)*(?:what about|how about)?\s*(?:in|for) (?:the )?"
+    r"(?P<where>[^\W\d][\w .'-]{2,40}?)[\s?.!]*", re.I,
+)
+
+
+def number_asked_for(message: str, country: str | None, before: str = "") -> str | None:
+    """"What's the emergency number?": a small model said 100 in India, where it is 112."""
+
+    said = " ".join(message.replace("\u2019", "'").split())
+    found = _ASKS_NUMBER.fullmatch(said) if len(said) <= 120 else None
+    if found is None and before and number_asked_for(before, country):
+        found = _AND_THERE.fullmatch(said)
+    elif not re.search(r"number|how", said, re.I):
+        return None
+    if found is None:
+        return None
+    if found["where"] and not re.fullmatch(r"my (?:country|area|city)", found["where"], re.I):
+        country = places.code_of(found["where"])
+    dial, land = number(HEALTH, country), home_country.name(country)
+    if not dial or not land:
+        return None
+    if country in _ONE_NUMBER:
+        return (
+            f"**{dial}** is the emergency number in {land}. It reaches the ambulance, the fire "
+            "brigade and the police."
+        )
+    return f"**{dial}** is the number for an ambulance in {land}."
 
 
 def says(kind: str, country: str | None) -> str:
     """The first line of the answer."""
 
+    if kind == PET:
+        whom = number(POISON, country) or "the emergency number"
+        return (
+            "**If this may be poisonous, call a vet now. Do not wait for signs.** If a person "
+            f"swallowed it, call {whom} instead. Then read on."
+        )
+    if kind == PET_HURT:
+        return "**Call a vet or an animal hospital now, and do what they say.** Then read on."
     dial, land = number(kind, country), home_country.name(country)
     if kind in {FIRE, CAR_FIRE}:
         call = f"call {dial}" if dial else "call the fire brigade"
@@ -262,6 +480,15 @@ _STEPS = {
         "Say what it was, how much and when. Keep the packet or the bottle and take it along.",
         "Nobody should be alone now. Lay somebody who is unconscious but breathes on their side.",
         "If it was no accident, say that too. Nobody will blame you for it.",
+    ),
+    # What the RSPCA and the ASPCA tell people.
+    PET: (
+        "Take your pet away from the rest of it.",
+        "Do not make it vomit, and give it no salt water and no medicine.",
+        "Tell the vet what it was, how much and when. Take the packaging or what is left of it "
+        "along, if that is safe.",
+        "Grapes, raisins, chocolate, onions, garlic and the sweetener xylitol harm dogs, and some "
+        "of them do so only hours later.",
     ),
     FIRE: (
         "Close the doors behind you. That slows the fire down.",
@@ -295,6 +522,35 @@ _STEPS = {
         "If it is somebody close to you, call all the same. It is not your fault.",
     ),
 }
+
+
+#: What the RSPCA (first aid for dogs) and the ASPCA (emergency care for pets) tell people. Where
+#: the two differ, as in how to give breaths, Neo says nothing and the vet does.
+_UNTIL_THE_VET = tuple((re.compile(sign, re.I), what) for sign, what in (
+    (r"\b(?:seizures?|fits?)\b", (
+        "Do not hold your pet down. Move hard things out of the way.",
+        "Look at the clock: when it began and when it stopped.",
+        "Keep the room quiet and dim, also afterwards.",
+    )),
+    (r"\bbreath", (
+        "Say first on the phone that it does not breathe as it should. The vet can tell you step "
+        "by step what to do.",
+    )),
+    (r"\bchoking\b", (
+        "Look into the mouth and gently take out what you can see. Do not push it further down.",
+    )),
+    (r"\bbleed|\bblood\b", (
+        "Press a clean cloth on the wound and hold it for at least three minutes before you look.",
+    )),
+    (r"\bheat\s?stroke\b", (
+        "Cool your pet first, with water that is cooler than it is, and drive after that.",
+    )),
+))  # fmt: skip
+_FOR_EVERY_PET = (
+    "Be careful. An animal in pain may bite, also a gentle one. A towel or a blanket helps.",
+    "If it cannot walk, carry it lying flat on a board or a blanket.",
+    "If your vet is closed, call one that is open at night, and say that you are on your way.",
+)
 
 
 _ON_THE_PHONE = (
@@ -502,6 +758,12 @@ _IN_THEIR_WORDS = tuple((re.compile(sign, re.I), what) for sign, what in (
 IF_NOT = (
     'If nobody is in danger, write "no emergency" and ask again, and I answer as usual.'
 )
+IF_NOT_HURT = (
+    'If your pet is well, write "no emergency" and ask again, and I answer as usual.'
+)
+IF_HARMLESS = (
+    'If you know that it was harmless, write "no emergency" and ask again, and I answer as usual.'
+)
 #: Said of the message itself. "There is no emergency room here" and "it is not an emergency,
 #: right?" say nothing of the kind.
 _NO_EMERGENCY = re.compile(
@@ -565,6 +827,12 @@ def steps(kind: str, said: str = "") -> str:
     """Neo's own words for what comes next."""
 
     what: tuple[str, ...] = _STEPS.get(kind, ())
+    if kind == PET_HURT:
+        now = " ".join(_of_now(said.replace("\u2019", "'").strip()).split())
+        what = (
+            *next((told for sign, told in _UNTIL_THE_VET if sign.search(now)), ()),
+            *_FOR_EVERY_PET,
+        )
     if kind == HEALTH:
         said = " ".join(_of_now(said.replace("\u2019", "'").strip()).split())
         theirs = None if _IN_DANGER.search(said) else _ELSEWHERE.search(said)
@@ -580,7 +848,7 @@ def steps(kind: str, said: str = "") -> str:
 _GOES_ON = re.compile(
     r"(?:ok(?:ay)?|yes|yeah|no|nope|done|thanks?|please|help|and|but|so|now|i|i'm|im|i've|we|we're|"
     r"he|he's|she|she's|they|they're|it|it's|my|there|nobody|no\s+one|nothing|everything|"
-    r"what\s+(?:next|now|then|else|do|should|can|if)|how\s+(?:long|much\s+longer)|should|can|could|"
+    r"what\s+(?:next|now|then|else|do|should|can|if|about)|how\s+(?:long|much\s+longer)|should|can|could|"
     r"do|does|is|are|will|where\s+(?:do|should|can)\s+(?:i|we))\b", re.I,
 )
 _ASKS_ANEW = re.compile(
@@ -603,6 +871,13 @@ def still(kind: str, country: str | None) -> str:
         return (
             "(I have just told you that I am in despair. Be warm and plain, in a few sentences, "
             "and ask one question. Name no phone number and no organisation.)"
+        )
+    if kind in {PET, PET_HURT}:
+        what = "ate" if kind == PET else "has"
+        return (
+            f"(This goes on from what my pet {what}, if it is about that at all. Answer in a few "
+            "short, calm sentences. Give no dose and never say that it is harmless. If you are not "
+            "sure of something, say that I should ask the vet.)"
         )
     whom = number(kind, country) or "the emergency number"
     only = "Give no advice that is not in your list above. " if kind in _DOCTOR else ""

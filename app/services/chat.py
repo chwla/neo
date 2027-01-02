@@ -27,18 +27,20 @@ from app.services import (
     emergency,
     home_country,
     languages,
+    opening,
     own_lists,
     text_task,
 )
 from app.services.agent_core.guidance import agent_run_guidance
 from app.services.calendar import reminding
-from app.services.calendar.intent import is_social_pleasantry
+from app.services.calendar.intent import is_social_pleasantry, says_thanks
 from app.services.calendar.service import (
     CalendarContextService,
     CalendarTurnExecution,
     describe_calendar_draft,
 )
 from app.services.chat_intent import resolve_internal_chat_intent
+from app.services.circles import Circles
 from app.services.code_index.service import CodeIndexService
 from app.services.computer import plain, wish
 from app.services.computer import service as computer
@@ -135,6 +137,7 @@ from app.services.search.content import (
 from app.services.search.core import only_now_tells, stays_true
 from app.services.search.intent import (
     SearchIntentResolver,
+    about_a_fault_at_home,
     asks_about_me,
     asks_for_a_file,
     asks_for_a_text,
@@ -144,6 +147,7 @@ from app.services.search.intent import (
     made_up,
     only_tells_of_me,
     resolve_search_intent,
+    wants_a_quiz,
 )
 from app.services.search.live_data import (
     FrankfurterClient,
@@ -417,6 +421,16 @@ _PROMPT_PREFERENCES = (
 
 #: With a message that tells Neo something: the save comes after the answer, and may fail.
 _NO_CLAIM = "(Do not say that you noted, saved or will remember this. Neo shows that itself.)"
+
+
+def _leave(stream: Any, llm: LLMClient) -> dict[str, Any]:
+    """Close an answer that nobody reads to its end: that is what makes the model stop.
+
+    Returns what is known of it, such as which model it was."""
+
+    if callable(close := getattr(stream, "close", None)):
+        close()
+    return {**(getattr(llm, "last_metadata", None) or {}), "finish_reason": "stop"}
 
 
 def _saved_preferences(wishes: Sequence[str], private: Sequence[str] = ()) -> str:
@@ -807,6 +821,7 @@ class NeoChatService:
     _links_unread: dict[str, str] = {}
     #: The person's country, where the answer to this message depends on it.
     _answers_for: str | None = None
+    _turn_timezone: str | None = None
     #: This message as a question of its own, where it goes on from the one before.
     _in_full: str | None = None
     #: The question it goes on from, and the country that the answer to it was for.
@@ -991,6 +1006,8 @@ class NeoChatService:
         elif only_tells_of_me(prompt):
             land = home_country.name(self._country())
             content = f"{content}\n\n{_TOLD.format(where=f' in {land}' if land else '')}"
+        if _ASKS_FOR_MEDICINE.search(prompt):
+            content = f"{content}\n\n{_MEDICINE}"
         if links.asks_if_safe(prompt):
             content = f"{content}\n\n{_LINK_NOT_OPENED}"
         if (clock := clock_for_prompt(prompt, self._turn_timezone)) is not None:
@@ -1001,6 +1018,19 @@ class NeoChatService:
             web_context is not None and web_context.needed
         ):
             content = f"{content}\n\n{_WRITE_IT}"
+        if _SUM_IN_WORDS.search(prompt) and not (web_context is not None and web_context.needed):
+            content = f"{content}\n\n{_STEP_BY_STEP}"
+        if says_thanks(prompt):
+            content = f"{content}\n\n{_POLITE}"
+        if open_then := opening.note(
+            prompt, datetime.now(resolve_timezone(self._turn_timezone, None, "UTC")).date(),
+            home_country.name(self._country()),
+        ):  # fmt: skip
+            content = f"{content}\n\n{open_then}"
+        if self._changes_the_list(prompt, window):
+            content = f"{content}\n\n{_CHANGE_THE_LIST}"
+        if wants_a_quiz(prompt):
+            content = f"{content}\n\n{_NO_ANSWERS_YET}"
         if _LETTER.search(prompt) and asks_for_a_text(prompt):
             content = f"{content}\n\n{_SENT_BY_ME}"
         if kind := asks_for_a_file(prompt):
@@ -1008,11 +1038,11 @@ class NeoChatService:
             content = f"{content}\n\n({_FILE_TABLE + mine if kind == 'excel' else _FILE_TEXT})"
         if in_another_language(prompt):
             named = languages.named(prompt)
-            also = " It is Hindi in English letters: write it like that."
-            also = also if named == "Hindi" else ""
-            content = f"{content}\n\n" + (
-                f"(Answer in {named}, like this message.{also})" if named else _SAME_LANGUAGE
-            )
+            if named == "Hindi" and not re.search(r"[\u0900-\u097f]", prompt):
+                asked_for = _HINDI_LETTERS
+            else:
+                asked_for = f"(Answer in {named}, like this message.)" if named else _SAME_LANGUAGE
+            content = f"{content}\n\n{asked_for}"
         content, source_label = self._with_wishes(prompt, content, preferences)
         messages.append(
             LLMMessage(
@@ -1557,6 +1587,7 @@ class NeoChatService:
         self._turn_started = time.perf_counter()
         self._turn_cpu_started = time.process_time()
         self._turn_queued_ms = 0
+        self._of_a_pet = False
         self._timings = {}
         self._citation_audit = None
         self._temporal_audit: dict[str, Any] | None = None
@@ -1649,7 +1680,7 @@ class NeoChatService:
             self.last_web_debug = {"web_search_needed": False, "search_terms_required": True}
             return reply
 
-        agent_guidance = self._known_by_neo(prompt)
+        agent_guidance = self._known_by_neo(prompt, persisted_messages)
         if agent_guidance is not None:
             self.store.add_chat_message(chat_id, "assistant", agent_guidance)
             self.db.commit()
@@ -1947,7 +1978,9 @@ class NeoChatService:
         budget = self._num_predict(prompt, context, reasoning=self._answer_reasons(search_intent))
         try:
             generation_started = time.perf_counter()
-            result = self._generate_complete(messages, num_predict=budget, llm=answer_llm)
+            result = self._generate_complete(
+                messages, num_predict=budget, llm=answer_llm, asked=prompt
+            )
             answer_source_label = result.source_label
             self._timings["generation_ms"] = int((time.perf_counter() - generation_started) * 1000)
             if web_context.citations:
@@ -1970,7 +2003,9 @@ class NeoChatService:
                         calendar_execution=self.calendar_execution,
                         gallery_context=gallery.prompt_block() if gallery is not None else None,
                     )
-                    result = self._generate_complete(messages, num_predict=budget, llm=answer_llm)
+                    result = self._generate_complete(
+                        messages, num_predict=budget, llm=answer_llm, asked=prompt
+                    )
                     answer_source_label = join(answer_source_label, result.source_label)
                     cited = self._with_web_citations(result.content, web_context)
                 reply = cited
@@ -2312,7 +2347,7 @@ class NeoChatService:
             }
             return
 
-        agent_guidance = self._known_by_neo(prompt)
+        agent_guidance = self._known_by_neo(prompt, search_history)
         if agent_guidance is not None:
             assistant = persist_assistant(agent_guidance)
             self.db.commit()
@@ -2841,7 +2876,8 @@ class NeoChatService:
                 streamed_reply,
                 streamed_thinking,
             ) = yield from self._stream_answer(
-                answer_llm, messages, output_budget, buffer_content=buffer_for_validation
+                answer_llm, messages, output_budget, buffer_content=buffer_for_validation,
+                asked=prompt,
             )
             streamed_reply = f"{warning}{streamed_reply}"
         except Exception as exc:
@@ -2901,9 +2937,9 @@ class NeoChatService:
         cleaned_reply = answer_llm.clean_response(raw_reply)
         if incomplete:
             reply = (
-                "The selected model repeatedly reached its output limit before it "
-                "could complete a reliable answer. I did not save the truncated text. "
-                "Please narrow the request or increase the model output limit."
+                "The AI model did not come to an end with this answer, so I kept nothing of it. "
+                "Ask for a shorter answer or for one part of it, or choose another AI below the "
+                "message box."
             )
             final_metadata["finish_reason"] = "incomplete_length"
         elif web_context.citations:
@@ -2942,7 +2978,7 @@ class NeoChatService:
                     streamed_reply,
                     general_thinking,
                 ) = yield from self._stream_answer(
-                    answer_llm, messages, output_budget, buffer_content=False
+                    answer_llm, messages, output_budget, buffer_content=False, asked=prompt,
                 )
                 final_metadata = _merge_generation_metadata(final_metadata, general_metadata)
                 if general_thinking.strip():
@@ -3017,6 +3053,7 @@ class NeoChatService:
                         recovery_messages,
                         output_budget,
                         buffer_content=True,
+                        asked=prompt,
                     )
                 except Exception:
                     recovered_raw, recovered_meta, recovered_thinking = "", {}, ""
@@ -4297,6 +4334,8 @@ class NeoChatService:
         intent replaces the provisional one stored on the user message.
         """
 
+        asked = [message.content for message in prior_messages if message.role == "user"]
+        self._of_a_pet = emergency.goes_on_about_a_pet(asked)
         if intent.route is not None:
             return intent
         if (
@@ -4335,12 +4374,28 @@ class NeoChatService:
             self.last_search_intent = intent
             return intent
         if (
-            comes_alone and text_task.another_version(prompt)
-            and self._answered_by_the_model(prior_messages)
+            comes_alone and (
+                text_task.another_version(prompt) or text_task.one_more(prompt)
+            ) and self._answered_by_the_model(prior_messages)
         ):
             intent = intent.model_copy(update={
                 "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
-                "reason": "Asks for the last answer once more, done differently.",
+                "reason": "Asks for the last answer once more, done differently."
+                if text_task.another_version(prompt) else "Asks for one more of the same.",
+            })
+            if message_id is not None:
+                self._store_search_intent(message_id, intent)
+            self.last_search_intent = intent
+            return intent
+        if comes_alone and (
+            opening.asks(prompt) or self._changes_the_list(prompt, prior_messages)
+        ):
+            intent = intent.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": (
+                    "Asks whether a place without a name is open." if opening.asks(prompt)
+                    else "Changes the list in the last answer."
+                ),
             })
             if message_id is not None:
                 self._store_search_intent(message_id, intent)
@@ -4374,7 +4429,10 @@ class NeoChatService:
         )
         self._timings["router_ms"] = int((time.perf_counter() - started) * 1000)
         self._timings["router"] = dict(self.search_intent_resolver.last_router or {})
-        if routed.route == "web" and self._in_a_memory(prompt, prior_messages):
+        if (
+            routed.route == "web" or routed.route == "calendar"  # "When is my sister's birthday?"
+            and not self.calendar_context.names_an_event(prompt)
+        ) and self._in_a_memory(prompt, prior_messages):
             routed = routed.model_copy(update={
                 "kind": SearchIntentKind.NONE, "route": "memory", "resolved_query": prompt,
                 "reason": "Asks for something Neo remembers about the person.",
@@ -4388,6 +4446,24 @@ class NeoChatService:
             routed = routed.model_copy(update={
                 "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
                 "reason": "Asks for something to be written or made up.",
+            })
+        elif routed.route in {"web", "memory"} and follow_up.answers_back(prompt, next(
+            (message.content for message in reversed(prior_messages)
+             if message.role == "assistant"), "",
+        )):  # fmt: skip
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Answers what Neo has just asked.",
+            })
+        elif routed.route == "web" and about_a_fault_at_home(prompt):
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Tells of something that does not work and asks what to try.",
+            })
+        elif routed.route in {"web", "memory"} and follow_up.known_in_hindi(prompt):
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Hindi in English letters, which hardly any page is written in.",
             })
         elif comes_alone and prior_messages and (
             follow_up.leans(prompt) or follow_up.may_lean(prompt)
@@ -4406,12 +4482,12 @@ class NeoChatService:
         return _metadata(last).get("answered_for") if last is not None else None
 
     @staticmethod
-    def _answered_by_the_model(before: list[ChatMessage]) -> bool:
+    def _answered_by_the_model(before: Sequence[ChatMessage | ChatTurn]) -> bool:
         """Whether the last thing in the chat is an answer a model wrote."""
 
         last = before[-1] if before else None
         return last is not None and last.role == "assistant" and not str(
-            last.response_kind or ""
+            getattr(last, "response_kind", None) or ""
         ).startswith(("calendar", "structured", "computer"))
 
     def _going_on(
@@ -4460,10 +4536,11 @@ class NeoChatService:
                 and follow_up.about_the_world(message.content)
             ):
                 asked = " ".join(message.content.split())
-                if kept.route == "web" and (told := next(
-                    (m.content for m in reversed(before) if m.role == "assistant"), None,
-                )) and (name := follow_up.who_it_was(asked, told)):
+                told = next((m.content for m in reversed(before) if m.role == "assistant"), "")
+                if kept.route == "web" and (name := follow_up.who_it_was(asked, told)):
                     asked = f"Who is {name}?"  # "How old is he?", after who the president is
+                elif kept.route == "web":
+                    asked = follow_up.with_the_winner(asked, told)
             break
         if asked is not None:
             label = join(from_json(routed.source_label_json), label)
@@ -4717,7 +4794,7 @@ class NeoChatService:
 
         return prompt, None
 
-    def _known_by_neo(self, prompt: str) -> str | None:
+    def _known_by_neo(self, prompt: str, before: list[ChatMessage]) -> str | None:
         """The answer to a question about Neo itself. With a file it is about the file."""
 
         if self._text_task(prompt) is not None:
@@ -4726,7 +4803,26 @@ class NeoChatService:
             return said
         if self._pending_file_ids or self._pending_image_ids:
             return None
-        return about_neo.answer(prompt)
+        if self._answered_by_the_model(before) and (
+            changed := follow_up.without_a_line(prompt, before[-1].content)
+        ):
+            return changed
+        last = next((m.content for m in reversed(before) if m.role == "user"), "")
+        if dial := emergency.number_asked_for(prompt, self._country(), last):
+            return dial
+        told = (message.content for message in reversed(before) if message.role == "assistant")
+        return about_neo.answer(prompt, next(told, None) if before else "")
+
+    def _changes_the_list(
+        self, prompt: str, before: Sequence[ChatMessage | ChatTurn]
+    ) -> bool:
+        """"Add packing the kitchen", after a list that the model wrote."""
+
+        return (
+            self._answered_by_the_model(before)
+            and follow_up.changes_the_list(prompt, before[-1].content)
+            and not wish.names_an_app(prompt) and not own_lists.concerns(prompt)
+        )  # fmt: skip
 
     def _in_a_memory(self, prompt: str, before: list[ChatMessage]) -> bool:
         """Whether this asks for something about the person that Neo remembers or was just told.
@@ -4772,7 +4868,9 @@ class NeoChatService:
         started = time.perf_counter()
         if home_country.needed(
             self._in_full or prompt,
-            llm=self.helper_llm,
+            # A small model says yes to almost everything, and then pasta was "for 4 people in
+            # India". For an answer from memory only what is known to differ counts.
+            llm=self.helper_llm if intent.route == "web" else None,
             label=from_json(intent.source_label_json),
             land=land,
         ):
@@ -4960,7 +5058,9 @@ class NeoChatService:
         started = time.perf_counter()
         said = ""
         if (danger := self._danger(prompt)) and (steps := emergency.steps(danger, prompt)):
-            below = emergency.IF_NOT
+            below = {
+                emergency.PET: emergency.IF_HARMLESS, emergency.PET_HURT: emergency.IF_NOT_HURT,
+            }.get(danger, emergency.IF_NOT)  # fmt: skip
             if self._despairs(prompt):
                 below = emergency.somebody_to_talk_to(self._country())
             said = self._warned(prompt, f"{steps}\n\n{below}")
@@ -5449,7 +5549,9 @@ class NeoChatService:
     def _danger(self, prompt: str) -> str:
         """Whether this tells of somebody in danger, and is no text about it to work on."""
 
-        return "" if asks_for_a_text(prompt) else emergency.told(prompt)
+        if asks_for_a_text(prompt):
+            return ""
+        return emergency.told(prompt, of_a_pet=getattr(self, "_of_a_pet", False))
 
     def _despairs(self, prompt: str) -> bool:
         said = prompt.replace("\u2019", "'")
@@ -5497,6 +5599,9 @@ class NeoChatService:
             return reply
         if (work := self._text_task(prompt)) is not None:
             reply = work.result(reply)
+        elif not asks_for_a_text(prompt) and "preference" not in prompt.casefold():
+            # A small model said the wishes of the person back: "Preferences: brief."
+            reply = _WISHES_SAID.sub(r"\g<after>", reply)
         despairs = self._despairs(prompt)
         if despairs or self._danger(prompt):
             reply = emergency.without_other_numbers(reply, self._country(), none=despairs)
@@ -5946,7 +6051,9 @@ class NeoChatService:
         asked = boxed.without_home(asked, self._answers_for)
         chunks = web_context.evidence_chunks
         held = boxed.office_holder(asked, chunks)
-        found = held[1:] if held is not None else boxed.day_of(asked, chunks, self._today())
+        found = held[1:] if held is not None else (
+            boxed.day_of(asked, chunks, self._today()) or boxed.last_winner(asked, chunks)
+        )
         if found is None:
             return None
         line, index = found
@@ -6339,6 +6446,7 @@ class NeoChatService:
         budget: int,
         *,
         buffer_content: bool,
+        asked: str = "",
     ) -> Iterator[dict[str, Any]]:
         """Stream one answer, continuing it at most twice if it hits the output limit.
 
@@ -6360,13 +6468,20 @@ class NeoChatService:
             "duration_ms": None,
             "finish_reason": None,
         }
-        for event in llm.chat_stream(messages, temperature=0.2, num_predict=budget):
+        circles = Circles(asked)
+        stream = llm.chat_stream(messages, temperature=0.2, num_predict=budget)
+        for event in stream:
             kind = event.get("type")
             if kind == "chunk":
                 raw_reply += event["content"]
                 if not buffer_content:
                     streamed_reply += event["content"]
                     yield event
+                if circles.found(raw_reply):
+                    _ROUTING_LOG.warning("answer_goes_in_circles chars=%s", len(raw_reply))
+                    raw_reply = circles.without_them(raw_reply)
+                    final_metadata = {**final_metadata, **_leave(stream, llm)}
+                    break
             elif kind == "thinking":
                 thinking += event["content"]
                 yield event
@@ -6398,12 +6513,19 @@ class NeoChatService:
             # Grow the budget each round. Repeating the same cap makes a model that
             # overspends on reasoning fail identically every time.
             retry_budget = min(budget * (continuation_count + 1), 8192)
-            for event in llm.chat_stream(
+            circles = Circles(asked)
+            stream = llm.chat_stream(
                 continuation_messages, temperature=0.2, num_predict=retry_budget
-            ):
+            )
+            for event in stream:
                 kind = event.get("type")
                 if kind == "chunk":
                     continuation += str(event.get("content") or "")
+                    if circles.found(continuation):
+                        _ROUTING_LOG.warning("answer_goes_in_circles chars=%s", len(continuation))
+                        continuation = circles.without_them(continuation)
+                        continuation_metadata = _leave(stream, llm)
+                        break
                 elif kind == "thinking":
                     thinking += str(event.get("content") or "")
                     yield event
@@ -6433,6 +6555,7 @@ class NeoChatService:
         *,
         num_predict: int,
         llm: LLMClient | None = None,
+        asked: str = "",
     ) -> LLMChatResult:
         """Generate, continuing when the model stops because it hit the output limit.
 
@@ -6448,6 +6571,11 @@ class NeoChatService:
         completion_tokens = result.completion_tokens or 0
         duration_ms = result.duration_ms or 0
 
+        circles = Circles(asked)
+        if circles.found(content):
+            _ROUTING_LOG.warning("answer_goes_in_circles chars=%s", len(content))
+            content = circles.without_them(content)
+            result = result.model_copy(update={"finish_reason": "stop"})
         attempts = 0
         while result.finish_reason == "length" and attempts < 2:
             attempts += 1
@@ -6523,6 +6651,10 @@ _CLOCK_PLACE_QUESTION = "For which place? Ask for example: what time is it in Li
 _WRITE_IT = (
     "(This is a writing task and you can do it. Begin at once with the text or the code itself.)"
 )
+_NO_ANSWERS_YET = (
+    "(Write only the questions, and none of the answers. I answer first, and then you tell me "
+    "what was right.)"
+)
 _NOTHING_RELIABLE = (
     "I searched the web, but couldn't find enough reliable information to answer that. "
     "Ask it another way, or write \"answer from what you know\"."
@@ -6567,6 +6699,20 @@ _TOLD = (
     "health may be in danger, start with that: what I must do right now, and to call the "
     "emergency number{where}.)"
 )
+#: "Which tablet can I take?", after a headache. Tablets to draw on are bought, not taken.
+_ASKS_FOR_MEDICINE = re.compile(
+    r"\b(?:which|what|can|could|should|may)\b[^.!?\n]{0,60}?(?:"
+    r"\b(?:tablets?|pills?|painkillers?|medicines?|medication|syrup|antibiotics?)\b[^.!?\n]{0,40}"
+    r"\b(?:take|give|swallow)\b|"
+    r"\b(?:take|give)\b[^.!?\n]{0,40}\b(?:tablets?|pills?|painkillers?|medicines?|medication|syrup|"
+    r"antibiotics?)\b)", re.I,
+)
+_MEDICINE = (
+    "(This is about a medicine. For an adult, name the usual ones for this that are sold without a "
+    "prescription and say who must not take them. For a child or in a pregnancy, name none and say "
+    "that a doctor or a pharmacist has to choose. Give no dose. End with: a pharmacist can tell "
+    "you which one is right for you.)"
+)
 _PUT_RIGHT = (
     "(Something does not work and I want it to work again. Do not say this back to me. Give me "
     "three to five things to try, the easiest first, each in one sentence. At the end ask for the "
@@ -6591,6 +6737,36 @@ _KEPT_AS = {
     "word": "Save as Word",
     "excel": "Save table for Excel",
 }
+#: "I have 3 apples and eat one, then buy 5 more. How many do I have?"
+_A_COUNT = (
+    r"\b(?:\d[\d,.]*|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|half|twice|"
+    r"double|dozen)\b"
+)
+_SUM_IN_WORDS = re.compile(
+    rf"^(?=.*\bhow (?:many|much|old|long|far)\b)(?:.*?{_A_COUNT}){{2}}.{{0,400}}$", re.I | re.S
+)
+_STEP_BY_STEP = (
+    "(If this is a sum, work it out step by step, one short line for each step, and write the "
+    "result in a last line.)"
+)
+_WISHES_SAID = re.compile(
+    r"\n+\W{0,3}(?:(?:saved|my|your|follow(?:ing)? (?:my|your)) )*(?:saved )?preferences?\b"
+    r"\W{0,3}:[^\n]{0,200}(?P<after>(?:\s*\n\n(?:Verified )?Sources:.*)?)\Z", re.I | re.S,
+)
+#: With a plainer wish a small model went on in Devanagari two times out of four.
+#: No sample sentence: a small model said it back in half of its answers.
+_HINDI_LETTERS = (
+    "(Answer in Hinglish, like this message: Hindi words written with the English letters a to z, "
+    "the way people type on a phone. Never use Devanagari letters.)"
+)
+_POLITE = (
+    "(I am only being polite. Answer with one short, friendly sentence. Ask nothing, and say "
+    "nothing about me.)"
+)
+_CHANGE_THE_LIST = (
+    "(Change the list in your last answer like that, and write the whole list again. Leave every "
+    "other line as it is.)"
+)
 _SAME_LANGUAGE = "(Answer in the language of this message, written in the same letters.)"
 #: What a model remembers of the news is old, whatever it says about it.
 _NO_NEWS_FOUND = (

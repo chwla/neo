@@ -1769,6 +1769,25 @@ def _active_turn_in_chat(store: AppStore, chat_id: int) -> bool:
     return chat_id in _active_agent_status_by_chat()
 
 
+def _refuse_if_it_went_on(store: AppStore, chat_id: int, message_id: int, asked: str) -> None:
+    """"Try again" is for the last question as it stands, which nobody is answering. Another
+    window may have asked something after it, changed it or tried again itself."""
+
+    message = store.db.get(ChatMessage, message_id, populate_existing=True)
+    later = store.db.scalar(
+        select(ChatMessage.id)
+        .where(ChatMessage.chat_id == chat_id, ChatMessage.id > message_id)
+        .limit(1)
+    )
+    if (
+        message is None or later is not None or (message.content or "").strip() != asked
+        or (_slot_profile(), chat_id) in _STARTING or _active_turn_in_chat(store, chat_id)
+    ):  # fmt: skip
+        raise HTTPException(status_code=409, detail={
+            "code": "went_on", "message": "This chat went on in another window.",
+        })  # fmt: skip
+
+
 def _refuse_if_busy(store: AppStore, chat_id: int) -> None:
     """Refuse a second concurrent turn in one chat.
 
@@ -1832,6 +1851,8 @@ def _start_chat_generation(
     # Held across the commit so a second submission cannot read "free" from
     # between this check and the insert that answers it.
     with _ADMISSION_LOCK:
+        if payload.only_last and user_message_id is not None:
+            _refuse_if_it_went_on(store, chat.id, user_message_id, cleaned_prompt)
         _refuse_if_busy(store, chat.id)
         generation_id = str(uuid.uuid4())
         if user_message_id is None:
@@ -3010,6 +3031,7 @@ def stream_chat_events(
                 yield json.dumps({"type": "idle", "seq": cursor}) + "\n"
                 return
             chat_events.wait_for_events(seen, CHAT_STREAM_POLL_INTERVAL)
+            yield shutdown.NOTHING_YET
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 
@@ -3094,6 +3116,7 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
                 # Wakes as soon as this process writes an event; the interval
                 # remains the most it waits, for writers elsewhere.
                 chat_events.wait_for_events(seen, CHAT_STREAM_POLL_INTERVAL)
+                yield shutdown.NOTHING_YET
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 
@@ -3400,11 +3423,8 @@ def rerun_edited_chat_message(
             )
         )
     )
-    if payload.only_last and messages_after:
-        # Another window went on with this chat, and what it asked there would be deleted.
-        raise HTTPException(status_code=409, detail={
-            "code": "went_on", "message": "This chat went on in another window.",
-        })  # fmt: skip
+    if payload.only_last:
+        _refuse_if_it_went_on(store, chat_id, message_id, cleaned)
     affected_message_ids = [message_id, *(item.id for item in messages_after)]
     with copy_errors():
         folder_copies.keep_what_hangs_on(chat_id, affected_message_ids, discard)
@@ -3417,6 +3437,13 @@ def rerun_edited_chat_message(
         and payload.memory_enabled
         and not payload.memory_incognito
     )
+    if payload.only_last:
+        # The same question once more: nothing of it is written, and no try of another window
+        # is ended for it.
+        generation = _start_chat_generation(
+            profile, store, chat_id, payload, user_message_id=message_id
+        )
+        return ChatGenerationStartResponse(generation=_generation_read(generation))
     # Before anything is written here: the first time, it sets up memory's own tables.
     runtime = _tidying_runtime(profile) if memory_active else None
     _supersede_generations_for_messages(store.db, chat_id, affected_message_ids)

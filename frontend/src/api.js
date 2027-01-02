@@ -865,11 +865,14 @@ export const api = {
   localModelsInstalled: () => request("/local-models/installed"),
   installLocalModel: (modelId, onEvent, signal) =>
     streamRequest("/local-models/install", { model_id: modelId }, onEvent, signal),
+  /** What becomes of a download that is under way. It starts none. */
+  followLocalModel: (attempt, onEvent, signal) =>
+    streamRequest("/local-models/install/follow", { attempt }, onEvent, signal),
   localModelInstall: () => request("/local-models/install"),
-  cancelLocalModelInstall: (modelId) =>
+  cancelLocalModelInstall: (modelId, attempt) =>
     request("/local-models/install/cancel", {
       method: "POST",
-      body: JSON.stringify({ model_id: modelId }),
+      body: JSON.stringify({ model_id: modelId, attempt }),
     }),
   // Neo's built-in AI. A model's download includes the engine and the memory search model.
   localAi: () => request("/native-runtime/setup"),

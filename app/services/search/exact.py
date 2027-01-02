@@ -13,7 +13,7 @@ from fractions import Fraction
 
 from app.services.search import units
 
-_ASK = r"^(?:(?:hi|hey|hello|neo|please|ok|so|quick|can you|could you|tell me)[\s,]+)*"
+_ASK = r"^(?:(?:hi|hey|hello|neo|please|ok|so|and|quick|can you|could you|tell me)[\s,]+)*"
 _LEAD = re.compile(
     _ASK + r"(?P<lead>calculate|compute|work out|solve|what(?:'s| is| are| does)|"
     r"how much(?: is|'s)?)?\s*",
@@ -42,11 +42,16 @@ def _bare(question: str) -> str:
 def answer(question: str, now: datetime) -> str | None:
     """The answer, or ``None`` if this is another kind of question."""
 
+    if (said := counted(question)) is not None:
+        return said
     asked = _bare(question)
     if not 0 < len(asked) <= 160:
         return None
     whole = _in_digits(asked)
-    said = _sum(whole) or _money_sum(whole) or _share(whole) or _several(whole) or _interest(whole)
+    said = (
+        _sum(whole) or _money_sum(whole) or _share(whole) or _several(whole) or _interest(whole)
+        or _told(whole)
+    )  # fmt: skip
     if said is not None:
         return _by_lakhs(said) if _LAKHS.search(asked) else said
     return units.answer(asked) or _date(asked, now.date()) or _clock(asked, now)
@@ -148,10 +153,12 @@ _INSTEAD = re.compile(
     r"^(?P<lead>(?:(?:and|now|then|so|ok|or|but|what about|how about|what)\b[\s,]*)*"
     r"(?:if (?:it(?:['\u2019]s| is| was)|(?:the )?(?:rate|interest|loan|amount|term)(?: rate)? "
     r"(?:is|was)|there (?:are|were)|we (?:are|were)) ?)?"
-    r"(?:(?:for|over|in|at|with|on|of|between|among|by) )?)"
+    r"(?:(?:for|over|in|at|with|on|of|between|among|by) )?(?:an? (?=\d))?)"
     rf"(?P<new>(?P<sign>{_MONEY_SIGN})?(?P<n>\d[\d,]*(?:\.\d+)?)"
     rf"(?: ?(?P<by>{_COUNT})\b)?"
-    r"(?: ?(?P<part>%|percent|per cent)| (?P<unit>years?|yrs?|months?|weeks?|days?)|"
+    r"(?: ?(?P<part>%|percent|per cent)"
+    r"(?: (?:tip|off|discount|raise|hike|increase|interest|tax|gst|vat))?|"
+    r" (?P<unit>years?|yrs?|months?|weeks?|days?)|"
     r" (?P<heads>people|persons|friends|of us|ways|parts))?)(?: instead)?$", re.I,
 )
 _A_NUMBER = r"(?<![\d.,])(?P<was>\d[\d,]*(?:\.\d+)?"
@@ -160,7 +167,7 @@ _ITS = {
     "unit": re.compile(rf"{_A_NUMBER} (?:years?|yrs?|months?|weeks?|days?)\b)", re.I),
     "heads": re.compile(
         r"\b(?:between|among|amongst|by|into|for) (?P<was>\d+(?: (?:people|persons|friends|of us|"
-        r"ways|parts)\b)?)(?![\w.,%]| ?%| \w)", re.I,
+        r"ways|parts)\b)?)(?![\w.,%]| ?%| (?!(?:with|plus|and|including|if)\b)\w)", re.I,
     ),
     "": re.compile(
         rf"(?P<was>(?P<sign>{_MONEY_SIGN})?(?<![\d.,])(?P<n>\d[\d,]*(?:\.\d+)?)"
@@ -171,11 +178,49 @@ _ITS = {
 }  # fmt: skip
 
 
+_TAKES_OFF, _PUTS_ON = "off|discount", "tip|raise|hike|increase|tax|gst|vat"
+_SAME_WAY = (
+    "off|discount|reduction|rebate|less|minus|decrease|reduce|lower|cheaper|pay cut",
+    "raise|hike|increase|increment|rise|plus|add", "tip", "tax|gst|vat", "interest",
+)
+
+
+def _the_other_way(way: str, part: str, before: str, now: datetime) -> str | None:
+    """The same amount with another percentage that is added now, or taken off."""
+
+    said = before[_LEAD.match(before).end() :]
+    found = next((found for one, _, _ in _SHARES if (found := one.fullmatch(said))), None)
+    if found is None or way.casefold() == "interest":
+        return None
+    amount = f"{found['sign'] or ''}{found['amount']}"
+    off = re.fullmatch(_TAKES_OFF, way, re.I)
+    whole = f"what is {part} off {amount}" if off else f"what is {amount} plus {part}"
+    return whole if answer(whole, now) is not None else None
+
+
 def asked_again(question: str, asked_before: str, now: datetime) -> str | None:
     """The question before with one thing in it changed: another rate, another time, another
     amount. ``None`` where it does not say which, or where that has no answer here."""
 
     found, before = _INSTEAD.match(_bare(question)), _bare(asked_before)
+    if (one := _ONE_PAYS.match(_bare(question))) is not None:
+        whole = f"{re.sub(r' if one pays .*$', '', before)} if one pays {one['paid']}"
+        return whole if answer(whole, now) is not None else None
+    rate = _AND_INTEREST.fullmatch(_bare(question))
+    if rate is not None and (saves := _SAVES.fullmatch(before)) is not None:
+        cut = before[: saves.end("time")]
+        whole = f"{cut} at {rate['part']}% interest"
+        return whole if answer(whole, now) is not None else None
+    if (also := _OUT_OF_TOO.fullmatch(_bare(question))) is not None and (
+        _OUT_OF.fullmatch(before[_LEAD.match(before).end() :]) is not None
+    ):
+        whole = f"what percentage is {also['a']} out of {also['b']}"
+        return whole if answer(whole, now) is not None else None
+    if (year := _IN_ANOTHER_YEAR.fullmatch(_bare(question))) is not None and (
+        (born := _BORN_AND_THEN.fullmatch(before)) is not None
+    ):
+        whole = before[: born.start("then")] + year["then"] + before[born.end("then") :]
+        return whole if answer(whole, now) is not None else None
     if found is None or not found["lead"] or answer(before, now) is None:
         return None
     kind = next((kind for kind in ("part", "unit", "heads") if found[kind]), "")
@@ -190,18 +235,123 @@ def asked_again(question: str, asked_before: str, now: datetime) -> str | None:
             new = f"{there[0]['sign'] or ''}{new}"
         if there[0]["by"] and not found["by"] and "," not in new and float(found["n"]) < 1000:
             new = f"{new} {there[0]['by']}"  # "And for 30?" after 50 lakh
+    if kind == "part":
+        way = re.search(rf" (?:{_TAKES_OFF}|{_PUTS_ON}|interest)$", new, re.I)
+        new = new[: way.start()] if way else new
+        if way and not any(
+            re.search(rf"\b(?:{same})\b", before, re.I)
+            for same in _SAME_WAY if re.fullmatch(same, way[0].strip(), re.I)
+        ):  # fmt: skip
+            # "What about a 20% increase?", after 10% off: not 20% off.
+            return _the_other_way(way[0].strip(), new, before, now)
     whole = before[: there[0].start("was")] + new + before[there[0].end("was") :]
     return whole if answer(whole, now) is not None else None
+
+
+# -- letters and words --------------------------------------------------------------------
+
+_QUOTE = "[\"'\u201c\u201d\u2018\u2019]"
+_LETTER_IN = tuple(re.compile(rf"{_ASK}{asked}[\s?.!]*$", re.I) for asked in (
+    rf"(?:how many|count)(?: the)?(?: times(?: (?:is|does))?)?(?P<sure> (?:the )?letters?)? "
+    rf"{_QUOTE}?"
+    rf"(?P<letter>[a-z])(?P<s>'?s)?{_QUOTE}? (?:(?:are|is|appear|occur) )?(?:there )?(?:in|inside) "
+    rf"(?P<word_said>the word )?{_QUOTE}?(?P<word>[a-z-]{{3,40}}){_QUOTE}?",
+    rf"how many(?P<sure> letters?)? {_QUOTE}?(?P<letter>[a-z])(?P<s>'?s)?{_QUOTE}? "
+    rf"(?:does|has|do) (?P<word_said>the word )?{_QUOTE}?(?P<word>[a-z-]{{3,40}}){_QUOTE}?"
+    r"(?: have| contain)?",
+))  # fmt: skip
+#: "How many g in a pound?" asks for a weight.
+_A_MEASURE = re.compile(
+    r"(?:minute|hour|day|week|month|year|pound|ounce|mile|met(?:re|er)|lit(?:re|er)|gallon|tonne|"
+    r"stone|yard|foot|feet|inch|inches|pint|quart|cup|spoon|teaspoon|tablespoon|kilo\w*|milli\w*|"
+    r"centi\w*|deci\w*)s?", re.I,
+)
+_LETTERS_OF = re.compile(
+    rf"{_ASK}(?:how many|count(?: the)?) letters (?:(?:are )?(?:there )?in|does|has) "
+    rf"(?:(?:the )?(?:word|name) )?{_QUOTE}?(?P<word>[^\W\d_][\w'-]{{1,40}}){_QUOTE}?(?: have)?"
+    r"[\s?.!]*$", re.I,
+)
+_COUNT_IN = re.compile(
+    rf"{_ASK}(?:how many|count(?: (?:all )?the)?|number of) (?P<what>words|letters|characters) "
+    r"(?:(?:are )?(?:there )?in|does|of) (?:this|the following|these|that|my)"
+    r"(?: (?:text|sentence|paragraph|message|essay|passage|email|letter|caption|tweet|lines?))?"
+    r"(?: have)?\s*[:?\n]\s*(?P<text>\S.*)$", re.I | re.S,
+)
+_BACKWARDS = re.compile(
+    rf"{_ASK}(?:(?P<verb>reverse|spell|write|say|type) (?P<sure>the word |{_QUOTE})?{_QUOTE}?"
+    rf"(?P<a>[^\W\d_]{{2,40}}){_QUOTE}?(?P<back> (?:backwards?|in reverse|reversed))?|"
+    rf"(?:what(?:'s| is) )?{_QUOTE}?(?P<b>[^\W\d_]{{2,40}}){_QUOTE}? "
+    r"(?:(?:spelled|spelt|written) )?backwards)[\s?.!]*$", re.I,
+)
+_MOST_TO_COUNT = 50_000
+
+
+def counted(question: str) -> str | None:
+    """Letters and words, which a language model does not see one by one."""
+
+    said = question.replace("\u2019", "'").strip()
+    if not said or len(said) > _MOST_TO_COUNT:
+        return None
+    if (found := _COUNT_IN.match(said)) is not None:
+        text, what = found["text"].strip(), found["what"].casefold()
+        if what == "words":
+            many = len(re.findall(r"[^\W_]+(?:['\u2018\u2019.,-][^\W_]+)*", text))
+        elif what == "letters":
+            many = sum(letter.isalpha() for letter in text)
+        else:
+            bare = len(re.sub(r"\s", "", text))
+            return f"{len(text):,} characters, or {bare:,} without the spaces."
+        return f"{many:,} {what if many != 1 else what[:-1]}."
+    if len(said) > 160:
+        return None
+    for pattern in _LETTER_IN:
+        found = pattern.match(said)
+        if found is None:
+            continue
+        letter, word = found["letter"], found["word"]
+        sure = found["sure"] or found["word_said"] or "'" in (found["s"] or "")
+        if not sure and _A_MEASURE.fullmatch(word):
+            return None
+        many = word.casefold().count(letter.casefold())
+        times = {0: "", 1: "once", 2: "twice"}.get(many, f"{many} times")
+        if not many:
+            return f"The letter {letter} is not in \"{word}\"."
+        return f"{many}. The letter {letter} is in \"{word}\" {times}."
+    if (found := _LETTERS_OF.match(said)) is not None and not re.fullmatch(
+        r"(?:english|hindi|alphabet|this|that|it|total|words?)", found["word"], re.I
+    ):
+        many = sum(letter.isalpha() for letter in found["word"])
+        return f"\"{found['word']}\" has {many} letters."
+    found = _BACKWARDS.match(said)
+    if found is not None and (
+        found["b"] or found["back"]
+        or found["verb"].casefold() == "reverse" and found["sure"]  # not "reverse osmosis"
+    ):  # fmt: skip
+        word = found["a"] or found["b"]
+        return None if word.casefold() in {"it", "this", "that"} else word[::-1].casefold()
+    return None
 
 
 # -- arithmetic ---------------------------------------------------------------------------
 
 
+#: "To 5 decimals", "rounded to 2 decimal places".
+_TO_PLACES = re.compile(
+    r",? (?:(?:rounded |correct )?(?:up )?to|with) (?P<n>\d{1,2}) "
+    r"(?:decimals?|decimal places?|digits after the (?:decimal )?point)$", re.I,
+)
+
+
 def _sum(asked: str) -> str | None:
+    places = None
+    if (found := _TO_PLACES.search(asked)) is not None:
+        places, asked = int(found["n"]), asked[: found.start()]
+        if places > 12:
+            return None
     lead = _LEAD.match(asked)
     said = re.sub(r"\s+(?:equals?|make)$", "", asked[lead.end() :], flags=re.I)
     order = (lead["lead"] or "").casefold()
-    if order not in {"calculate", "compute", "work out", "solve"}:
+    if places is None and order not in {"calculate", "compute", "work out", "solve"}:
         # 24/7, 9/11, 2027-01-15 and 555-1234 are no sums, unless somebody says so, and
         # neither are a 4x4 and 1920x1080.
         if re.fullmatch(r"[\d./-]+", said) or re.fullmatch(r"\d{3,}x\d{3,}", said, re.I):
@@ -210,14 +360,27 @@ def _sum(asked: str) -> str | None:
             return None
     for words, sign in _WORDS:
         said = re.sub(words, f" {sign} ", said, flags=re.I)
+    if places is not None:
+        said = re.sub(r"^\s*round(?: off)?\s+", "", said, flags=re.I)
     tokens = _tokens(said)
-    if not tokens or not ("-" in tokens[1:] or any(token in tuple("+*/^rp") for token in tokens)):
+    only_rounded = places is not None and tokens is not None and len(tokens) == 1
+    if not tokens or not (
+        only_rounded or "-" in tokens[1:] or any(token in tuple("+*/^rp") for token in tokens)
+    ):
         return None
     try:
         left, rest = _add(tokens)
         if rest:
             return None
-        shown, exact = _readable(left)
+        if places is None:
+            shown, exact = _readable(left)
+        elif abs(left) < 10**12:
+            # A five is rounded up, as at school.
+            cut = Fraction(int(abs(left) * 10**places + Fraction(1, 2)), 10**places)
+            minus = "\u2212" if left < 0 and cut else ""
+            shown, exact = f"{minus}{_to_places(cut, places)}", cut == abs(left)
+        else:
+            return None
     except ZeroDivisionError:
         return "That divides by zero, which has no answer."
     except (ValueError, IndexError, OverflowError, RecursionError):
@@ -252,6 +415,7 @@ def _money_sum(asked: str) -> str | None:
     return f"{found['sum']} {'=' if even else '≈'} {found['minus']}{money}"
 
 
+_MONEY_SIGNS = r"(?:rs\.?|inr|usd|eur|gbp|[$€£₹¥])\s?"
 _SIGN = r"(?:(?P<sign>rs\.?|inr|usd|eur|gbp|[$€£₹¥])\s?)?"
 _AMOUNT = (
     r"(?:an? |the |my |our )?(?:bill |total |price |amount )?(?:of )?"
@@ -280,11 +444,31 @@ _WHICH_PART = re.compile(
     r"(?:what )?(?:%|percent(?:age)?|per cent) of (?P<d>[\d,.]*\d) is (?P<c>[\d,.]*\d))",
     re.I,
 )
-_SPLIT = re.compile(
-    rf"(?:split|divide) {_AMOUNT} (?:between|among|amongst|by|into|for) (?P<heads>\d{{1,4}})"
-    r"(?: (?:people|persons|friends|of us|ways|parts))?",
-    re.I,
+_UNIT = r"(?P<unit>rupees|dollars|euros|pounds)"
+_HEADS = (
+    r"(?:(?:between|among|amongst|by|into|for) (?:the )?|(?=\d+ ways))(?P<heads>\d{1,4})"
+    r"(?: (?:people|persons|friends|of us|ways|parts))?"
 )
+_WITH_A_TIP = (
+    r"(?:(?:with|plus|and|including|\+) )?(?:an? |the )?"
+    r"(?:(?P<part>\d+(?:\.\d+)?) ?(?:%|percent|per cent) tip|"
+    r"tip of (?P<part2>\d+(?:\.\d+)?) ?(?:%|percent|per cent))"
+    r"(?: (?:(?:is |already |being )*(?P<in_it>included)|added|on top))?"
+)
+#: "Split 2340 rupees between 5 people with 10% tip", and the tip may stand before the people.
+_SPLITS = tuple(
+    re.compile(
+        rf"(?:split|divide|share) {_AMOUNT}(?: {_UNIT})?(?: bill)? {inside}"
+        r"(?: if one pays (?P<paid>[\d,.]*\d))?", re.I,
+    )
+    for inside in (rf"{_HEADS}(?:,? {_WITH_A_TIP})?", rf"{_WITH_A_TIP},? {_HEADS}")
+)  # fmt: skip
+#: "And if one person pays 500?" after such a question: the others share what is left.
+_ONE_PAYS = re.compile(
+    r"^(?:(?:and|but|ok|so|now|what)\b[\s,]*)*if (?:only )?(?:one|one (?:person|friend|of (?:us|"
+    r"them))|somebody|someone|i) (?:already )?(?:pays?|paid|gives?|gave|puts in) "
+    rf"(?:{_MONEY_SIGNS})?(?P<paid>[\d,.]*\d)(?: (?:rupees|dollars|euros|pounds))?$", re.I,
+)  # fmt: skip
 
 
 def _share(asked: str) -> str | None:
@@ -307,12 +491,42 @@ def _share(asked: str) -> str | None:
         if small is None or not whole:
             return None
         return f"{_plain(small)} is {_plain(small * 100 / whole)}% of {_plain(whole)}."
-    if (found := _SPLIT.fullmatch(said)) is not None:
-        amount, heads, sign = _number(found["amount"]), int(found["heads"]), found["sign"]
-        if amount is None or heads < 2:
-            return None
-        return f"{_plain(amount, sign)} split in {heads} is {_plain(amount / heads, sign)} each."
-    return None
+    found = next((found for split in _SPLITS if (found := split.fullmatch(said))), None)
+    return _in_parts(found) if found is not None else None
+
+
+def _in_parts(found: re.Match[str]) -> str | None:
+    """What each pays of a bill, with the tip, and after one has paid more or less."""
+
+    amount, heads, sign = _number(found["amount"]), int(found["heads"]), found["sign"]
+    if amount is None or heads < 2:
+        return None
+    unit = f" {found['unit'].casefold()}" if found["unit"] and not sign else ""
+
+    def money(value: Fraction) -> str:
+        shown = _plain(value, sign or ("$" if unit else None))
+        return f"{shown.replace('$', '')}{unit}" if unit else shown
+
+    told, tip = "", found["part"] or found["part2"]
+    if tip and found["in_it"]:
+        told, tip = f"The {_plain(Fraction(tip))}% tip is in the {money(amount)} already. ", None
+    if tip:
+        share = amount * Fraction(tip) / 100
+        told = f"{_plain(Fraction(tip))}% of {money(amount)} is {money(share)}. "
+        amount += share
+    if tip:
+        told += f"That makes {money(amount)} with the tip. "
+    if not found["paid"]:
+        whole = f"Split in {heads}, that" if tip else f"{money(amount)} split in {heads}"
+        return f"{told}{whole} is {money(amount / heads)} each."
+    paid = _number(found["paid"])
+    if paid is None or heads < 3 or not 0 < paid < amount:
+        return None
+    left = amount - paid
+    return (
+        f"{told}One pays {money(paid)}, which leaves {money(left)} for the other {heads - 1}: "
+        f"{money(left / (heads - 1))} each."
+    )
 
 
 _LIST = re.compile(
@@ -361,9 +575,272 @@ def _several(asked: str) -> str | None:
     return None
 
 
+# -- sums told in a sentence --------------------------------------------------------------
+
+_LESS = r"(?:off|discount|reduction|pay cut|rebate)"
+_MORE = (
+    r"(?:raise|hike|increase|increment|rise|tip|gst|vat|sales tax|tax|service charge|mark-?up)"
+)
+_PERCENT = r"(?P<part>\d+(?:\.\d+)?) ?(?:%|percent\b|per cent\b)"
+#: The one percentage, with what it is: "30% off", "a tip of 10%".
+_CHANGE = re.compile(
+    rf"{_PERCENT}(?: (?:pay|salary))? (?:(?P<less>{_LESS})|(?P<more>{_MORE}))\b|"
+    rf"\b(?:(?P<less2>{_LESS})|(?P<more2>{_MORE})) (?:of|is|at) "
+    rf"{_PERCENT.replace('part', 'part2')}",
+    re.I,
+)
+_A_FIGURE = re.compile(rf"(?<![\w.,]){_SIGN}(?P<n>\d(?:[\d,]*\d)?(?:\.\d+)?)(?![\w%]|[.,]\d)", re.I)
+#: An amount, and not "2 tickets" or "in 2025".
+_OF_MONEY = re.compile(
+    r"\s*(?:$|[,.;?!]|(?:and|is|was|are|with|but|bills?|rupees?|dollars?|euros?|pounds?|total|"
+    r"price|before|plus|at|for|on|it|now|minus|less|after|order|meal|dinner|lunch|invoice|"
+    r"incl\w*|excluding|which|if|when)\b)",
+    re.I,
+)
+#: What stands in front of an amount, and not in front of "iPhone 17" or "my 2 tickets".
+_LEADS_TO_IT = re.compile(
+    r"(?:^|\b(?P<by>is|was|now|to|are|were|costs?|of|at|for|on|from|paid|pays?|earn|earned|make|"
+    r"made|get|got|bill|price|salary|rent|an?|the|total|worth|spent|spend|charged|only|about) )$",
+    re.I,
+)
+#: The question itself, up to "if a shirt costs 1200".
+_THE_QUESTION = re.compile(
+    r"\b(?:how much|what(?:'s)?)\b(?:(?!\b(?:if|when)\b)[^,;:?!])*|^total\b(?:(?!\bif\b)[^,;:?!])*",
+    re.I,
+)
+#: It has only words about a sum in it: "what is the best card?" asks for something else.
+_OF_A_SUM = re.compile(
+    r"how|much|what(?:'s)?|is|was|will|would|do|does|did|should|have|to|be|it|its|that|this|i|we|"
+    r"the|my|our|an?|new|final|total|whole|full|altogether|price|cost|amount|bill|salary|pay|rent|"
+    r"fee|value|sum|now|then|after|afterwards|left|over|get|paid|save|come|and|plus|of|on|in|for|"
+    r"with|at|all|by|from|" + _LESS + "|" + _MORE + r"|sales|service|charge|percent|per|cent|"
+    r"before|original|originally|old|without|excluding|including|included|earlier|earn|make|owe|"
+    r"spend|rupees?|dollars?|euros?|pounds?|rs|inr|usd|eur|gbp", re.I,
+)
+#: "Is it a good deal?" and "how long until" ask for something else.
+_ASKS_ELSE = re.compile(
+    r"\b(?:good|fair|worth it|legal|normal|average|why|who|where|which|how (?:many|long|often|"
+    r"do|can|to)|mean|means|each|per (?!cent)|every|months?|weeks?|days?|people|persons|friends|"
+    r"interest|loan|ok|okay|best)\b",
+    re.I,
+)
+_OUT_OF = re.compile(
+    r"(?:(?:what|which) (?:%|percent(?:age)?|per cent) is |what(?:'s| is) )?"
+    r"(?P<a>[\d,.]*\d) (?:out )?of (?P<b>[\d,.]*\d)"
+    r"(?P<as> (?:in|as)(?: an?)? (?:%|percent(?:age)?|per cent))?", re.I,
+)
+_OUT_OF_TOO = re.compile(
+    r"(?:(?:and|what about|how about|or)[\s,]+)+(?P<a>[\d,.]*\d) (?:out )?of "
+    r"(?P<b>[\d,.]*\d)", re.I,
+)
+_BIGGER = re.compile(
+    r"(?:which|what)(?: (?:number|one))? is (?P<way>bigger|larger|greater|higher|more|smaller|less|"
+    r"lower)[,:]? (?P<a>-?[\d,.]*\d) or (?P<b>-?[\d,.]*\d)|"
+    r"is (?P<c>-?[\d,.]*\d) (?P<way2>bigger|larger|greater|higher|more|smaller|less|lower) than "
+    r"(?P<d>-?[\d,.]*\d)", re.I,
+)
+_MILEAGE = re.compile(
+    r"(?:i |we |my car |it )?(?:drove|did|went|travell?ed|covered|ran|runs|goes) "
+    r"(?P<km>[\d,.]*\d) ?(?:km|kms|kilomet(?:re|er)s) (?:with|on|using|in) "
+    r"(?P<l>[\d,.]*\d) ?(?:l|lit(?:re|er)s?)\b"
+    r"(?: of \w+)?,? (?:what(?:'s| is| was) |how much is )(?:my|the|its) (?:mileage|fuel \w+|"
+    r"consumption|average)", re.I,
+)
+_TRIP = re.compile(
+    r"(?:if )?(?:an?|the|my|our) [\w -]{2,30}? (?:leaves|departs|starts|begins) at "
+    + r"(?P<h1>\d{1,2})(?::(?P<m1>\d\d))?\s*(?P<half1>[ap]\.?m\.?)?"
+    + r",? and (?:arrives|ends|finishes|lands|gets there|is over) at "
+    + r"(?P<h2>\d{1,2})(?::(?P<m2>\d\d))?\s*(?P<half2>[ap]\.?m\.?)?"
+    + r",? (?:how long|how many hours)\b[^?]{0,40}", re.I,
+)
+_PRIME = re.compile(r"is (?P<n>\d{1,12}) (?:a )?prime(?: number)?(?: or not)?", re.I)
 _A_YEAR = (
     r"(?: (?:interest|rate|interest rate|per annum|per year|a year|p\.?a\.?|yearly|annually))*"
 )
+_SAVES = re.compile(
+    rf"(?:if )?i (?:save|put aside|set aside|invest) {_SIGN}(?P<amount>[\d,.]*\d)"
+    r"(?: (?P<unit>rupees|dollars|euros|pounds))? (?:a|per|every|each) "
+    r"(?P<per>day|week|month|year),? (?:how much (?:will|would|do) i (?:have|save)|"
+    r"what (?:will|would) i have) (?:in|after) "
+    r"(?P<n>\d{1,3}|an?|one) (?P<time>weeks?|months?|years?)"
+    rf"(?: (?:at|with) {_PART}{_A_YEAR})?", re.I,
+)
+#: "With 6% interest?", after a sum put aside every month.
+_AND_INTEREST = re.compile(
+    rf"(?:(?:and|what|how much|ok|so|if|it|is|about)[\s,]+)*(?:at|with) {_PART}{_A_YEAR}", re.I,
+)
+_TIMES_IN = {
+    ("day", "week"): 7, ("day", "year"): 365, ("week", "week"): 1, ("week", "year"): 52,
+    ("month", "month"): 1, ("month", "year"): 12, ("year", "year"): 1,
+}  # fmt: skip
+
+
+def _told(asked: str) -> str | None:
+    """"A shirt costs 1200 and is 30% off, what do I pay?": one figure and one percentage."""
+
+    said = asked[_LEAD.match(asked).end() :]
+    if (found := _PRIME.fullmatch(asked)) is not None:
+        return _prime(int(found["n"]))
+    if (found := _OUT_OF.fullmatch(said)) is not None and (
+        found["as"] or re.search(r"%|percent|per cent", said[: found.start("a")], re.I)
+    ):
+        small, whole = _number(found["a"]), _number(found["b"])
+        if small is None or not whole:
+            return None
+        return f"{_plain(small)} is {_plain(small * 100 / whole)}% of {_plain(whole)}."
+    if (found := _BIGGER.fullmatch(asked)) is not None:
+        return _bigger(found)
+    if (found := _SAVES.fullmatch(asked)) is not None:
+        return _saved(found)
+    if (found := _TRIP.fullmatch(asked)) is not None:
+        return _from_to(found)
+    if (found := _MILEAGE.fullmatch(asked)) is not None:
+        far, litres = _number(found["km"]), _number(found["l"])
+        return far and litres and (
+            f"{_plain(round(far / litres, 2))} km per litre, or "
+            f"{_plain(round(litres * 100 / far, 2))} litres for 100 km."
+        ) or None  # fmt: skip
+    return _changed(asked)
+
+
+def _changed(asked: str) -> str | None:
+    """An amount and its one percentage: what it comes to, or what it was before."""
+
+    change, figures = list(_CHANGE.finditer(asked)), list(_A_FIGURE.finditer(asked))
+    wants = _THE_QUESTION.search(asked)
+    if (
+        len(change) != 1 or len(re.findall(r"%|percent|per cent", asked, re.I)) != 1
+        or wants is None or _ASKS_ELSE.search(asked)
+        or not all(_OF_A_SUM.fullmatch(word) for word in re.findall(r"[a-z']+", wants[0], re.I))
+    ):  # fmt: skip
+        return None
+    found = change[0]
+    part = Fraction(found["part"] or found["part2"])
+    figures = [one for one in figures if not found.start() <= one.start() < found.end()]
+    if len(figures) != 1 or _OF_MONEY.match(asked, figures[0].end()) is None:
+        return None
+    before, sign = asked[: figures[0].start()], figures[0]["sign"]
+    amount, led = _number(figures[0]["n"]), _LEADS_TO_IT.search(before)
+    if amount is None or amount <= 0 or not (sign or led):
+        return None
+    less = bool(found["less"] or found["less2"])
+    earlier = re.search(r"\b(?:before|original\w*|old|without|excluding|earlier)\b", wants[0], re.I)
+    changed = _was_changed(asked, figures[0], found, wants)
+    if not changed and not earlier and (left := _WHAT_IS_LEFT.search(before)) is not None:
+        changed = re.search(r"\b(?:did|was|were)\b", wants[0], re.I) is not None
+        if left["name"] and not changed and not re.search(
+            r"\b(?:another|extra|additional\w*|further|more off)\b", asked, re.I
+        ):
+            return None  # "the sale price is $90, 10% off": of which price?
+    if changed and not earlier and not re.search(
+        rf"\b(?:was|were|save|saved|{_LESS}|{_MORE})\b", wants[0], re.I
+    ):
+        return None  # "after 10% off it is 900, what do I pay?"
+    if earlier or changed or re.search(
+        r"\b(?:included|includes|including|inclusive|incl)\b", asked, re.I
+    ):
+        whole = 1 - part / 100 if less else 1 + part / 100
+        if whole <= 0:
+            return None
+        first = amount / whole
+        share = _plain(abs(amount - first), sign)
+        return (
+            f"It was {_plain(first, sign)} before. {_plain(part)}% of that is {share}, which "
+            f"{'leaves' if less else 'makes'} {_plain(amount, sign)}."
+        )
+    if led and (led["by"] or "").casefold() == "to":
+        return None
+    share = amount * part / 100
+    end = f"leaves {_plain(amount - share, sign)}" if less else (
+        f"makes {_plain(amount + share, sign)} altogether"
+    )
+    return f"{_plain(part)}% of {_plain(amount, sign)} is {_plain(share, sign)}. That {end}."
+
+
+#: "The sale price is $90", "I paid $90", "it is now $90": said of an amount that was changed.
+_WHAT_IS_LEFT = re.compile(
+    r"\b(?P<name>(?:final|sale|reduced|discounted|new|current) (?:price|total|cost|bill|amount|"
+    r"rent|salary|pay|wage|fee|figure))\b[^.?!]{0,30}$|"
+    r"\b(?:paid|now|only|just) (?:(?:costs?|paid|pay|is|was|it's|only|just|for) )*$", re.I,
+)
+_AFTER_IT = r"\b(?:after|with) (?:an? |the |my |that )?"
+
+
+def _was_changed(
+    asked: str, figure: re.Match[str], change: re.Match[str], wants: re.Match[str]
+) -> bool:
+    """"It costs $80 after a 20% discount" and "after 20% off it is $80": the 80 is what was
+    left. "How much is $80 after 20% off?" asks for it, and there it is not."""
+
+    if figure.start() < change.start():
+        between = asked[figure.end() : change.start()]
+        how = ",? " if re.search(r"\bdid\b.*\bsave\b", wants[0], re.I) else " "
+        return not wants.start() <= figure.start() < wants.end() and re.fullmatch(
+            rf"{how}after (?:an? |the |my |that )?", between, re.I
+        ) is not None and re.search(
+            r"\b(?:costs?|is|was|now|paid|pays?|for|at) (?:only |about |now )?$",
+            asked[: figure.start()], re.I,
+        ) is not None  # fmt: skip
+    return re.search(rf"{_AFTER_IT}$", asked[: change.start()], re.I) is not None and re.fullmatch(
+        r",? (?:(?:it|this|that|i|we|(?:the|my|a|its|our) (?:\w+ ){1,4}?)(?: |(?<= )))?(?:now )?"
+        r"(?:costs?|is|was|now|it's|"
+        r"comes? to|came to|paid|pays?) (?:only |about |now )?",
+        asked[change.end() : figure.start()], re.I,
+    ) is not None  # fmt: skip
+
+
+def _bigger(found: re.Match[str]) -> str | None:
+    one, other = (found["a"], found["b"]) if found["a"] else (found["c"], found["d"])
+    first, second = (
+        None if (size := _number(number.lstrip("-"))) is None
+        else -size if number.startswith("-") else size
+        for number in (one, other)
+    )  # fmt: skip
+    if first is None or second is None:
+        return None
+    one, other = (
+        f"{int(size):,}" if re.fullmatch(r"\d{5,}", said) else said
+        for said, size in ((one, first), (other, second))
+    )
+    if first == second:
+        return f"{one} and {other} are the same."
+    big, small = (one, other) if first > second else (other, one)
+    less = re.fullmatch(r"smaller|less|lower", found["way"] or found["way2"], re.I)
+    line = f"{small} is smaller than {big}." if less else f"{big} is bigger than {small}."
+    if found["way"]:
+        return line
+    return f"{'Yes' if (first < second) == bool(less) else 'No'}, {line}"
+
+
+def _prime(number: int) -> str:
+    if number < 2:
+        return f"No, {number} is not a prime number. The smallest one is 2."
+    by = next((n for n in range(2, int(number**0.5) + 1) if number % n == 0), None)
+    if by is None:
+        return f"Yes, {number:,} is a prime number."
+    return f"No, {number:,} is not a prime number: {by:,} \u00d7 {number // by:,} = {number:,}."
+
+
+def _saved(found: re.Match[str]) -> str | None:
+    amount = _number(found["amount"])
+    often = _TIMES_IN.get((found["per"].casefold(), found["time"].casefold().rstrip("s")))
+    if amount is None or often is None:
+        return None
+    times = often * (int(found["n"]) if found["n"].isdigit() else 1)
+    unit = f" {found['unit'].casefold()}" if found["unit"] and not found["sign"] else ""
+    each, whole = _plain(amount, found["sign"]), _plain(amount * times, found["sign"])
+    paid = f"{times:,} \u00d7 {each} = {whole}{unit}"
+    if found["part"] is None or not (rate := Fraction(found["part"]) / 1200):
+        return f"{paid}, without any interest."
+    if found["per"].casefold() != "month" or times > 720 or rate > Fraction(1, 12):
+        return None
+    grown = Fraction(round(amount * ((1 + rate) ** times - 1) / rate))
+    return (
+        f"About {_plain(grown, found['sign'])}{unit}. You put in {paid}, and the rest is interest, "
+        "added once a month. A bank may add it less often, and tax is not in it."
+    )
+
+
 _FOR_SO_LONG = r"(?:for|over|in) (?P<count>\d{1,3}(?:\.\d)?) (?P<unit>years?|yrs?|months?)"
 _INTEREST = re.compile(
     rf"(?:the )?(?P<kind>simple|compound) interest (?:on|for|of) {_AMOUNT} (?:at|@) "
@@ -418,6 +895,11 @@ def _interest(asked: str) -> str | None:
         f"altogether, of which {_plain(whole - amount, sign)} is interest. A bank's fees are not "
         "in it."
     )
+
+
+def _to_places(value: Fraction, places: int) -> str:
+    whole, part = divmod(round(value * 10**places), 10**places)
+    return f"{whole:,}{f'.{part:0{places}d}' if places else ''}"
 
 
 def _number(written: str) -> Fraction | None:
@@ -635,6 +1117,17 @@ _BORN = re.compile(
 )
 
 
+_IN_ANOTHER_YEAR = re.compile(
+    r"(?:(?:and|what about|how about|or)[\s,]+)+(?:in )?(?P<then>(?:19|20|21)\d\d)", re.I,
+)
+_BORN_AND_THEN = re.compile(
+    r"how old (?:will|would|was|were) (?:i|he|she|they|you) (?:be |have been )?in "
+    r"(?P<then>\d{4}),? (?:if|when|being) (?:(?:i|he|she|they) (?:was|were|am|is) )?born "
+    r"(?:in|on) [\w ,]{0,20}?"
+    r"(?P<year>(?:19|20)\d\d)", re.I,
+)
+
+
 def _date(asked: str, today: date) -> str | None:
     try:
         if found := _UNTIL.match(asked):
@@ -666,6 +1159,10 @@ def _date(asked: str, today: date) -> str | None:
             return f"{_said(_moved(first, -count if back else count, found['unit'][0]))}."
         if found := _BORN.match(asked):
             return _age(found, today)
+        if found := _BORN_AND_THEN.fullmatch(asked):
+            years, then = int(found["then"]) - int(found["year"]), found["then"]
+            if 0 < years < 130:
+                return f"{years - 1} until the birthday in {then}, and {years} from then on."
     except (ValueError, OverflowError):
         return None  # 31 February
     return None
@@ -766,14 +1263,7 @@ def _clock(asked: str, now: datetime) -> str | None:
     if found := _LEFT.match(asked):
         return _left(found, now)
     if found := _FROM_TO.match(asked):
-        first, last = _minutes(found, 1), _minutes(found, 2)
-        if first is None or last is None:
-            return None
-        night = last <= first
-        hours, minutes = divmod(last - first + (1440 if night else 0), 60)
-        parts = [f"{n} {name}{'' if n == 1 else 's'}" for n, name in
-                 ((hours, "hour"), (minutes, "minute")) if n]
-        return f"{' and '.join(parts)}{', until the next day' if night else ''}."
+        return _from_to(found)
     if (found := _AWAY.match(asked)) and bool(found["in"]) != bool(found["way"]):
         number = {"a": 1.0, "an": 1.0, "half an": 0.5}.get(found["number"].casefold())
         number = float(found["number"]) if number is None else number
@@ -789,6 +1279,17 @@ def _clock(asked: str, now: datetime) -> str | None:
     return None
 
 
+def _from_to(found: re.Match[str]) -> str | None:
+    first, last = _minutes(found, 1), _minutes(found, 2)
+    if first is None or last is None:
+        return None
+    night = last <= first
+    hours, minutes = divmod(last - first + (1440 if night else 0), 60)
+    parts = [f"{n} {name}{'' if n == 1 else 's'}" for n, name in
+             ((hours, "hour"), (minutes, "minute")) if n]
+    return f"{' and '.join(parts)}{', until the next day' if night else ''}."
+
+
 def _minutes(found: re.Match[str], n: int) -> int | None:
     """Since midnight. "9 to 5" may be either half of the day."""
 
@@ -798,7 +1299,8 @@ def _minutes(found: re.Match[str], n: int) -> int | None:
         return None
     if half:
         return (hour % 12 + (12 if half == "pm" else 0)) * 60 + minute
-    sure = found[f"m{n}"] and (hour > 12 or len(found[f"h{n}"]) == 2)
+    whole_day = any(int(found[f"h{each}"]) > 12 for each in (1, 2))  # "9:40 to 14:05"
+    sure = found[f"m{n}"] and (whole_day or len(found[f"h{n}"]) == 2)
     return hour * 60 + minute if sure else None
 
 

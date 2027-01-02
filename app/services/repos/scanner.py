@@ -73,6 +73,8 @@ class ScanResult:
     #: Files too large for the list, and whether it ended before the folder did.
     large_files: int = 0
     more: bool = False
+    #: Folders that this user may not open.
+    unread_dirs: int = 0
 
 
 #: How many names are looked at for a list that need not be whole. A home folder has millions.
@@ -92,12 +94,26 @@ def scan_repo(
     files: list[ScannedFile] = []
     total_bytes = ignored_files = ignored_dirs = unsupported_files = large_files = looked_at = 0
 
+    unread: list[str] = []
+
     def found(more: bool = False) -> ScanResult:
         return ScanResult(
-            files, total_bytes, ignored_files, ignored_dirs, unsupported_files, large_files, more
+            files, total_bytes, ignored_files, ignored_dirs, unsupported_files, large_files, more,
+            len(unread),
         )
 
-    for current, directories, filenames in os.walk(root, followlinks=False):
+    def not_opened(problem: OSError) -> None:
+        name = os.path.relpath(problem.filename or root, root)
+        if whole:
+            # A copy without it would look complete.
+            what = "This folder" if name == "." else f"The folder {Path(name).as_posix()}"
+            raise ValueError(
+                f"{what} could not be opened, so the copy would not be whole. Check who may open "
+                "it, or let Neo work in the folder itself."
+            ) from problem
+        unread.append(name)
+
+    for current, directories, filenames in os.walk(root, onerror=not_opened, followlinks=False):
         directories.sort()
         filenames.sort()
         looked_at += len(directories) + len(filenames)

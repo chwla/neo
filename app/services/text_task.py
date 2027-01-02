@@ -185,15 +185,34 @@ _A_FAULT = re.compile(
     r"keeps? (?!me\b|my\b|a\b|the\b)\w+ing|"
     r"(?:is|are|got|gets|runs?|has become|became)\s+(?:(?:very|so|really|too|super|extremely|"
     r"always|suddenly|all|a bit)\s+)*(?:slow(?:ly)?|broken|stuck|frozen|dead|laggy|overheating|"
-    r"cracked|blank|locked)|(?:crash|froze|freezes|broke)\w*)\b(?! (?-i:[A-Z]))",
+    r"cracked|blank|locked|(?:drain|disconnect|lagg|leak|overheat|freez|crash)ing)|"
+    r"(?:(?:crash|froze|freezes|broke)\w*|(?:drain|disconnect|lag|leak|overheat)s?))\b"
+    r"(?! (?-i:[A-Z]))",
     re.I,
+)
+
+
+#: "My computer says disk full", and not "my boss says no".
+_IT_SAYS = re.compile(
+    r"^(?:(?:hi|hey|hello|ok|so|neo|and|but|please|help)\b[\s,!.]*)*(?:my|our|the|this)\s+"
+    r"(?:\w+\s+){0,2}?(?:computer|laptop|pc|mac|macbook|phone|iphone|tablet|ipad|printer|tv|"
+    r"television|car|screen|display|browser|app|router|camera|console|washing machine|dishwasher|"
+    r"fridge|oven|windows|android|disk|drive)\s+(?:says?|shows?|is (?:saying|showing)|keeps "
+    r"(?:saying|showing))\s+(?:that\s+)?(?:\w+\s+){0,4}?(?:full|error|errors|failed|no|not|low|"
+    r"empty|unavailable|expired|denied|offline|corrupt\w*)\b", re.I,
+)
+#: "Mera phone hang ho raha hai": the same in Hindi written in English letters.
+_A_FAULT_HINDI = re.compile(
+    r"^(?:mera|meri|mere|hamara|hamari)\s+(?:[\w-]+\s+){1,3}?(?:hang|slow|band|kharab|garam|dheer[ae]|"
+    r"nahin?\s+(?:chal|khul|ho|charge|work|on|start)\w*)\b", re.I,
 )
 
 
 def tells_of_a_fault(query: str) -> bool:
     """Something of theirs does not work: they want it to work, without having to ask."""
 
-    return _A_FAULT.match(query[:300].strip().replace("\u2019", "'")) is not None
+    said = query[:300].strip().replace("\u2019", "'")
+    return any(sign.match(said) for sign in (_A_FAULT, _IT_SAYS, _A_FAULT_HINDI))
 
 
 _FROM_MEMORY = re.compile(
@@ -218,6 +237,23 @@ def another_version(message: str) -> bool:
 
     said = " ".join(message.split())
     return 0 < len(said) <= 120 and _ANOTHER.match(said) is not None
+
+
+_ONE_MORE = re.compile(
+    r"^(?:(?:and|ok(?:ay)?|haha+|lol|thanks|nice|good|great|cool|yes|please|now|can you|"
+    r"could you)\b[\s,.!]*)*(?:(?:tell|give|show|write)(?: me)? )?(?:(?:just )?(?:one|a few|some|"
+    r"two|three) more|another(?: one| (?:joke|riddle|example|idea|fact|story|poem|quote|tip|"
+    r"name|version|"
+    r"question|suggestion))?|(?:the )?next one|more of (?:these|those|them)|more (?:jokes|riddles|"
+    r"examples|ideas|facts|stories|poems|quotes|tips|names|questions|suggestions))"
+    r"(?: please| pls)?[\s.!?]*$", re.I,
+)
+
+
+def one_more(message: str) -> bool:
+    """"Another one", after a joke: more of what the last answer was."""
+
+    return _ONE_MORE.match(" ".join(message.split())[:120]) is not None
 
 
 def split(message: str) -> TextTask | None:

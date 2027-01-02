@@ -142,6 +142,7 @@ def stream_events(session_id: str, after: int = Query(default=0, ge=0)):
                     yield json.dumps({"type": "idle", "seq": cursor}) + "\n"
                     return
                 shutdown.wait(POLL_INTERVAL)
+                yield shutdown.NOTHING_YET
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 

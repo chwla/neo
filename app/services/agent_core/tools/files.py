@@ -32,7 +32,12 @@ from app.services.memory.credentials import PLACEHOLDER
 from app.services.memory.outbound import OMITTED
 
 MAX_READ_BYTES = 200_000
+#: So much of one line at a time: an answer of a tool is cut in its middle above 16,000 letters.
+MAX_PART_BYTES = 15_000
 MAX_UTF16_BYTES = 50_000_000
+#: So much of one file is searched, and so much of one line is looked at in one piece.
+MAX_SEARCHED_BYTES = 500_000_000
+MAX_LINE_BYTES = 1_000_000
 MAX_MATCHES = 100
 MAX_ENTRIES = 400
 #: Text is what the agent can reason about; a binary blob would only burn
@@ -104,32 +109,67 @@ def read_file(arguments: dict, context: ToolContext):
     if _is_binary(path):
         raise WorkspaceError("That file is binary and cannot be read as text.")
     offset = max(int(arguments.get("offset") or 0), 0)
+    part = max(int(arguments.get("part") or 0), 0)
     # Read no more than is shown: loading a multi-gigabyte file whole to show its
     # first 200 KB is how one tool call could exhaust the server's memory.
     with _opened(path) as handle:
+        if part:
+            return _part_of_a_line(handle, offset, part)
         raw = handle.read(MAX_READ_BYTES + 1)
         skipped = 0
         if offset and len(raw) > MAX_READ_BYTES:
             skipped = _go_to_line(handle, offset)
             raw = handle.read(MAX_READ_BYTES + 1)
+        if len(raw) > MAX_READ_BYTES and b"\n" not in raw[:MAX_READ_BYTES]:
+            return _part_of_a_line(handle, offset, 0)
     truncated = len(raw) > MAX_READ_BYTES
     if truncated:
         raw = raw[:MAX_READ_BYTES]
-        # After a line, or at least not in the middle of a letter.
-        whole = raw.rfind(b"\n") + 1
-        raw = raw[:whole] if whole else raw.decode("utf-8", errors="ignore").encode("utf-8")
+        raw = raw[: raw.rfind(b"\n") + 1]
     text = textio.decode(raw)
     lines = text.split("\n") if text else []
     if len(lines) > 1 and (truncated or not lines[-1]):
         lines.pop()  # nothing, or half a line, which comes whole with what follows
     limit = int(arguments.get("limit") or len(lines))
     window = lines[offset - skipped : offset - skipped + limit]
+    if window and len(window[0].encode()) > MAX_PART_BYTES:
+        with _opened(path) as handle:
+            return _part_of_a_line(handle, offset, 0)
     numbered = "\n".join(f"{offset + index + 1}\t{line}" for index, line in enumerate(window))
     if not numbered:
         return f"(the file ends before line {offset + 1})" if offset else "(empty file)"
     after = offset + len(window)
     more = truncated or len(lines) > offset - skipped + len(window)
     return f"{numbered}\n... (the file goes on; offset {after} continues)" if more else numbered
+
+
+def _part_of_a_line(handle, offset: int, part: int) -> str:
+    """One line that is longer than what is shown at once, such as a minified script, in parts."""
+
+    _go_to_line(handle, offset)
+    for _ in range(part):
+        before = handle.read(MAX_PART_BYTES)
+        if len(before) < MAX_PART_BYTES or b"\n" in before:
+            return f"(line {offset + 1} has no part {part})"
+    raw = handle.read(MAX_PART_BYTES)
+    # A letter of several bytes belongs to the part it begins in.
+    while raw and part and raw[0] & 0xC0 == 0x80:
+        raw = raw[1:]
+    line, ends, then = raw.partition(b"\n")
+    after = b"" if ends else handle.read(4)
+    for byte in after:
+        if byte & 0xC0 != 0x80:
+            break
+        line += bytes([byte])
+    shown = f"{offset + 1}\t{textio.decode(line)}"
+    if after:
+        return (
+            f"{shown}\n... (line {offset + 1} goes on; offset {offset} with part {part + 1} "
+            "continues)"
+        )
+    if ends and (then or handle.read(1)):
+        return f"{shown}\n... (the file goes on; offset {offset + 1} continues)"
+    return shown
 
 
 def _go_to_line(handle, offset: int) -> int:
@@ -203,6 +243,12 @@ def grep(arguments: dict, context: ToolContext):
 
     results: list[str] = []
     fits, skipped = _fits(include), set()
+    unread: list[str] = []
+
+    def not_whole() -> str:
+        named = ", ".join(unread[:5]) + (f" and {len(unread) - 5} more" if unread[5:] else "")
+        return f"\n(not searched to the end: {named})" if unread else ""
+
     for path in _iter_files(root, include, skipped):
         relative = path.relative_to(root).as_posix()
         if include and not fits(relative):
@@ -210,14 +256,42 @@ def grep(arguments: dict, context: ToolContext):
         if _is_binary(path):
             continue
         try:
-            for number, line in enumerate(textio.read_text(path).splitlines(), start=1):
-                if expression.search(line):
-                    results.append(f"{relative}:{number}: {line.strip()[:200]}")
-                    if len(results) >= MAX_MATCHES:
-                        return "\n".join(results) + f"\n... (stopped at {MAX_MATCHES} matches)"
-        except OSError:
-            continue
-    return ("\n".join(results) or "(no matches)") + _left_out(skipped)
+            with _opened(path) as handle:
+                for number, line in _lines(handle):
+                    if line is None:
+                        unread.append(relative)
+                    elif (hit := expression.search(line)) is not None:
+                        results.append(f"{relative}:{number}: {_around(line, hit)}")
+                        if len(results) >= MAX_MATCHES:
+                            return (
+                                "\n".join(results) + f"\n... (stopped at {MAX_MATCHES} matches)"
+                                + not_whole()
+                            )
+        except (OSError, WorkspaceError):
+            unread.append(relative)
+    return ("\n".join(results) or "(no matches)") + not_whole() + _left_out(skipped)
+
+
+def _lines(handle):
+    """The lines of a file with their numbers, and never more than one piece of them in memory.
+    ``None`` instead of a line where the file is too large to go on."""
+
+    number, read = 1, 0
+    while raw := handle.readline(MAX_LINE_BYTES):
+        read += len(raw)
+        if read > MAX_SEARCHED_BYTES:
+            yield number, None
+            return
+        yield number, textio.decode(raw).rstrip("\n")
+        number += raw.endswith(b"\n")
+
+
+def _around(line: str, hit: re.Match) -> str:
+    """The line, or the part of a long one where it was found."""
+
+    if len(line) <= 200 or hit.end() <= 200:
+        return line.strip()[:200]
+    return f"...{line[max(hit.start() - 80, 0) : hit.start() + 120].strip()}"
 
 
 def create_directory(arguments: dict, context: ToolContext):
@@ -434,6 +508,9 @@ TOOLS = [
                 "path": {"type": "string", "description": "Path relative to the repository root."},
                 "offset": {"type": "integer", "description": "First line to return (0-based)."},
                 "limit": {"type": "integer", "description": "How many lines to return."},
+                "part": {
+                    "type": "integer", "description": "Of one very long line: which part of it.",
+                },
             },
             "required": ["path"],
         },

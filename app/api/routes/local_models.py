@@ -11,7 +11,7 @@ unauthenticated one would report it to anybody who asked.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -30,6 +30,15 @@ def _service() -> LocalModelsService:
 
 class InstallRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=240)
+
+
+class CancelRequest(InstallRequest):
+    #: The one on the screen. A page from before an update knows only its model.
+    attempt: str | None = Field(default=None, max_length=64)
+
+
+class FollowRequest(BaseModel):
+    attempt: str = Field(min_length=1, max_length=64)
 
 
 @router.get("/goals")
@@ -101,11 +110,21 @@ def install(request: InstallRequest) -> StreamingResponse:
     except installer.AlreadyInstalling as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    def events() -> Iterator[bytes]:
-        for event in under_way.watch():
-            yield (json.dumps(event) + "\n").encode()
+    return _told(under_way.watch(), under_way.attempt)
 
-    return StreamingResponse(events(), media_type="application/x-ndjson")
+
+def _told(events: Iterable[dict], attempt: str) -> StreamingResponse:
+    lines = ((json.dumps({**event, "attempt": attempt}) + "\n").encode() for event in events)
+    return StreamingResponse(lines, media_type="application/x-ndjson")
+
+
+@router.post("/install/follow")
+def follow_install(request: FollowRequest) -> StreamingResponse:
+    """What becomes of one attempt. Starts nothing: it may have been cancelled meanwhile."""
+
+    known = installer.attempt(request.attempt)
+    over = {"type": "cancelled", "message": "This download is over."}
+    return _told(known.watch() if known is not None else [over], request.attempt)
 
 
 @router.get("/install")
@@ -117,11 +136,15 @@ def install_under_way() -> dict:
         return {"model_id": None}
     if not known.running:
         known.told = True
-    return {"model_id": known.model_id, "running": known.running, "event": known.now()}
+    return {
+        "model_id": known.model_id, "attempt": known.attempt, "running": known.running,
+        "event": known.now(),
+    }
 
 
 @router.post("/install/cancel")
-def cancel_install(request: InstallRequest) -> dict:
-    """Stop an in-progress download: closing the page does not."""
+def cancel_install(request: CancelRequest) -> dict:
+    """Stop an in-progress download: closing the page does not. ``false`` where there is none,
+    or where the model is here and being set up already."""
 
-    return {"cancelled": installer.cancel(request.model_id)}
+    return {"cancelled": installer.cancel(request.model_id, request.attempt)}

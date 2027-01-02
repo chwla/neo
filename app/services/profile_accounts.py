@@ -1027,8 +1027,11 @@ def _mark_profile_deleted(profile_id: str, *, guest: bool = False) -> None:
 
 
 def _unmark_profile_deleted(profile_id: str, *, guest: bool = False) -> None:
+    from app.services.local_models import installer
+
     with _deleted_storage_lock:
         _deleted_storage_keys.discard(_storage_key(profile_id, guest=guest))
+    installer.not_gone(_database_url(_profile_directory(profile_id, guest=guest)))
 
 
 def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:

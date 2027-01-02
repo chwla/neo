@@ -125,6 +125,7 @@ def answer(asked: str) -> str | None:
     """``asked`` has single spaces and no question mark at its end."""
 
     asked = re.sub(r"[\s,]+(?:please|pls|for me)$", "", asked, flags=re.I)
+    asked = re.sub(r"^(?:and|what about|how about)\s+(?=\d)", "", asked, flags=re.I)
     for sign, part in {"\u00bd": "1/2", "\u00bc": "1/4", "\u00be": "3/4"}.items():
         asked = re.sub(rf" ?{sign}", f" {part}", asked).strip()
     return _degrees(asked) or _measure(asked)

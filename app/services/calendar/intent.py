@@ -831,6 +831,26 @@ _SOCIAL_PLEASANTRIES = frozenset(
 )
 
 
+_THANKS = re.compile(
+    r"(?:(?:ok(?:ay)?|great|perfect|awesome|cool|nice|good|got it|alright|no|super|lovely|wow|and|"
+    r"that(?:'s| is| was) (?:all|it|everything|great|perfect|helpful|very helpful|enough)|"
+    r"(?:many |a lot of )?thanks(?: a lot| so much| again| very much| neo)?|"
+    r"thank you(?: so much| very much| again| neo)?|thx|ty|cheers|bye(?: bye)?|goodbye|"
+    r"good ?night|see you(?: later| soon| tomorrow)?|take care|for now|for today|for (?:your|the) "
+    r"help|neo)[\s,.!;:]*)+", re.I,
+)
+_SAYS_THANKS = re.compile(
+    r"\b(?:thank|thanks|thx|ty|cheers|bye|goodbye|good ?night|see you)\b", re.I
+)
+
+
+def says_thanks(prompt: str) -> bool:
+    """"Thanks, that's all": a small model answered it with the name of the person."""
+
+    said = " ".join((prompt or "").replace("\u2019", "'").split())
+    return len(said) <= 100 and bool(_THANKS.fullmatch(said) and _SAYS_THANKS.search(said))
+
+
 def is_social_pleasantry(prompt: str) -> bool:
     """A greeting or courtesy with nothing else in it.
 
@@ -845,7 +865,7 @@ def is_social_pleasantry(prompt: str) -> bool:
     a local model, paid on the message most likely to be someone's first.
     """
     cleaned = " ".join((prompt or "").lower().split()).strip(" .!?,;:-")
-    return bool(cleaned) and cleaned in _SOCIAL_PLEASANTRIES
+    return bool(cleaned) and (cleaned in _SOCIAL_PLEASANTRIES or says_thanks(cleaned))
 
 
 def looks_like_a_declarative_calendar_statement(prompt: str) -> bool:

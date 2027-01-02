@@ -187,6 +187,8 @@ def walk_contained(
             with os.scandir(current) as iterator:
                 entries = sorted(iterator, key=lambda entry: entry.name)
         except OSError:
+            if skipped is not None and current != str(root):
+                skipped.add(f"{os.path.relpath(current, root)} (cannot be opened)")
             continue
         directories = []
         for entry in entries:
