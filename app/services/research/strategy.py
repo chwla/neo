@@ -28,7 +28,14 @@ from app.services.research.llm_json import (
     call_json,
 )
 from app.services.research.policy import ResearchPolicy
-from app.services.research.textutil import jaccard, normalize_ws, token_set, tokens
+from app.services.research.textutil import (
+    as_typed,
+    jaccard,
+    normalize_ws,
+    stem_set,
+    token_set,
+    tokens,
+)
 from app.services.research.types import (
     Action,
     AuthorityKind,
@@ -489,6 +496,35 @@ def _without_guessed_year(query: str, action: Action, plan: ResearchPlan, today:
     return normalize_ws(kept)
 
 
+#: So many words make a question that search engines answer as it stands.
+_A_QUESTION = range(3, 15)
+
+
+def _asked_as_typed(
+    actions: list[Action], plan: ResearchPlan, tried: dict[str, list[str]]
+) -> Action | None:
+    """The one search of a run that is made in the person's own words: its first, where the
+    question is short and is what that search is about.
+
+    Seen live: "Is a heat pump worth it in an old house?" was searched for as "heat pump old
+    house", which found a television series and a film. As it was typed it found the answer.
+    """
+    wanted = stem_set(plan.query)
+    if "\n" in plan.query.strip() or len(plan.query.split()) not in _A_QUESTION:
+        return None
+    for action in actions:
+        target = plan.target(action.target_id)
+        if (
+            action.step == 1
+            and action.intent == Intent.DIRECT_ANSWER
+            and not tried.get(action.target_id)
+            and target is not None
+            and jaccard(wanted, stem_set(target.text)) >= 0.5
+        ):
+            return action
+    return None
+
+
 def write_queries(
     actions: list[Action],
     plan: ResearchPlan,
@@ -544,6 +580,8 @@ def write_queries(
             query = normalize_ws(item.query)[:160]
             if item.action_id and token_set(query):
                 written.setdefault(item.action_id, query)
+    if (first := _asked_as_typed(actions, plan, tried)) is not None:
+        written[first.id] = as_typed(plan.query)
     chosen: list[str] = []
     for action in actions:
         if action.intent == Intent.FOLLOW_LEAD and _lead_href(action, by_lead):

@@ -29,13 +29,33 @@ SUPPORTED_EXTENSIONS = {
     "sql",
     "sh",
     "ps1",
+    *(
+        "csv tsv log jsonl ndjson xml ini cfg conf properties rst adoc org tex bib text markdown "
+        "mdx srt vtt ics vcf eml diff patch "
+        "htm xhtml scss sass less vue svelte astro graphql gql proto "
+        "mjs cjs mts cts pyi ipynb rb php swift kt kts scala groovy gradle cs fs vb csproj sln "
+        "m mm cc cxx hh hxx ino dart lua r jl pl pm ex exs erl hs clj ml nim zig asm s tf hcl "
+        "bat cmd psm1 bash zsh fish cmake mk"
+    ).split(),
+}
+
+#: Text by their name alone.
+TEXT_NAMES = {
+    "makefile", "dockerfile", "license", "licence", "readme", "changelog", "authors", "notice",
+    "gemfile", "rakefile", "procfile", "jenkinsfile", "vagrantfile",
+}
+
+#: Keys and certificates are text too, but not for an AI to read.
+NEVER_READ = {
+    "pem", "key", "ppk", "p8", "p12", "pfx", "crt", "cer", "der", "csr", "jks", "keystore",
+    "kdbx", "gpg", "pgp", "asc", "ovpn", "mobileprovision",
 }
 
 #: Images are previewable, but not as *text*. They are deliberately kept out of
 #: SUPPORTED_EXTENSIONS: that set gates extract_text, and a JPEG rarely carries a
 #: null byte in its first 8 KB, so admitting it there would sail past the binary
 #: probe and latin-1 decode the pixels into 500 KB of mojibake.
-IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff"}
+IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "avif"}
 
 
 def sanitize_filename(value: str) -> str:
@@ -73,7 +93,12 @@ def extension_for(filename: str) -> str | None:
 
 
 def is_preview_supported(filename: str) -> bool:
-    return extension_for(filename) in SUPPORTED_EXTENSIONS
+    """Whether the name says that it is text. An upload is looked into too (``extract_text``)."""
+
+    extension = extension_for(filename)
+    return extension in SUPPORTED_EXTENSIONS or (
+        extension is None and Path(filename).name.lower() in TEXT_NAMES
+    )
 
 
 def is_image(filename: str) -> bool:

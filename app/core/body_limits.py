@@ -25,6 +25,8 @@ MIB = 1024 * 1024
 _ENVELOPE = MIB
 DEFAULT_LIMIT = 8 * MIB
 BUNDLE_LIMIT = 50 * MIB + _ENVELOPE
+#: What ChatGPT hands over holds every picture as well, not only the words.
+OLD_CHATS_LIMIT = 4096 * MIB
 #: 16 kHz, mono, 16-bit: the voice route's documented format.
 _VOICE_BYTES_PER_SECOND = 16_000 * 2
 
@@ -43,6 +45,8 @@ def limit_for(path: str) -> int:
         return settings.gallery_image_max_bytes + _ENVELOPE
     if path == "/api/voice/transcribe":
         return (settings.voice_max_seconds + 1) * _VOICE_BYTES_PER_SECOND + 64 * 1024
+    if path == "/api/old-chats":
+        return OLD_CHATS_LIMIT
     if path in {"/api/bundles/import", "/api/bundles/import/validate"}:
         return BUNDLE_LIMIT
     return DEFAULT_LIMIT

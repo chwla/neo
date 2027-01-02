@@ -13,6 +13,7 @@ from dateutil.rrule import DAILY, MONTHLY, WEEKLY, rrule
 from pydantic import BaseModel, ValidationError
 
 import app.services.calendar.store as store
+from app.services.calendar import reminding
 from app.services.calendar.intent import (
     CalendarDraftDecision,
     CalendarIntentClassifier,
@@ -511,7 +512,37 @@ class CalendarService:
                             fire_at=fire_at.isoformat(),
                         )
                     )
+        if due:
+            from app.services import chat_events
+
+            chat_events.tell("reminder.due", {})  # the open pages look at once
         return due
+
+    def seconds_to_next(self, most: float, now: datetime | None = None) -> float:
+        """How long until the next reminder is due; ``most`` when none is before that."""
+
+        now = now or datetime.now(UTC)
+        soonest = most
+        for row in store.list_all_active_events():
+            event = _event_row_to_model(row)
+            for offset in event.reminder_minutes_before or []:
+                early = now + timedelta(minutes=offset)
+                for one in _expand_occurrences(event, early, early + timedelta(seconds=most)):
+                    begins = _parse_dt(one.occurrence_start, label="occurrence_start")
+                    if (left := (begins - early).total_seconds()) > 0:
+                        soonest = min(soonest, left)
+        return soonest
+
+    def timer_runs(self, now: datetime | None = None) -> bool:
+        """Whether a timer or an alarm is to ring within a few hours, or is ringing."""
+
+        now = now or datetime.now(UTC)
+        since, until = now - timedelta(minutes=3), now + timedelta(hours=3)
+        return any(
+            _expand_occurrences(event, since, until)
+            for event in map(_event_row_to_model, store.list_all_active_events())
+            if event.reminder_minutes_before and reminding.insists(event.title)
+        )
 
     def pending_reminders(self) -> list[PendingReminder]:
         return [
@@ -521,12 +552,26 @@ class CalendarService:
                 event_title=row["event_title"],
                 occurrence_start=row["occurrence_start"],
                 fire_at=row["delivered_at"],
+                insists=reminding.insists(row["event_title"]),
             )
             for row in store.list_pending_reminder_deliveries()
         ]
 
     def acknowledge_reminder(self, delivery_id: str) -> bool:
-        return store.acknowledge_reminder_delivery(delivery_id)
+        row = next(
+            (r for r in store.list_pending_reminder_deliveries() if r["id"] == delivery_id), None
+        )
+        put_away = store.acknowledge_reminder_delivery(delivery_id)
+        if put_away:
+            # A timer that has rung is over, and no date anybody looks up later.
+            if row and reminding.is_timer(row["event_title"]):
+                event = self.get_event(row["event_id"])
+                if event is not None and event.recurrence is None:
+                    self.delete_event(event.id)
+            from app.services import chat_events
+
+            chat_events.tell("reminder.due", {})  # another page stops ringing too
+        return put_away
 
     def verify_mutation(
         self,
@@ -747,7 +792,10 @@ def describe_calendar_draft(
         draft.get("start_at"), draft.get("end_at"), all_day=bool(draft.get("all_day"))
     )
     verb = {"create": "add", "update": "update", "delete": "remove"}.get(action, "update")
-    return f"I can {verb} **{title}**{f' on {when}' if when else ''}."
+    told = reminding.described(draft) if action == "create" else ""
+    again = reminding.again(draft.get("recurrence")) if action == "create" else ""
+    begins = f", {again}, beginning {when}" if again and when else f" on {when}" if when else ""
+    return f"I can {verb} **{title}**{begins}{told}."
 
 
 @dataclass(frozen=True)
@@ -835,6 +883,7 @@ def execute_calendar_proposal(
     model never supplies or edits the payload that gets written.
     """
     event: CalendarEvent | None = None
+    too_late: str | None = None
     try:
         existing = calendar.get_event(pending.event_id) if pending.event_id else None
         if pending.action != "create" and existing is not None and existing.recurrence is not None:
@@ -859,6 +908,7 @@ def execute_calendar_proposal(
             payload: CalendarEventCreate | CalendarEventUpdate = CalendarEventCreate.model_validate(
                 pending.draft or {}
             ).model_copy(update={"created_via": made_by})
+            payload, too_late = _still_to_come(payload)
             duplicate = calendar.find_duplicate_event(payload)
             if duplicate is not None:
                 return CalendarProposalExecution(
@@ -907,7 +957,8 @@ def execute_calendar_proposal(
         return CalendarProposalExecution(
             status="failed",
             note=(
-                "I couldn't make that change -- the details didn't validate. Nothing was written."
+                "I couldn't make that change, because the details didn't validate. Nothing was "
+                "written."
             ),
         )
 
@@ -925,7 +976,25 @@ def execute_calendar_proposal(
         status="approved",
         event_id=verification.event_id or pending.event_id,
         event=event,
+        note=too_late,
     )
+
+
+def _still_to_come(payload: CalendarEventCreate) -> tuple[CalendarEventCreate, str | None]:
+    """A timer that ran out before its card was approved starts at the click, and of a reminder
+    whose time has passed it is said that it will not ring."""
+
+    if not payload.reminder_minutes_before or payload.all_day or payload.recurrence is not None:
+        return payload, None
+    begins, now = _parse_dt(payload.start_at, label="start_at"), datetime.now(UTC)
+    if begins > now:
+        return payload, None
+    zone = resolve_timezone(payload.timezone, None, "UTC")
+    if again := reminding.started_again(payload.title, now.astimezone(begins.tzinfo or zone)):
+        return payload.model_copy(update={"start_at": again}), (
+            "Its time was already up, so it started when you approved it."
+        )
+    return payload, "That time has already passed, so this will not remind you."
 
 
 class CalendarContextService:
@@ -1025,6 +1094,60 @@ class CalendarContextService:
             lines.append(f"...and {len(occurrences) - 20} more.")
         return "\n".join(lines)
 
+    def _about_set_ones(
+        self, wish: str, kind: str, which: str, now: datetime
+    ) -> tuple[str, dict[str, Any]] | None:
+        """"What reminders do I have?", "how long does my timer run?", "stop the timer"."""
+
+        told = {"response_kind": "calendar_read"}
+        if wish == "stop" and kind != "reminder":
+            ringing = [
+                one.delivery_id for one in self.calendar.pending_reminders()
+                if one.insists and reminding.is_a(kind, one.event_title)
+            ]  # fmt: skip
+            if ringing:
+                for delivery in ringing:
+                    self.calendar.acknowledge_reminder(delivery)
+                return "Stopped.", told
+        coming: dict[str, CalendarEventOccurrence] = {}
+        for one in self.calendar.list_events(
+            now.isoformat(), (now + timedelta(days=366)).isoformat()
+        ):
+            begins = _parse_dt(one.occurrence_start, label="start_at")
+            if begins > now and one.reminder_minutes_before and reminding.is_a(kind, one.title):
+                coming.setdefault(one.id, one)
+        named = {k: o for k, o in coming.items() if which.casefold() in o.title.casefold()}
+        unknown = bool(which and not named)  # all of them are shown, and the person chooses
+        coming = named or coming
+        if not coming:
+            nothing = {"timer": "No timer is running.", "alarm": "No alarm is set."}.get(
+                kind, "No reminder is set."
+            )
+            return nothing, told
+        if wish == "stop" and len(coming) == 1 and not unknown:
+            return self._build_response_for_decision(
+                CalendarDraftDecision(action="delete", event_id=next(iter(coming))), now
+            )
+        lines = []
+        for one in list(coming.values())[:20]:
+            begins = _parse_dt(one.occurrence_start, label="start_at").astimezone(now.tzinfo)
+            when = (
+                f"{reminding.left(begins - now)} left, rings at {begins:%H:%M}"
+                if reminding.is_timer(one.title)
+                else format_event_when(begins.isoformat(), all_day=one.all_day)
+            )
+            rule = one.recurrence.model_dump() if one.recurrence else None
+            again = f", {words}" if (words := reminding.again(rule)) else ""
+            lines.append(f"- **{one.title}**: {when}{again}")
+        if len(coming) > 20:
+            lines.append(f"\n...and {len(coming) - 20} more.")
+        listed = "\n".join(lines)
+        if wish == "stop":
+            return self._ask("delete", f"Which one should go?\n\n{listed}")
+        name = {"timer": "timer", "alarm": "alarm"}.get(kind, "reminder")
+        head = f"You have one {name}:" if len(coming) == 1 else f"Your {name}s:"
+        return f"{head}\n\n{listed}", told
+
     def handle_prompt(
         self,
         prompt: str,
@@ -1041,6 +1164,19 @@ class CalendarContextService:
             return None
         zone = resolve_timezone(timezone, None, "UTC")
         now = datetime.now(zone)
+        plain = reminding.timer(prompt, now) or reminding.simple(prompt, now)
+        if plain is not None:
+            made = self._build_response_for_decision(
+                CalendarDraftDecision(is_calendar_action=True, action="create", draft=plain), now
+            )
+            if made is not None and (known := reminding.relied_on(prompt)):
+                return f"{made[0]}\n\n{known}", made[1]
+            return made
+        if (question := reminding.missing(prompt, now)) is not None:
+            return self._ask("create", question)
+        if (about := reminding.about_set_ones(prompt)) is not None:
+            return self._about_set_ones(*about, now)
+        asked, prompt = prompt, reminding.with_clock_times(prompt, now)
         candidates, ids = self._shown_to_the_model(now)
         decision = self.classifier.classify(
             prompt,
@@ -1077,8 +1213,15 @@ class CalendarContextService:
             # the missing precision, which is a failed mutation.
             if unresolved:
                 self._fail_closed()
-            return None
-        decision = decision.model_copy(update={"event_id": ids.get(decision.event_id or "")})
+            return self._when(asked) if not unresolved else None
+        if decision.action == "read" and (question := self._when(asked)) is not None:
+            return question
+        draft = decision.draft
+        if decision.action == "create" and draft:
+            draft = reminding.reminded(draft, asked, now)
+        decision = decision.model_copy(
+            update={"event_id": ids.get(decision.event_id or ""), "draft": draft}
+        )
         result = self._build_response_for_decision(decision, now)
         if result is None:
             return None
@@ -1095,6 +1238,17 @@ class CalendarContextService:
                 },
             }
         return reply, metadata
+
+    def _when(self, prompt: str) -> tuple[str, dict[str, Any]] | None:
+        """The question for somebody who is to be reminded, where the model found no time."""
+
+        if not reminding.told_to_remind(prompt):
+            return None
+        return self._ask(
+            "create",
+            "When should I remind you, and of what? "
+            "For example: remind me tomorrow at 9 to call the bank",
+        )
 
     def names_an_event(self, prompt: str) -> bool:
         """Whether a message holds the whole title of an event around these weeks."""

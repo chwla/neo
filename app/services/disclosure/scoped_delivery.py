@@ -7,12 +7,12 @@ import json
 import sqlite3
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from app.core.config import active_profile_storage_dir
-from app.services.agent_core import delivery, store
-from app.services.agent_core.workspace import repo_root
+from app.services.agent_core import copies, delivery, store
+from app.services.agent_core.workspace import is_live, repo_root
 from app.services.disclosure import approvals
 from app.services.disclosure.artifacts import ArtifactLabels
 from app.services.disclosure.scoped_copy import manifest_digest
@@ -39,10 +39,16 @@ def _context(profile_id: str, session_id: str) -> tuple[dict, Path, Path, Path, 
     if meta.get("scoped_workspace") != str(expected_copy) or not meta.get("source_manifest_hash"):
         raise ScopedDeliveryError("scoped_run_required")
     source = repo_root(session["repo_id"])
-    repo = repos_store.get_repo(session["repo_id"])
+    repo = repos_store.get_repo(session["repo_id"], include_copy=True)
     if repo is None or repo.get("deleted"):
         raise ScopedDeliveryError("repository_unavailable")
-    target = validate_repo_root(repo["original_path"])
+    if repo["access"] == repos_store.COPY:
+        owned = copies.of_repo(session["repo_id"])
+        if not owned or owned["chat_id"] != session["chat_id"]:
+            raise ScopedDeliveryError("This copy belongs to another chat.")
+        target = source
+    else:
+        target = validate_repo_root(repo["original_path"])
     if overlaps_protected(target, profile_id=profile_id):
         raise ScopedDeliveryError("destination_overlaps_protected_storage")
     if not target.is_dir() or not expected_copy.is_dir():
@@ -137,13 +143,26 @@ def preview(profile_id: str, session_id: str) -> dict:
              "preview", time.time() + LIFETIME_SECONDS),
         )
     return {
-        "id": review_id, "patch": patch,
+        "id": review_id, "patch": patch, "into_copy": bool(copies.of_repo(plan.repo_id)),
         "files": [change.relative_path for change in plan.changes],
         "expires_at": time.time() + LIFETIME_SECONDS,
     }
 
 
 def approve_and_apply(profile_id: str, session_id: str, review_id: str) -> dict:
+    session = store.get_session(session_id) or {}
+    owned = copies.of_repo(session.get("repo_id"))
+    if owned:
+        hold = copies._holding(owned["id"], "", "review")
+    elif is_live(session.get("repo_id")):
+        hold = copies.folder_held(session["repo_id"])
+    else:
+        hold = nullcontext()
+    with hold:
+        return _apply(profile_id, session_id, review_id)
+
+
+def _apply(profile_id: str, session_id: str, review_id: str) -> dict:
     plan, binding = _plan(profile_id, session_id)
     if not plan.changes:
         raise ScopedDeliveryError("no_changes_to_deliver")
@@ -192,6 +211,11 @@ def approve_and_apply(profile_id: str, session_id: str, review_id: str) -> dict:
             written.append(relative)
         except (OSError, ValueError) as exc:
             skipped.append({"path": relative, "reason": str(exc)})
+    if not skipped:
+        session = store.get_session(session_id)
+        meta = session["external_meta"]
+        meta[session["executor"]]["reviewed"] = binding["copy"]
+        store.update_session(session_id, {"external_meta": meta})
     return {
         "summary": delivery.summarize(plan), "written": written,
         "skipped": skipped, "blocked": [],

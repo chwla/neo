@@ -1158,7 +1158,8 @@ class WhatIsTrueNow(unittest.TestCase):
 
         plan = plan_for(f.EIFFEL)
         plan.targets[0].profile.recency.kind = "current"
-        action = Action.model_validate({"id": "a1", "target_id": plan.targets[0].id, "step": 1,
+        # The first search is made in the person's own words; the later ones are written.
+        action = Action.model_validate({"id": "a1", "target_id": plan.targets[0].id, "step": 2,
                                         "intent": "direct_answer", "need": "insufficient"})
         wrote = strategy._QueryOutput.model_validate(
             {"queries": [{"action_id": "a1", "query": "Eiffel Tower ticket price 2024"}]})

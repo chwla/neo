@@ -25,7 +25,7 @@ def permission_message(relative: str, exc: BaseException | None = None, *, targe
         return (
             f"Permission denied writing {relative}. Neo is running in a container, and "
             "the mounted folder belongs to a different user than the container runs "
-            "as -- set NEO_UID and NEO_GID to your own (`id -u` / `id -g`) and restart."
+            "as. Set NEO_UID and NEO_GID to your own (`id -u` / `id -g`) and restart."
         )
     if IS_WINDOWS:
         code = getattr(exc, "winerror", None)

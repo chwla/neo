@@ -19,12 +19,28 @@ export const pageOf = (profile) => { whose = String(profile?.id ?? ""); };
 let tellPage = null;
 export const whenAnotherProfile = (tell) => { tellPage = tell; };
 const checked = (response) => {
-  if (response.headers?.get("x-neo-another-profile")) tellPage?.();
+  if (response.headers?.get("x-neo-another-profile")) tellPage?.("another");
+  // Logged out in another tab, or a session that ended with Neo.
+  else if (whose && response.headers?.get("x-neo-signed-out")) tellPage?.("nobody");
   return response;
 };
 
+const NOT_RUNNING = "Neo is not running. Start it again, then try once more.";
+const OWN_FAULT = "Something went wrong inside Neo. Try again. If it stays like this, quit Neo and start it again.";
+
+// The server names some refusals by a code, which its other clients go by.
+const IN_WORDS = {
+  authenticated_profile_required: "You are logged out.",
+  csrf_required: "This page is out of date. Reload it, then try again.",
+  memory_not_found: "That memory is no longer there.",
+  candidate_not_found: "That suggestion is no longer there.",
+  candidate_revision_conflict: "It was changed in the meantime. Reload the page, then try again.",
+};
+
 function errorDetail(value, fallback) {
-  if (typeof value === "string" && value.trim()) return value;
+  if (typeof value === "string" && value.trim()) {
+    return IN_WORDS[value] ?? (/^[a-z]+(_[a-z]+)+$/.test(value) ? `Neo could not do that (${value}).` : value);
+  }
   if (Array.isArray(value)) {
     const messages = value
       .map((item) => {
@@ -67,11 +83,7 @@ async function request(path, options = {}) {
     // A request its caller cancelled is not an outage: it is passed through as
     // the AbortError it is, so the caller can tell "superseded" from "down".
     if (error?.name === "AbortError") throw error;
-    throw new Error(
-      `Backend API is not reachable. Start FastAPI on http://127.0.0.1:8000. Details: ${
-        error.message || error
-      }`,
-    );
+    throw new Error(NOT_RUNNING, { cause: error });
   }
 
   if (response.status === 204) {
@@ -85,10 +97,8 @@ async function request(path, options = {}) {
 
   if (!response.ok) {
     const detail = typeof body === "object" && body !== null ? body.detail : body;
-    if (response.status === 500 && !detail) {
-      throw new Error("Backend API is not running on http://127.0.0.1:8000.");
-    }
-    const error = new Error(errorDetail(detail, `Request failed with ${response.status}`));
+    const unexplained = response.status === 500 && (!detail || detail === "Internal Server Error");
+    const error = new Error(unexplained ? OWN_FAULT : errorDetail(detail, `Request failed with ${response.status}`));
     // Callers that must tell a conflict from an outage read these; the message
     // above is unchanged for everyone else.
     error.status = response.status;
@@ -110,11 +120,7 @@ async function streamRequest(path, payload, onEvent, signal) {
     }));
   } catch (error) {
     if (error?.name === "AbortError") return;
-    throw new Error(
-      `Backend API is not reachable. Start FastAPI on http://127.0.0.1:8000. Details: ${
-        error.message || error
-      }`,
-    );
+    throw new Error(NOT_RUNNING, { cause: error });
   }
 
   if (!response.ok) {
@@ -147,7 +153,7 @@ async function streamRequest(path, payload, onEvent, signal) {
       }
       const event = JSON.parse(cleaned);
       if (event.type === "error") {
-        throw new Error(event.detail || "Streaming request failed.");
+        throw new Error(event.detail || event.message || "Streaming request failed.");
       }
       onEvent(event);
     }
@@ -163,15 +169,11 @@ async function streamGet(path, onEvent, signal) {
     response = checked(await fetch(`${API_BASE}${path}`, { signal, headers: csrfHeaders("GET") }));
   } catch (error) {
     if (error?.name === "AbortError") return;
-    throw new Error(
-      `Backend API is not reachable. Start FastAPI on http://127.0.0.1:8000. Details: ${
-        error.message || error
-      }`,
-    );
+    throw new Error(NOT_RUNNING, { cause: error });
   }
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(detail || `Request failed with ${response.status}`);
+    throw new Error(inWords(detail) || `Request failed with ${response.status}`);
   }
   if (!response.body) throw new Error("Streaming response is not available in this browser.");
 
@@ -218,16 +220,12 @@ async function streamBinaryRequest(path, body, onEvent, signal) {
     }));
   } catch (error) {
     if (error?.name === "AbortError") return;
-    throw new Error(
-      `Backend API is not reachable. Start FastAPI on http://127.0.0.1:8000. Details: ${
-        error.message || error
-      }`,
-    );
+    throw new Error(NOT_RUNNING, { cause: error });
   }
 
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(errorDetail(detail, `Request failed with ${response.status}`));
+    throw new Error(inWords(detail) || `Request failed with ${response.status}`);
   }
   if (!response.body) {
     throw new Error("Streaming response is not available in this browser.");
@@ -275,6 +273,8 @@ function messageBody(prompt, llmId, clientRequestId, context) {
     memory_incognito: context.memoryIncognito ?? false,
     mode: context.mode || "chat",
     repo_id: context.repoId ?? null,
+    folder_choice: context.folderChoice,
+    chat_copy: context.chatCopy,
     agent_mode: context.agentMode ?? null,
     agent_definition_id: context.agentDefinitionId ?? null,
     executor: context.executor ?? null,
@@ -285,12 +285,25 @@ function messageBody(prompt, llmId, clientRequestId, context) {
   };
 }
 
+/** Something began that no chat on the screen reports: the list of what is running looks again. */
+export const STARTED = "neo:started";
+function begun(answer) {
+  globalThis.dispatchEvent?.(new Event(STARTED));
+  return answer;
+}
+
+function discardQuery(discard) {
+  return discard ? `?discard=${encodeURIComponent(discard)}` : "";
+}
+
 export const api = {
+  running: () => request("/running"),
   accountProfiles: () => request("/account-profiles"),
   currentAccountProfile: () => request("/account-profiles/session/current"),
   createAccountProfile: (payload) => request("/account-profiles", { method: "POST", body: JSON.stringify(payload) }),
   unlockAccountProfile: (id, password) => request(`/account-profiles/${id}/unlock`, { method: "POST", body: JSON.stringify({ password }) }),
-  deleteAccountProfile: (id, password) => request(`/account-profiles/${id}`, { method: "DELETE", body: JSON.stringify({ password }) }),
+  deleteAccountProfile: (id, password, discard) =>
+    request(`/account-profiles/${id}`, { method: "DELETE", body: JSON.stringify({ password, discard }) }),
   createGuestProfile: () => request("/account-profiles/guest", { method: "POST" }),
   endAccountProfileSession: () => request("/account-profiles/session/end", { method: "POST" }),
   updateAccountProfile: (payload) =>
@@ -598,6 +611,7 @@ export const api = {
     method: "POST", body: JSON.stringify({ link_type: linkType, target_id: targetId }),
   }),
   detachFile: (fileId, linkId) => request(`/files/${fileId}/links/${linkId}`, { method: "DELETE" }),
+  answerFileUrl: (chatId, messageId, kind) => `${API_BASE}/chats/${chatId}/messages/${messageId}/file?kind=${kind}`,
   fileDownloadUrl: (fileId) => `${API_BASE}/files/${fileId}/download`,
 
   galleryList: (params = {}) => {
@@ -648,6 +662,9 @@ export const api = {
     const suffix = query.toString() ? `?${query}` : "";
     return streamBinaryRequest(`/voice/transcribe${suffix}`, pcm, onEvent, signal);
   },
+  warmVoice: () => request("/voice/warm", { method: "POST" }),
+  installVoiceEngine: (onEvent) => streamRequest("/voice/engine/install", {}, onEvent),
+  cancelVoiceEngineInstall: () => request("/voice/engine/install/cancel", { method: "POST" }),
   voiceModels: () => request("/voice/models"),
   installVoiceModel: (modelId, onEvent, signal) =>
     streamRequest("/voice/models/install", { model_id: modelId }, onEvent, signal),
@@ -789,6 +806,15 @@ export const api = {
     ),
   // Messages written ahead while a chat is still working (WaitingMessages.jsx). Every one of
   // these answers with the whole list as it is now.
+  /** A question on the side: nothing of it is kept. */
+  askAside: (chatId, question, onEvent, signal) =>
+    streamRequest(`/chats/${chatId}/aside`, question, onEvent, signal),
+  fasterLlm: () => request("/llms/faster"),
+  prompts: () => request("/prompts"),
+  keepPrompt: (prompt) => request("/prompts", { method: "POST", body: JSON.stringify(prompt) }),
+  changePrompt: (id, prompt) => request(`/prompts/${id}`, { method: "PUT", body: JSON.stringify(prompt) }),
+  forgetPrompt: (id) => request(`/prompts/${id}`, { method: "DELETE" }),
+  promptUsed: (id) => request(`/prompts/${id}/used`, { method: "POST" }),
   waitingMessages: (chatId) => request(`/chats/${chatId}/waiting`),
   addWaiting: (chatId, prompt, llmId, key, context = {}) =>
     request(`/chats/${chatId}/waiting`, {
@@ -802,6 +828,17 @@ export const api = {
     request(`/chats/${chatId}/waiting/order`, { method: "POST", body: JSON.stringify({ ids }) }),
   waitingNow: (chatId, id) => request(`/chats/${chatId}/waiting/${id}/now`, { method: "POST" }),
   waitingGo: (chatId) => request(`/chats/${chatId}/waiting/go`, { method: "POST" }),
+  carryOn: (chatId, now, folderChoice, chatCopy) =>
+    request(`/chats/${chatId}/waiting/carry-on`, {
+      method: "POST", body: JSON.stringify({ now, folder_choice: folderChoice, chat_copy: chatCopy }),
+    }).then(begun),
+  copyStatus: (id) => request(`/chats/${id}/copy/status`),
+  copyUndoChoices: (id) => request(`/chats/${id}/copy/undo`),
+  copyChanges: (id) => request(`/chats/${id}/copy/changes`),
+  copyReview: (id) => request(`/chats/${id}/copy/review`),
+  changeCopy: (id, action, body = {}) => request(`/chats/${id}/copy/${action}`, {
+    method: "POST", body: JSON.stringify(body),
+  }),
   activeChatGeneration: (chatId) => request(`/chats/${chatId}/generations/active`),
   cancelChatGeneration: (chatId, generationId) =>
     request(`/chats/${chatId}/generations/${generationId}/cancel`, { method: "POST" }),
@@ -828,6 +865,7 @@ export const api = {
   localModelsInstalled: () => request("/local-models/installed"),
   installLocalModel: (modelId, onEvent, signal) =>
     streamRequest("/local-models/install", { model_id: modelId }, onEvent, signal),
+  localModelInstall: () => request("/local-models/install"),
   cancelLocalModelInstall: (modelId) =>
     request("/local-models/install/cancel", {
       method: "POST",
@@ -976,10 +1014,11 @@ export const api = {
     clientRequestId = null,
     context = {},
   ) =>
-    request(`/chats/${chatId}/messages/${messageId}/rerun`, {
+    request(`/chats/${chatId}/messages/${messageId}/rerun${discardQuery(context.discard)}`, {
       method: "POST",
       body: JSON.stringify({
         prompt,
+        only_last: context.onlyLast ?? false,
         llm_id: llmId,
         client_request_id: clientRequestId,
         timezone: context.timezone || null,
@@ -988,6 +1027,8 @@ export const api = {
         memory_incognito: context.memoryIncognito ?? false,
       }),
     }),
+  /** The file ChatGPT or Claude gave the person, sent to this computer's own Neo as it is. */
+  bringInChats: (file, onEvent) => streamBinaryRequest("/old-chats", file, onEvent),
   searchChats: (query, limit = 30) =>
     request(`/chats/search?${new URLSearchParams({ q: query, limit: String(limit) })}`),
   renameChat: (chatId, title) =>
@@ -1014,6 +1055,7 @@ export const api = {
       memory_enabled: String(context.memoryEnabled ?? true),
       memory_incognito: String(context.memoryIncognito ?? false),
     });
+    if (context.discard) params.set("discard", context.discard);
     return request(`/chats/${chatId}?${params}`, { method: "DELETE" });
   },
   createProject: (name) =>
@@ -1021,7 +1063,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name }),
     }),
-  deleteProject: (projectId) => request(`/chat-projects/${projectId}`, { method: "DELETE" }),
+  deleteProject: (projectId, discard) => request(`/chat-projects/${projectId}${discardQuery(discard)}`, { method: "DELETE" }),
   chatProjects: () => request("/chat-projects"),
   memory: () => request("/memory"),
   createMemory: (payload) =>
@@ -1049,7 +1091,7 @@ export const api = {
     request(`/memory/candidates/${id}/accept`, { method: "POST", body: JSON.stringify(payload) }),
   rejectMemoryCandidate: (id, payload = {}) =>
     request(`/memory/candidates/${id}/reject`, { method: "POST", body: JSON.stringify(payload) }),
-  searchConfig: () => request("/search/config"),
+  searchConfig: (timezone) => request(`/search/config${timezone ? `?timezone=${encodeURIComponent(timezone)}` : ""}`),
   //: Every provider the server knows, with whether it can be used right now.
   searchProviders: () => request("/search/providers"),
   updateSearchConfig: (payload) =>
@@ -1060,7 +1102,7 @@ export const api = {
   researchClear: () => request("/research/clear", { method: "DELETE" }),
   researchDelete: (jobId) => request(`/research/${encodeURIComponent(jobId)}`, { method: "DELETE" }),
   researchStart: (payload) =>
-    request("/research/start", { method: "POST", body: JSON.stringify(payload) }),
+    request("/research/start", { method: "POST", body: JSON.stringify(payload) }).then(begun),
   researchList: (limit = 20) => request(`/research/list?limit=${limit}`),
   researchJob: (jobId) => request(`/research/${jobId}`),
   researchStatus: (jobId) => request(`/research/${jobId}/status`),
@@ -1311,6 +1353,15 @@ export const api = {
   createProjectTask: (projectId, payload) =>
     request(`/projects/${projectId}/tasks`, { method: "POST", body: JSON.stringify(payload) }),
 
+  desk: () => request("/desk"),
+  // Neo is open here, signed in: the small window may share it.
+  deskHere: () => request("/desk/here", { method: "POST" }),
+  deskChoose: (choice) => request("/desk", { method: "PATCH", body: JSON.stringify(choice) }),
+  deskTaken: () => request("/desk/taken", { method: "POST" }),
+  deskTalk: (chatId) => request("/desk/talk", { method: "POST", body: JSON.stringify({ chat_id: chatId }) }),
+  deskMayTalk: (ticket) => request(`/desk/talk/${encodeURIComponent(ticket)}`, { method: "POST" }),
+  deskQuit: () => request("/desk/quit", { method: "POST" }),
+
   computer: () => request("/computer"),
   computerEnable: (enabled) =>
     request("/computer/enable", { method: "POST", body: JSON.stringify({ enabled }) }),
@@ -1330,9 +1381,9 @@ export const api = {
   workflowChange: (id, payload) => request(`/workflows/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
   workflowDelete: (id) => request(`/workflows/${id}`, { method: "DELETE" }),
   workflowRun: (id, timezone) =>
-    request(`/workflows/${id}/run`, { method: "POST", body: JSON.stringify({ timezone }) }),
+    request(`/workflows/${id}/run`, { method: "POST", body: JSON.stringify({ timezone }) }).then(begun),
   workflowContinue: (runId, step, status) =>
-    request(`/workflows/runs/${runId}/continue`, { method: "POST", body: JSON.stringify({ step, status }) }),
+    request(`/workflows/runs/${runId}/continue`, { method: "POST", body: JSON.stringify({ step, status }) }).then(begun),
   workflowStop: (runId) => request(`/workflows/runs/${runId}/stop`, { method: "POST" }),
   calendarEventsList: (start, end) =>
     request(`/calendar/events?${new URLSearchParams({ start, end }).toString()}`),
@@ -1422,6 +1473,11 @@ export const api = {
     request(`/agent-sessions/${sessionId}/deliver`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  openPage: (sessionId, path, internet, signal) =>
+    request("/pages", {
+      method: "POST", signal,
+      body: JSON.stringify({ session_id: sessionId, path, internet }),
     }),
   previewScopedDelivery: (sessionId, token) =>
     request(`/agent-sessions/${sessionId}/scoped-delivery/preview`, {

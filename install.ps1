@@ -34,6 +34,9 @@
     $New = Join-Path $Tools ("new-" + [guid]::NewGuid().ToString("N").Substring(0, 8)); $App = $null
     try {
         New-Item -ItemType Directory -Force -Path $Tools, $Data, $New | Out-Null
+        $Current = Join-Path $Root "app"; $Old = Join-Path $Root "app.before"
+        # An update that was cut off in the middle of the switch left only the way to the one before.
+        if ((Test-Path -LiteralPath $Old) -and -not (Test-Path -LiteralPath $Current)) { [IO.Directory]::Move($Old, $Current) }
         $UvExe = Join-Path $Tools "uv.exe"
         $Have = if (Test-Path -LiteralPath $UvExe) { (& $UvExe --version) -split " " | Select-Object -Index 1 } else { "" }
         if ($Have -ne $UvVersion) {
@@ -66,33 +69,49 @@
         Push-Location -LiteralPath $App
         try { Invoke-Program "it does not start on this computer" $PythonExe @("-c", "import app.main") } finally { Pop-Location; $Env:NEO_DATA_DIR = $Before }
 
+        # Made before anything is switched over: when this fails, the old Neo is still all there.
+        $Next = Join-Path $Root "app.next"
+        if (Test-Path -LiteralPath $Next) { [IO.Directory]::Delete($Next) }
+        New-Item -ItemType Junction -Path $Next -Value $App | Out-Null
+
         # Written last and moved into place, so an update that fails leaves the old Neo working.
         # cmd reads a file in the computer's own code page: %~dp0 keeps a user name with accents out of it.
         $Folder = Split-Path -Leaf $App
         $Lines = "@echo off", "rem Starts Neo. Written by Neo's installer.", "title Neo", "if not defined NEO_DATA_DIR set ""NEO_DATA_DIR=%~dp0data""",
-            "cd /d ""%~dp0$Folder"" && "".venv\Scripts\python.exe"" -m app.cli.launch %*", "if errorlevel 1 pause"
+            "set START=app.cli.launch", "if ""%~1""==""app"" set START=app.desk", "if ""%~1""==""ask"" set START=app.desk",
+            "cd /d ""%~dp0$Folder"" && "".venv\Scripts\python.exe"" -m %START% %*", "if errorlevel 1 pause"
         [IO.File]::WriteAllLines((Join-Path $New "neo.cmd"), $Lines, [Text.Encoding]::ASCII)
         Move-Item -Force -LiteralPath (Join-Path $New "neo.cmd") -Destination (Join-Path $Root "neo.cmd")
         $App = $null
+        # The Start menu, and wherever people put its entry, lead through this folder to the newest one.
+        # The way to the version before is kept until the new one stands, and put back otherwise.
+        if (Test-Path -LiteralPath $Old) { [IO.Directory]::Delete($Old) }
+        if (Test-Path -LiteralPath $Current) { [IO.Directory]::Move($Current, $Old) }
+        [IO.Directory]::Move($Next, $Current)
+        # The new one stands. What is left of the switch goes now, or with the next update.
+        try { if (Test-Path -LiteralPath $Old) { [IO.Directory]::Delete($Old) } } catch { }
         # A Neo that is still running loads files from its own version, so none is removed then.
         # The version before this one stays in any case.
         $Data = if ($Env:NEO_DATA_DIR) { $Env:NEO_DATA_DIR } else { Join-Path $Root "data" }
         Push-Location -LiteralPath (Join-Path $Root $Folder)
         try { & $PythonExe -m app.core.server_lock $Data } finally { Pop-Location }
-        if ($LASTEXITCODE -ne 0) { Write-Host "Neo is still running. Close it and start it again to use the new version." }
+        if ($LASTEXITCODE -ne 0) { Write-Host "Neo is still running. Quit it and start it again to use the new version." }
         else { Get-ChildItem -Directory -Path $Root -Filter "app-*" | Where-Object { $_.Name -ne $Folder } | Sort-Object Name -Descending | Select-Object -Skip 1 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
 
         if (-not $Env:NEO_INSTALL_ROOT) {
             try {
                 $Link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Neo.lnk"))
-                $Link.TargetPath = Join-Path $Root "neo.cmd"; $Link.WorkingDirectory = $Root; $Link.Description = "Your local AI assistant"; $Link.Save()
-                Write-Host "Neo is installed. Start it from the Start menu: Neo"
+                $Link.TargetPath = Join-Path $Current ".venv\Scripts\pythonw.exe"; $Link.Arguments = "-m app.desk --data ""$(Join-Path $Root "data")"""
+                $Link.WorkingDirectory = $Current; $Link.IconLocation = Join-Path $Current "frontend\dist\neo.ico"; $Link.Description = "Your local AI assistant"; $Link.Save()
+                Write-Host "Neo is installed. Start it from the Start menu: Neo. Its icon is beside the clock."
             } catch { Write-Host "Neo is installed, but could not be added to the Start menu." }
         }
         Write-Host "Or run:  $(Join-Path $Root "neo.cmd")"
         if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) { Write-Host "Neo needs Ollama to run models on this computer. Get it from https://ollama.com/download" }
     } catch {
         Write-Host "Neo was not installed: $($_.Exception.Message)" -ForegroundColor Red
+        if ($Old -and (Test-Path -LiteralPath $Old) -and -not (Test-Path -LiteralPath $Current)) { [IO.Directory]::Move($Old, $Current) }
+        if ($Next -and (Test-Path -LiteralPath $Next)) { [IO.Directory]::Delete($Next) }
         if ($App) { Remove-Item -Recurse -Force -LiteralPath $App -ErrorAction SilentlyContinue }
     } finally {
         Remove-Item -Recurse -Force -LiteralPath $New -ErrorAction SilentlyContinue

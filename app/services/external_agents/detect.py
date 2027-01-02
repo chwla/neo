@@ -384,13 +384,15 @@ def _probe(executor: str) -> dict[str, Any]:
     if not binary:
         configured = str(getattr(get_settings(), executor_spec.bin_setting, "") or "").strip()
         if configured:
-            row["reason"] = f"configured path '{configured}' is not executable"
+            row["reason"] = f"The path set for it is not a program: {configured}"
         else:
             # Name everywhere that was actually looked, so "not found" is a fact
             # about the search rather than an invitation to re-read the install
             # instructions that were already followed correctly.
-            searched = ", ".join(("PATH", *executor_spec.extra_bin_dirs))
-            row["reason"] = f"`{executor_spec.program}` not found in {searched}"
+            row["reason"] = " and in ".join((
+                f"Neo looked for {executor_spec.program} where a terminal finds its programs",
+                *executor_spec.extra_bin_dirs,
+            )) + "."
         return row
 
     version = _run([binary, "--version"], executor_spec)

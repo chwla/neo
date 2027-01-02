@@ -30,8 +30,10 @@ import { Modal } from "./App.jsx";
 import { api } from "./api.js";
 import { modelTitle } from "./chatPresentation.js";
 import { NOTIFY_STORAGE_KEY, notificationsEnabled } from "./BackgroundTurnToast.jsx";
-import { SOUND_STORAGE_KEY, playChime, soundWanted } from "./chime.js";
+import { RING_STORAGE_KEY, SOUND_STORAGE_KEY, playChime, ring, ringWanted, soundWanted } from "./chime.js";
 import { lazyPanel } from "./lazyPanel.jsx";
+import OldChats from "./OldChats.jsx";
+import QuitNeo from "./QuitNeo.jsx";
 import { renderStatus, setPerformanceMode, subscribeRenderTier } from "./performance.js";
 import { createSetWriter } from "./setWriter.js";
 import WorkspaceIcon from "./WorkspaceIcon.jsx";
@@ -45,6 +47,7 @@ const VoiceSettings = lazyPanel(() => import("./VoiceSettings.jsx"));
 const Integrations = lazyPanel(() => import("./Integrations.jsx"));
 const ExternalAgents = lazyPanel(() => import("./ExternalAgents.jsx"));
 const ComputerSettings = lazyPanel(() => import("./ComputerSettings.jsx"));
+const DeskSettings = lazyPanel(() => import("./DeskSettings.jsx"));
 const KeyboardSettings = lazyPanel(() => import("./KeyboardSettings.jsx"));
 
 //: The sections, in the order the window lists them. `preload` names the panels
@@ -106,7 +109,7 @@ export const SETTINGS_SECTIONS = [
     title: "Your computer",
     icon: "computer",
     description: "",
-    preload: [ComputerSettings],
+    preload: [DeskSettings, ComputerSettings],
   },
   {
     id: "keyboard",
@@ -300,6 +303,16 @@ export const SEARCH_CHOICES = [
 //: choosable even while the server reports them as not set up.
 const CONFIGURABLE_HERE = new Set(["tavily", "external_searxng"]);
 
+const MEANWHILE = "Until then Neo asks other search sites.";
+
+/** What is said about the built-in search while it is not there. */
+export function builtInSearchHint(entry) {
+  if (entry?.setting_up) return `Neo is setting this up, which takes a few minutes. ${MEANWHILE}`;
+  if (!entry || entry.available !== false) return "";
+  if (entry.problem) return `${entry.problem} Neo tries again at a later start. ${MEANWHILE}`;
+  return `This is not set up on this computer. ${MEANWHILE}`;
+}
+
 /**
  * The picker's options: the list above, marked with what the server says can
  * be used now, plus any provider the server knows that this list does not.
@@ -316,13 +329,20 @@ export function searchChoices(catalog = []) {
     .map(([id, label, hint]) => {
       const entry = byId.get(id);
       const usable = !entry || entry.available !== false || CONFIGURABLE_HERE.has(id);
-      return { id, label, hint, selectable: usable };
+      const missing = id === "searxng" ? builtInSearchHint(entry) : "";
+      const state = entry?.setting_up ? ", being set up" : usable ? "" : ", not set up";
+      return {
+        id,
+        label: `${label}${state}`,
+        hint: missing || hint,
+        selectable: usable,
+      };
     });
   for (const entry of catalog) {
     if (!known.has(entry.id)) {
       rows.push({
         id: entry.id,
-        label: entry.label || entry.id,
+        label: `${entry.label || entry.id}${entry.available === false ? ", not set up" : ""}`,
         hint: "",
         selectable: entry.available !== false,
       });
@@ -394,6 +414,13 @@ function WebSearchSetting({ isGuest }) {
       cancelled = true;
     };
   }, [applyConfig]);
+
+  const settingUp = catalog.some((entry) => entry.setting_up);
+  useEffect(() => {
+    if (!settingUp) return undefined;
+    const timer = setInterval(loadCatalog, 5000);
+    return () => clearInterval(timer);
+  }, [settingUp, loadCatalog]);
 
   function write(patch) {
     const sequence = (sequenceRef.current += 1);
@@ -488,7 +515,7 @@ function WebSearchSetting({ isGuest }) {
   const options = searchChoices(catalog);
   const pending = awaitingKey;
   const disabled = config === null || isGuest;
-  const hint = SEARCH_CHOICES.find(([id]) => id === choice)?.[2] || "";
+  const hint = options.find((option) => option.id === choice)?.hint || "";
 
   return (
     <div className="stg-block">
@@ -506,7 +533,7 @@ function WebSearchSetting({ isGuest }) {
             {config === null ? <option value="">Loading</option> : null}
             {options.map((option) => (
               <option key={option.id} value={option.id} disabled={!option.selectable}>
-                {option.selectable ? option.label : `${option.label} (not set up)`}
+                {option.label}
               </option>
             ))}
           </select>
@@ -590,6 +617,70 @@ function WebSearchSetting({ isGuest }) {
           {status.text}
         </p>
       ) : null}
+    </div>
+  );
+}
+
+/** The choices for "Your country": by the computer's clock, not at all, or one of them all. */
+export function countryChoices({ countries = [], home_country_here: here } = {}) {
+  const named = countries.find(({ code }) => code === here)?.name;
+  return [
+    { code: "", name: named ? `Automatic (${named})` : "Automatic" },
+    { code: "none", name: "Do not use my country" },
+    ...countries,
+  ];
+}
+
+/** Whose laws, prices and phone numbers an answer is about. */
+function CountrySetting({ isGuest }) {
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const [config, setConfig] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    api.searchConfig(timezone)
+      .then((loaded) => { if (!cancelled) setConfig(loaded); })
+      .catch((caught) => { if (!cancelled) setError(errorMessage(caught)); });
+    return () => { cancelled = true; };
+  }, [timezone]);
+
+  async function choose(code) {
+    setSaving(true);
+    setError("");
+    try {
+      setConfig(await api.updateSearchConfig({ home_country: code, timezone }));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="stg-block">
+      <SettingRow
+        title="Your country"
+        htmlFor="stg-home-country"
+        control={(
+          <select
+            id="stg-home-country"
+            className="stg-select"
+            value={config?.home_country ?? ""}
+            disabled={config === null || saving || isGuest}
+            onChange={(event) => choose(event.target.value)}
+          >
+            {countryChoices(config ?? undefined).map(({ code, name }) => <option key={code} value={code}>{name}</option>)}
+          </select>
+        )}
+      >
+        <p>
+          For answers that depend on where you live, such as laws, prices and emergency numbers. The
+          search sites and the AI then get its name. Automatic goes by this computer's clock.
+        </p>
+      </SettingRow>
+      {error ? <p className="neo-error" role="alert">{error}</p> : null}
     </div>
   );
 }
@@ -693,6 +784,16 @@ function SoundSetting() {
     setOn(next);
     if (next) playChime();
   }
+  const [rings, setRings] = useState(() => ringWanted());
+  function toggleRing(next) {
+    try {
+      window.localStorage.setItem(RING_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      return;
+    }
+    setRings(next);
+    if (next) ring();
+  }
   return (
     <div className="stg-block">
       <SettingRow
@@ -701,6 +802,13 @@ function SoundSetting() {
         control={<Switch id="stg-sound" checked={on} onChange={toggle} />}
       >
         <p>A short, soft sound when Neo is done or needs your yes while you are elsewhere.</p>
+      </SettingRow>
+      <SettingRow
+        title="Ring for reminders"
+        htmlFor="stg-ring"
+        control={<Switch id="stg-ring" checked={rings} onChange={toggleRing} />}
+      >
+        <p>Reminders ring twice. Timers and alarms ring until you stop them, for two minutes at most.</p>
       </SettingRow>
     </div>
   );
@@ -890,20 +998,25 @@ function NewVersionSetting() {
   );
 }
 
-function GeneralSection({ profile }) {
+function GeneralSection({ profile, onChatsChanged }) {
   return (
     <>
       <Group title="Web search">
         <WebSearchSetting isGuest={Boolean(profile?.is_guest)} />
+        <CountrySetting isGuest={Boolean(profile?.is_guest)} />
       </Group>
       <Group title="Notifications">
         <NotificationsSetting />
         <SoundSetting />
       </Group>
+      <Group title="Chats from elsewhere">
+        <OldChats onChatsChanged={onChatsChanged} />
+      </Group>
       <Group title="This computer">
         <PerformanceSetting />
         <StayAwakeSetting />
         <NewVersionSetting />
+        <QuitNeo />
       </Group>
     </>
   );
@@ -1051,6 +1164,7 @@ export default function SettingsDialog({
   keyboardPlatform,
   onKeyboardConfigChange,
   onEnginesChanged,
+  onChatsChanged,
   integrationReturn = null,
 }) {
   const activeId = settingsSectionOf(section);
@@ -1068,7 +1182,7 @@ export default function SettingsDialog({
 
   let body = null;
   if (activeId === "general") {
-    body = <GeneralSection profile={profile} />;
+    body = <GeneralSection profile={profile} onChatsChanged={onChatsChanged} />;
   } else if (activeId === "ai") {
     body = <AiPrivacySettings onSectionChange={onSectionChange} onOpenPage={onOpenPage} />;
   } else if (activeId === "account") {
@@ -1103,7 +1217,7 @@ export default function SettingsDialog({
   } else if (activeId === "engines") {
     body = <ExternalAgents onChanged={onEnginesChanged} />;
   } else if (activeId === "computer") {
-    body = <ComputerSettings />;
+    body = <><DeskSettings /><ComputerSettings /></>;
   } else if (activeId === "keyboard") {
     body = <KeyboardSettings platform={keyboardPlatform} onConfigChange={onKeyboardConfigChange} />;
   } else if (activeId === "advanced") {

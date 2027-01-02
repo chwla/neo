@@ -1170,10 +1170,34 @@ def ask(what: str) -> dict:
 #: Whether ``locked`` can be asked while a step is going on. It has its own connection there.
 LOOKS_BESIDE = True
 
+def selection(app: str | None = None) -> dict:
+    """The text the person has selected in an app, and the address of the page it is on
+    (see ``mac.py``). Every part of a page has its own piece of what is selected."""
+
+    _allowed("read what you have selected")
+    window = _window_of(_find_app(app))
+    if window is None:
+        return {"text": "", "address": None}
+    _tree(window, time.monotonic() + 2)
+    nodes = [node for node in _all(window) if node["role"] != _PASSWORD]
+    many = _many([(*node["ref"], _ATSPI + "Text", "GetNSelections") for node in nodes])
+    parts = []
+    for node, number in zip(nodes, many, strict=True):
+        ends = _try(_talk, "apps", *node["ref"], _ATSPI + "Text", "GetSelection", "i", 0) if (
+            number) else None
+        if ends:
+            said = _try(_ask, node["ref"], "Text", "GetText", "ii", *ends[:2])
+            # What stands for a part inside this one, which gives its own piece.
+            parts.append(str(said or "").replace("\ufffc", ""))
+    page = next((node for node in nodes if node["role"] in _WEB), None)
+    return {"text": "\n".join(part for part in parts if part.strip()),
+            "address": _address(page["ref"]) if page else None}
+
+
 OPERATIONS = {
     "apps": running_apps, "find": find, "open": open_thing, "look": look, "press": press,
     "type": type_text, "key": key, "menu": menu, "scroll": scroll, "picture": picture, "idle": idle,
-    "status": status, "ask": ask, "frame": frame,
+    "status": status, "ask": ask, "frame": frame, "selection": selection,
 }
 
 

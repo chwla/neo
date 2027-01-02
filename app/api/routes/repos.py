@@ -8,7 +8,12 @@ from fastapi import APIRouter, HTTPException, Query
 from app.core.paths import is_within, same_path
 from app.services.files.types import WorkspaceFile
 from app.services.repos import store
-from app.services.repos.safety import in_container, validate_browse_path, validate_live_root
+from app.services.repos.safety import (
+    in_container,
+    private_workspace,
+    validate_browse_path,
+    validate_live_root,
+)
 from app.services.repos.service import RepoWorkspaceService
 from app.services.repos.types import RepoFile, RepoRegisterRequest, RepoStats, WorkspaceRepo
 
@@ -83,7 +88,7 @@ def _folders_under(root: str) -> list[dict]:
         if len(found) >= _MAX_LISTED_FOLDERS:
             break
         try:
-            if not child.is_dir() or is_reparse_point(child):
+            if not child.is_dir() or is_reparse_point(child) or private_workspace(child):
                 continue
             is_git = (child / ".git").exists()
         except OSError:
@@ -133,7 +138,7 @@ def _browse_roots() -> list[str]:
 
     roots = _configured_roots()
     if roots or in_container():
-        return roots
+        return [root for root in roots if not private_workspace(Path(root))]
     home = Path.home().expanduser().resolve()
     return [str(home)] if home.is_dir() else []
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from app.core.child_env import ProgramRefused, child_environment
 from app.core.child_env import resolve_program as _resolve_program
+from app.core.output import shorten
 from app.core.processes import run_bounded
 from app.services import isolation
 from app.services.git import executor as git_executor
@@ -67,7 +68,7 @@ def _failed(started: float, reason: str, stdout: str = "") -> dict:
     return {
         "status": "failed",
         "exit_code": None,
-        "stdout_text": stdout[:OUTPUT_LIMIT],
+        "stdout_text": shorten(stdout, OUTPUT_LIMIT),
         "stderr_text": reason,
         "output_truncated": False,
         "duration_ms": round((time.monotonic() - started) * 1000),
@@ -82,9 +83,16 @@ def run(
     workspace: Path | None = None,
     subject: str = "",
     approval: launch.HumanApproval | None = None,
+    copy: dict | None = None,
 ) -> dict:
     started = time.monotonic()
     env = _child_env(cwd)
+    if copy:
+        from app.services.agent_core import copies
+
+        env = copies.child_environment(copy, env)
+        if any(copies.without_folder(copy, arg) != arg for arg in argv):
+            return _failed(started, "This command needs access outside the copy.")
     is_git = argv[0] == "git"
     try:
         argv = [*resolve_program(argv[0], cwd, env["PATH"]), *argv[1:]]
@@ -115,6 +123,8 @@ def run(
             argv, env = git_invocation(argv, cwd, workspace or cwd, env)
     except (isolation.IsolationRefused, isolation.IsolationUnavailable) as exc:
         return _failed(started, str(exc))
+    if copy:
+        env = copies.child_environment(copy, env)
     if mode == "isolated":
         try:
             result = isolation.run(
@@ -143,12 +153,12 @@ def run(
         stdout, stderr, exit_code, timed_out = run_bounded(
             argv, cwd=cwd, env=env, timeout=timeout_ms / 1000
         )
-    truncated = len(stdout.encode()) > OUTPUT_LIMIT or len(stderr.encode()) > OUTPUT_LIMIT
+    truncated = len(stdout) > OUTPUT_LIMIT or len(stderr) > OUTPUT_LIMIT
     return {
         "status": "timed_out" if timed_out else "completed",
         "exit_code": exit_code,
-        "stdout_text": stdout[:OUTPUT_LIMIT],
-        "stderr_text": stderr[:OUTPUT_LIMIT],
+        "stdout_text": shorten(stdout, OUTPUT_LIMIT),
+        "stderr_text": shorten(stderr, OUTPUT_LIMIT),
         "output_truncated": truncated,
         "duration_ms": round((time.monotonic() - started) * 1000),
     }

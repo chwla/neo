@@ -564,6 +564,25 @@ def warnings(executor: str) -> list[dict[str, Any]]:
     ]
 
 
+def free_again(executor: str) -> float | None:
+    """When a plan that is used up has room again, in epoch seconds; None when nobody knows."""
+
+    groups: dict[Any, list[dict[str, Any]]] = {}
+    for window in snapshot(executor, refresh=True).get("windows") or []:
+        groups.setdefault(window.get("group"), []).append(window)
+    found = []
+    for windows in groups.values():
+        full = [one for one in windows if one["used_percent"] >= EXHAUSTED_PERCENT]
+        if not full:
+            # The figures come from before the last answer: the fullest is the one that ended it.
+            fullest = max(windows, key=lambda one: one["used_percent"])
+            full = [fullest] if fullest["used_percent"] >= WARNING_PERCENT else []
+        if not full or any(one["resets_at"] is None for one in full):
+            return None
+        found.append(max(one["resets_at"] for one in full))
+    return min(found) if found else None
+
+
 def clear_cache() -> None:
     with _LOCK:
         _CACHE.clear()
@@ -573,6 +592,7 @@ __all__ = [
     "EXHAUSTED_PERCENT",
     "WARNING_PERCENT",
     "clear_cache",
+    "free_again",
     "snapshot",
     "snapshots",
     "warnings",

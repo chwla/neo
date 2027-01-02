@@ -244,6 +244,8 @@ export default function Repos({ onOpenFile, projectId = null, compact = false })
               <p className="ws-help">
                 {selected.indexed_at ? `Read on ${new Date(selected.indexed_at).toLocaleString()}` : "Not read yet"}
                 {" · "}left out: {selected.metadata.ignored_files || 0} files and {selected.metadata.ignored_dirs || 0} folders
+                {selected.metadata.large_files ? `, and ${selected.metadata.large_files} too large to list` : ""}
+                {selected.metadata.more ? ". This is a large folder, so the list shows only part of it. Neo can work with all of it." : ""}
               </p>
             </section>
           )}

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -11,8 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.child_env import child_environment, project_interpreter, resolve_program
+from app.core.output import shorten
 from app.core.paths import remove_tree
-from app.core.processes import ProcessTree
+from app.core.processes import run_bounded
 from app.services import isolation
 from app.services.isolation import launch
 from app.services.isolation.interpreter import InterpreterUnavailable, sandbox_python
@@ -38,14 +37,6 @@ class ExecutionResult:
     duration_ms: int
     error: str | None
     metadata: dict[str, bool]
-
-
-def _read_limited(stream, limit: int) -> tuple[str, bool]:
-    stream.seek(0, os.SEEK_END)
-    size = stream.tell()
-    stream.seek(0)
-    data = stream.read(limit)
-    return data.decode("utf-8", errors="replace"), size > limit
 
 
 def _sandboxed_fallback(python: str, note: str) -> tuple[str, str]:
@@ -134,7 +125,6 @@ def execute(
         # wrote runs here. So the launch goes through ``isolation.launch``: isolated
         # exactly like the agent's own, or unsandboxed only because the person who
         # started this run approved it knowing that, or not at all.
-        stdout_truncated = stderr_truncated = False
         mode = launch.authorize("test_runner", subject=subject, approval=approval)
         unsandboxed = mode == "unsandboxed"
         try:
@@ -149,10 +139,7 @@ def execute(
                 workspace=str(cwd),
                 timeout=float(timeout_seconds),
             )
-            stdout_text = outcome.stdout[:STDOUT_LIMIT]
-            stderr_text = outcome.stderr[:STDERR_LIMIT]
-            stdout_truncated = len(outcome.stdout) > STDOUT_LIMIT
-            stderr_truncated = len(outcome.stderr) > STDERR_LIMIT
+            stdout_text, stderr_text = outcome.stdout, outcome.stderr
             timed_out = outcome.timed_out
             exit_code = outcome.exit_code
             if outcome.quarantined:
@@ -166,32 +153,13 @@ def execute(
             # No sandbox here, and the person who started this run approved running
             # it without one after being told what that exposes.
             _LOG.warning("test_runner_unisolated platform=%s subject=%s", sys.platform, subject)
-            with (
-                tempfile.TemporaryFile() as stdout_file,
-                tempfile.TemporaryFile() as stderr_file,
-            ):
-                tree = ProcessTree(
-                    argv,
-                    cwd=cwd,
-                    env=environment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_file,
-                    stderr=stderr_file,
-                    shell=False,
-                )
-                try:
-                    exit_code = tree.process.wait(timeout=timeout_seconds)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    tree.kill()
-                    try:
-                        tree.process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        _LOG.warning("test_runner_process_still_open pid=%s", tree.process.pid)
-                finally:
-                    tree.close()
-                stdout_text, stdout_truncated = _read_limited(stdout_file, STDOUT_LIMIT)
-                stderr_text, stderr_truncated = _read_limited(stderr_file, STDERR_LIMIT)
+            stdout_text, stderr_text, exit_code, timed_out = run_bounded(
+                argv, cwd=cwd, env=environment, timeout=timeout_seconds
+            )
+        stdout_truncated = len(stdout_text) > STDOUT_LIMIT
+        stderr_truncated = len(stderr_text) > STDERR_LIMIT
+        stdout_text = shorten(stdout_text, STDOUT_LIMIT)
+        stderr_text = shorten(stderr_text, STDERR_LIMIT)
     except Exception as exc:
         stdout_text, stderr_text = "", ""
         stdout_truncated = stderr_truncated = False
@@ -202,9 +170,8 @@ def execute(
     if interpreter_note:
         stderr_text = f"{interpreter_note}\n{stderr_text}" if stderr_text else interpreter_note
     combined = stdout_text + (("\n" if stdout_text and stderr_text else "") + stderr_text)
-    combined_truncated = len(combined.encode("utf-8")) > COMBINED_LIMIT
-    if combined_truncated:
-        combined = combined.encode("utf-8")[:COMBINED_LIMIT].decode("utf-8", errors="ignore")
+    combined_truncated = len(combined) > COMBINED_LIMIT
+    combined = shorten(combined, COMBINED_LIMIT)
     status = (
         "error" if error else "timed_out" if timed_out else "passed" if exit_code == 0 else "failed"
     )

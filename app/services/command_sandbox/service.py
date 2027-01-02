@@ -61,11 +61,26 @@ class CommandSandboxService:
             },
         )
 
-    def execute(self, run_id: str) -> dict:
+    def execute(self, run_id: str, *, session_id: str | None = None) -> dict:
         item = self.require(run_id)
         if item["status"] != "approved" or not item["approved"]:
             raise ValueError("Command execution requires explicit approval.")
-        workspace = self.workspace_root(item["workspace_id"])
+        copy = None
+        if session_id:
+            from app.services.agent_core import copies
+            from app.services.agent_core import store as agent_store
+            from app.services.agent_core.workspace import repo_root
+
+            session = agent_store.get_session(session_id)
+            repo_id = item["workspace_id"]
+            if not session or session["repo_id"] != repo_id:
+                raise ValueError("This command belongs to a different task.")
+            if copy := copies.of_repo(repo_id):
+                if copy["chat_id"] != session["chat_id"] or item.get("unsandboxed_ack"):
+                    raise ValueError("Neo cannot run this command safely in the copy.")
+            workspace = repo_root(repo_id)
+        else:
+            workspace = self.workspace_root(item["workspace_id"])
         # Resolved before the claim so an invalid cwd fails without stranding the run
         # in "running".
         cwd = self.resolve_cwd(workspace, item["cwd"])
@@ -90,6 +105,7 @@ class CommandSandboxService:
             workspace=workspace,
             subject=run_id,
             approval=approval,
+            copy=copy,
         )
         stdout, stdout_redaction = redact_output(result["stdout_text"])
         stderr, stderr_redaction = redact_output(result["stderr_text"])

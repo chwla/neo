@@ -6,6 +6,7 @@ import { looksWith, PictureQueue, usePictureQueue } from "./GalleryQueue.jsx";
 import ImageLightbox from "./ImageLightbox.jsx";
 import Icon from "./WorkspaceIcon.jsx";
 import { useCommandHandlers } from "./keys/useCommands.js";
+import { isPicture } from "./pictures.js";
 import "./gallery.css";
 
 const STATUS_LABEL = {
@@ -289,12 +290,23 @@ export default function Gallery({ onOpenChat, onOpenAiSettings, initialItemId = 
   }, [ordered.length]);
 
   async function ingest(files) {
-    const images = files.filter((file) => file.type.startsWith("image/"));
-    if (!images.length) return;
+    const images = files.filter(isPicture);
+    if (!images.length) {
+      if (files.length) setError("The gallery is for pictures. Attach other files in a chat.");
+      return;
+    }
     setBusy(true);
     setError("");
+    const refused = [];
     try {
-      for (const file of images) await api.uploadGalleryImage(file, { origin: "upload" });
+      for (const file of images) {
+        try {
+          await api.uploadGalleryImage(file, { origin: "upload" });
+        } catch (err) { // the others come in all the same
+          refused.push(images.length > 1 ? `${file.name}: ${err.message}` : err.message);
+        }
+      }
+      if (refused.length) setError(refused.join(" "));
       await load();
       await askQueue();
     } catch (err) {
@@ -394,7 +406,7 @@ export default function Gallery({ onOpenChat, onOpenAiSettings, initialItemId = 
                 {loading ? "Loading" : `${total} picture${total === 1 ? "" : "s"}${filtered ? " found" : ""}`}
               </p>
             )}
-            <input ref={fileInput} type="file" accept="image/*" multiple hidden
+            <input ref={fileInput} type="file" accept="image/*,.heic,.heif" multiple hidden
               onChange={(event) => ingest(Array.from(event.target.files || []))} />
             {bare ? null : (
               /* While a picture's words are being changed, Save is the main button. */

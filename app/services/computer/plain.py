@@ -82,6 +82,22 @@ def asks_how(text: str) -> bool:
     )
 
 
+_ON_THE_SCREEN = re.compile(
+    rf"^{_ASKING}(?:tell me |say |describe )?(?:"
+    r"what(?:['\u2019]?s| is| do you see| can you see) (?:now |open |currently |there )?on "
+    r"(?:my|the) (?:screen|desktop|display)|"
+    r"(?:look at|read|check|see|describe) (?:what(?:['\u2019]?s| is) on )?my (?:screen|display)|"
+    r"my (?:screen|display))(?: right now| now| at the moment| currently)?"
+    rf"(?: to me| for me)?{_END}$", re.I,
+)
+
+
+def about_the_screen(text: str) -> bool:
+    """"What's on my screen?": a model that cannot look would make something up."""
+
+    return _ON_THE_SCREEN.match(" ".join(text.split())) is not None
+
+
 _SHOWN = re.compile(
     rf"^{_ASKING}(?:"
     r"(?:show|teach|tell) me (?:on (?:the|my) screen )?(?:how|where|which|what to)\b|"

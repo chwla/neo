@@ -1128,6 +1128,9 @@
 /* --- printing: only the note -------------------------------------------------------- */
 /* Print (the note's "..." menu): only the note, dark on white, whatever the theme. */
 @media print {
+  /* On screen the page is one window high and only the note scrolls: paper would end there. */
+  html:has(.nw):not(.is-printing), html:not(.is-printing) :has(.nw) { display: block !important; height: auto !important; overflow: visible !important; }
+  html:has(.nw):not(.is-printing), html:not(.is-printing) body:has(.nw) { background: #fff !important; }
   /* Neo's own navigation, while Notes is what is on screen. */
   body:has(.nw) :is(.neo-sidebar, .neo-mobile-bar, .neo-nav-scrim) { display: none !important; }
   .nw .nw-sidebar, .nw .nw-listpane, .nw .nw-toolbar, .nw .nw-banner, .nw .nw-info, .nw .nw-deleted-bar, .nw .nw-notice, .nw-toast, .nw-menu { display: none !important; }

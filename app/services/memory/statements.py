@@ -14,12 +14,14 @@ import re
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
+from app.services.text_task import tells_of_a_fault
+
 #: Stands for a character of material in ``own_words``. Never part of a sentence.
 _HIDDEN = "\0"
 
 _ME = re.compile(
     r"\b(?:i|i['’](?:m|ve|d|ll)|im|ive|id(?=\s+(?:like|love|rather|prefer))|me|my|mine|myself|we|"
-    r"we['’](?:re|ve|d|ll)|us|our|ours|ourselves)\b",
+    r"we['’](?:re|ve|d|ll)|(?<!the )(?-i:us)|our|ours|ourselves)\b",
     re.IGNORECASE,
 )
 
@@ -699,6 +701,8 @@ def may_state_something(text: str) -> bool:
         ):
             return True
         bare = _bare(said)
+        if tells_of_a_fault(bare) and of_someone_close(item) is None:
+            continue  # "my laptop is very slow": true today, and not for good
         if _instructs(said):
             if not tasks or _LASTING.search(said) or _CONDITION.match(bare):
                 return True

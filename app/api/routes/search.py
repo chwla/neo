@@ -7,13 +7,14 @@ from pydantic import BaseModel, Field
 
 from app.api.routes.accounts import session_for
 from app.core.config import get_settings
-from app.services import search_prefs
+from app.services import home_country, search_prefs
 from app.services.disclosure import Labeled, content_hash, public
 from app.services.search import (
     ComprehensiveSearchResult,
     ProviderRegistry,
     SearchOptions,
     comprehensive_web_search,
+    places,
 )
 from app.services.search.providers import (
     PROVIDER_INFO,
@@ -42,6 +43,9 @@ class SearchConfigUpdateRequest(BaseModel):
     provider: str | None = None
     searxng_instance: str | None = None
     tavily_key: str | None = None
+    #: A country code, "none", or "" for the country of the computer's time zone.
+    home_country: str | None = Field(default=None, max_length=8)
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class SearchTestRequest(BaseModel):
@@ -51,9 +55,12 @@ class SearchTestRequest(BaseModel):
 
 
 @router.get("/config")
-def search_config() -> dict[str, object]:
+def search_config(timezone: str | None = None) -> dict[str, object]:
     settings = get_settings()
     return {
+        "home_country": home_country.chosen(),
+        "home_country_here": places.home_country(timezone),
+        "countries": home_country.every(),
         "enabled": settings.web_search_enabled,
         "provider": settings.web_search_provider,
         "searxng_instance": settings.searxng_instance,
@@ -98,6 +105,13 @@ def update_search_config(
             status_code=403,
             detail="Guest sessions cannot change web search settings. Create a profile first.",
         )
+    if request.home_country is not None:
+        try:
+            home_country.choose(request.home_country)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if request.model_fields_set <= {"home_country", "timezone"}:
+            return search_config(request.timezone)
     settings = get_settings()
     provider = (request.provider or settings.web_search_provider).strip().lower()
     if provider not in PROVIDER_INFO:
@@ -124,7 +138,7 @@ def update_search_config(
     search_prefs.save(
         provider=provider, searxng_instance=searxng_instance, tavily_api_key=tavily_key or None
     )
-    return search_config()
+    return search_config(request.timezone)
 
 
 def _test_search_provider(request: SearchTestRequest) -> dict[str, object]:

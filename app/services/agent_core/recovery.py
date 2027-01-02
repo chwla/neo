@@ -25,7 +25,7 @@ from pathlib import Path
 
 from app.core.config import get_settings
 from app.services import chat_events
-from app.services.agent_core import events, store
+from app.services.agent_core import copies, events, store
 from app.services.profile_accounts import database_url_for, list_profiles, profile_database
 
 _LOG = logging.getLogger(__name__)
@@ -41,6 +41,7 @@ def _settle(*, only_stale: bool) -> int:
     from app.services.agent_core import worker
 
     if not only_stale:
+        copies.recover_safely()
         chat_events.release_replies()
     interrupted = store.interrupt_abandoned_sessions(
         only_stale=only_stale, keep=worker.active_ids()
@@ -59,6 +60,7 @@ def _settle(*, only_stale: bool) -> int:
             )
         except Exception:
             _LOG.warning("agent_interrupt_event_failed session=%s", session_id, exc_info=True)
+    store.delete_runs_of_gone_chats()
     return len(interrupted)
 
 

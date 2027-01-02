@@ -28,7 +28,7 @@ from app.services.memory.recall import CanonicalRecallService
 from app.services.memory.runtime import build_memory_recall_dependencies
 from app.services.memory.settings import MemorySettings
 from app.services.profile_accounts import database_url_for, profile_database
-from app.services.research.engine import ProgressUpdate, default_dependencies, run_research
+from app.services.research.engine import ProgressUpdate, at_home, default_dependencies, run_research
 from app.services.research.memory_scope import (
     ResearchMemoryRecallResult,
     retrieve_scoped_memory_result,
@@ -241,6 +241,7 @@ def create_job(
     memory_enabled: bool = True,
     incognito: bool = False,
     plan: ResearchPlan | None = None,
+    home: str | None = None,
 ) -> ResearchJob:
     query_label = label_of(user_query)
     user_query = user_query.value if isinstance(user_query, Labeled) else user_query
@@ -283,6 +284,7 @@ def create_job(
             "applied_profiles": rule_result["applied_profiles"],
             "rule_warnings": rule_result["warnings"],
             "plan_edited": plan is not None,
+            "home_country": home,
         },
     )
     save_job(job.model_dump(mode="json"), query_label=query_label)
@@ -565,10 +567,14 @@ def _run_research_pipeline(job_id: str, cancel: threading.Event) -> None:
 
         # A plan the person edited in the preview was checked when the run was started.
         edited = job_data.get("plan") if metadata.get("plan_edited") else None
+        deps = default_dependencies(route_name)
+        asked = at_home(
+            Labeled(user_query, query_label_for(job_data)), metadata.get("home_country"), deps
+        )
         outcome = run_research(
-            Labeled(user_query, query_label_for(job_data)),
+            asked,
             depth,
-            deps=default_dependencies(route_name),
+            deps=deps,
             progress=on_progress,
             cancelled=cancel.is_set,
             context=context,
@@ -586,7 +592,10 @@ def _run_research_pipeline(job_id: str, cancel: threading.Event) -> None:
         update_job_status(
             job_id,
             JobStatus.FAILED.value,
-            error=str(exc)[:500],
+            error=(
+                "Something went wrong inside Neo, so this research stopped. Ask it again. If it "
+                f"stops again, this is why: {exc.__class__.__name__}: {exc}"
+            )[:500],
             current_step="Pipeline failed",
             progress_percent=0,
         )

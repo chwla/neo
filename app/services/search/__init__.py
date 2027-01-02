@@ -20,6 +20,7 @@ from app.services.search.live_data import (
     LocalDateTimeResult,
     OpenMeteoClient,
     WeatherReport,
+    clock_there_answer,
     local_datetime_answer,
     resolve_timezone,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "WebSearchService",
     "WeatherReport",
     "comprehensive_web_search",
+    "clock_there_answer",
     "local_datetime_answer",
     "resolve_search_intent",
     "resolve_timezone",

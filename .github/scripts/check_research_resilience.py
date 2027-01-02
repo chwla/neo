@@ -97,7 +97,7 @@ class Unrecoverable(unittest.TestCase):
         self.assertEqual(result.search.queries, [], "searched with no model to read the results")
         self.assertLess(result.seconds, 120)
         detail = outcome.stop_detail.lower()
-        self.assertTrue("reach" in detail or "unavailable" in detail, detail)
+        self.assertIn("the ai that does the research did not answer", detail)
 
     def test_search_down_is_blocked_before_planning(self):
         result = f.run(f.EIFFEL, f.CPU_LAPTOP, search_down=True)

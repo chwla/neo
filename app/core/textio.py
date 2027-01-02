@@ -39,7 +39,7 @@ LF = "\n"
 CRLF = "\r\n"
 
 UTF8 = "utf-8"
-_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
 #: Tried, in order, for a file that is not UTF-8. cp1252 is what Windows editors
 #: wrote for decades; latin-1 maps every byte, so it always round-trips.
 _LEGACY_ENCODINGS = ("cp1252", "latin-1")
@@ -70,7 +70,22 @@ def decode(raw: bytes) -> str:
     :func:`read_editable`.
     """
 
-    return raw.decode("utf-8", errors="replace").replace(CRLF, LF).replace("\r", LF)
+    return _shown(raw).replace(CRLF, LF).replace("\r", LF)
+
+
+def _shown(raw: bytes) -> str:
+    if raw[:2] in UTF16_BOMS:
+        return raw.decode("utf-16", errors="replace")
+    text = raw.decode(UTF8, errors="replace")
+    # Damaged UTF-8 still has whole letters beyond the plain ones. A table that Excel saved on
+    # Windows has none that can be read this way, and every one the older way.
+    if "\ufffd" in text and b"\x00" not in raw and text.replace("\ufffd", "").isascii():
+        for encoding in _LEGACY_ENCODINGS:
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+    return text
 
 
 def is_utf8(raw: bytes) -> bool:
@@ -98,7 +113,7 @@ def detect_encoding(raw: bytes) -> str:
 
     if is_utf8(raw):
         return UTF8
-    if raw[:2] in _UTF16_BOMS:
+    if raw[:2] in UTF16_BOMS:
         try:
             if raw.decode("utf-16").encode("utf-16") == raw:
                 return "utf-16"

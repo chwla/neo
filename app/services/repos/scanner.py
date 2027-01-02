@@ -70,15 +70,39 @@ class ScanResult:
     ignored_files: int
     ignored_dirs: int
     unsupported_files: int
+    #: Files too large for the list, and whether it ended before the folder did.
+    large_files: int = 0
+    more: bool = False
+
+
+#: How many names are looked at for a list that need not be whole. A home folder has millions.
+MAX_LOOKED_AT = 50_000
 
 
 def scan_repo(
-    root: Path, *, max_files: int, max_total_bytes: int, max_file_bytes: int
+    root: Path, *, max_files: int, max_total_bytes: int, max_file_bytes: int, whole: bool = True
 ) -> ScanResult:
+    """The text files of a folder.
+
+    A copy has to be ``whole``, so a folder that is too large for one is refused. A folder that is
+    worked in where it is only gets a list to browse: that takes what fits, and the folder is
+    connected whatever its size."""
+
     root = root.resolve()
     files: list[ScannedFile] = []
-    total_bytes = ignored_files = ignored_dirs = unsupported_files = 0
+    total_bytes = ignored_files = ignored_dirs = unsupported_files = large_files = looked_at = 0
+
+    def found(more: bool = False) -> ScanResult:
+        return ScanResult(
+            files, total_bytes, ignored_files, ignored_dirs, unsupported_files, large_files, more
+        )
+
     for current, directories, filenames in os.walk(root, followlinks=False):
+        directories.sort()
+        filenames.sort()
+        looked_at += len(directories) + len(filenames)
+        if not whole and looked_at > MAX_LOOKED_AT:
+            return found(more=True)
         current_path = Path(current)
         kept_dirs = []
         for name in directories:
@@ -111,31 +135,44 @@ def scan_repo(
                 unsupported_files += 1
                 continue
             safe_source = ensure_inside(root, source)
-            size = safe_source.stat().st_size
-            if size == 0:
-                ignored_files += 1
+            relative = safe_source.relative_to(root).as_posix()
+            try:
+                size = safe_source.stat().st_size
+                if size == 0:
+                    ignored_files += 1
+                    continue
+                if size > max_file_bytes:
+                    if whole:
+                        raise ValueError(
+                            f"{relative} is larger than {_size(max_file_bytes)}, which is too "
+                            "large for this kind of copy."
+                        )
+                    large_files += 1
+                    continue
+                content = safe_source.read_bytes()
+            except OSError:
+                if whole:
+                    raise
+                unsupported_files += 1  # gone by now, or not for this user to read
                 continue
-            if size > max_file_bytes:
-                raise ValueError(
-                    f"Repository file exceeds the {max_file_bytes}-byte per-file cap: "
-                    f"{safe_source.relative_to(root).as_posix()}"
-                )
-            content = safe_source.read_bytes()
             if b"\x00" in content[:8192]:
                 unsupported_files += 1
                 continue
-            if len(files) + 1 > max_files:
-                raise ValueError(
-                    f"Repository exceeds the {max_files}-file import cap; narrow the scope."
-                )
-            if total_bytes + size > max_total_bytes:
-                raise ValueError(
-                    f"Repository exceeds the {max_total_bytes}-byte import cap; narrow the scope."
-                )
-            relative = safe_source.relative_to(root).as_posix()
+            if len(files) + 1 > max_files or total_bytes + size > max_total_bytes:
+                if whole:
+                    raise ValueError(
+                        f"This folder has more than {max_files} text files or "
+                        f"{_size(max_total_bytes)} of text, which is too much for this kind of "
+                        "copy. Choose a folder inside it, or let Neo work in the folder itself."
+                    )
+                return found(more=True)
             files.append(ScannedFile(safe_source, relative, content))
             total_bytes += size
-    return ScanResult(files, total_bytes, ignored_files, ignored_dirs, unsupported_files)
+    return found()
+
+
+def _size(count: int) -> str:
+    return f"{count / (1024 * 1024):g} MB"
 
 
 def language_for(path: str) -> str | None:
@@ -163,5 +200,15 @@ def language_for(path: str) -> str | None:
         "h": "C",
         "cpp": "C++",
         "hpp": "C++",
+        "cs": "C#",
+        "rb": "Ruby",
+        "php": "PHP",
+        "swift": "Swift",
+        "kt": "Kotlin",
+        "dart": "Dart",
+        "vue": "Vue",
+        "svelte": "Svelte",
+        "scss": "CSS",
+        "csv": "CSV",
         "txt": "Text",
     }.get(extension)

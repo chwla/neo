@@ -35,6 +35,8 @@ class Drafted(BaseModel):
     workflow: WorkflowDraft
     #: False when no model could be used and the words became a single step.
     understood: bool
+    #: Why no AI worked the steps out, where it is the AI that was missing.
+    why: str = ""
 
 
 class Listed(Workflow):
@@ -92,11 +94,11 @@ def list_workflows() -> dict[str, list[Listed]]:
 @router.post("/draft")
 def draft_workflow(payload: Description) -> Drafted:
     projects = bool(list_repos(limit=1)[0])
-    workflow, understood = draft(
+    workflow, understood, why = draft(
         payload.text, timezone=_known(payload.timezone), projects=projects,
         apps=not computer.unsupported(),
     )
-    return Drafted(workflow=workflow, understood=understood)
+    return Drafted(workflow=workflow, understood=understood, why=why)
 
 
 @router.post("", status_code=201)

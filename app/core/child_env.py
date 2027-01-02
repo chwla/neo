@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 from app.core.paths import IS_WINDOWS, is_within
@@ -72,6 +74,44 @@ def child_environment(cwd: Path, *, home: Path | None = None) -> dict[str, str]:
     return env
 
 
+_APPLES_GIT = "/usr/bin/git"
+_HOW_TO_GET_GIT = {
+    "darwin": 'To get it, open Terminal, run "xcode-select --install" and confirm.',
+    "win32": "You can get it from git-scm.com.",
+}
+NO_GIT = "Git is not installed on this computer, and Neo needs it for this. " + _HOW_TO_GET_GIT.get(
+    sys.platform, 'Install the package "git" with your package manager.'
+)
+
+
+def find_git(path: str | None = None) -> str | None:
+    """Git, if it is really there.
+
+    Every Mac has ``/usr/bin/git``. Without Apple's developer tools it is a stand-in that fails, and
+    each call of it opens a window asking to install them, in the middle of something else.
+    """
+
+    path = path if path is not None else os.environ.get("PATH", "")
+    found = shutil.which("git", path=path)
+    if sys.platform != "darwin" or found != _APPLES_GIT or _has_apples_tools():
+        return found
+    others = [one for one in path.split(os.pathsep) if one.rstrip("/") != "/usr/bin"]
+    return shutil.which("git", path=os.pathsep.join(others))
+
+
+def _has_apples_tools() -> bool:
+    """Asked in the way that opens no window."""
+
+    try:
+        said = subprocess.run(
+            ["/usr/bin/xcode-select", "-p"], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return said.returncode == 0 and (Path(said.stdout.strip()) / "usr/bin/git").is_file()
+
+
 def project_interpreter(cwd: Path) -> str | None:
     """The project's own Python, if it has a virtual environment in the usual place."""
 
@@ -114,7 +154,8 @@ def resolve_program(
 
     if program == "python" and python:
         return [python]
-    found = shutil.which(program, path=path if path is not None else os.environ.get("PATH", ""))
+    path = path if path is not None else os.environ.get("PATH", "")
+    found = find_git(path) if program == "git" else shutil.which(program, path=path)
     if not found:
         raise FileNotFoundError(
             f"'{program}' is not installed on this machine, so Neo cannot run it here."

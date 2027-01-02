@@ -86,6 +86,10 @@ _ax_get_many = _declare(
     AS, "AXUIElementCopyMultipleAttributeValues", c_int32, c_void_p, c_void_p, c_uint32,
     POINTER(c_void_p),
 )
+_ax_ask_about = _declare(
+    AS, "AXUIElementCopyParameterizedAttributeValue", c_int32, c_void_p, c_void_p, c_void_p,
+    POINTER(c_void_p),
+)
 _ax_set = _declare(AS, "AXUIElementSetAttributeValue", c_int32, c_void_p, c_void_p, c_void_p)
 _ax_settable = _declare(
     AS, "AXUIElementIsAttributeSettable", c_int32, c_void_p, c_void_p, POINTER(c_bool)
@@ -137,6 +141,7 @@ _ARRAY_CALLBACKS = ctypes.addressof(c_void_p.in_dll(CF, "kCFTypeArrayCallBacks")
 _KEY_CALLBACKS = ctypes.addressof(c_void_p.in_dll(CF, "kCFTypeDictionaryKeyCallBacks"))
 _VALUE_CALLBACKS = ctypes.addressof(c_void_p.in_dll(CF, "kCFTypeDictionaryValueCallBacks"))
 _TRUE = c_void_p.in_dll(CF, "kCFBooleanTrue")
+_FALSE = c_void_p.in_dll(CF, "kCFBooleanFalse")
 _DEFAULT_MODE = c_void_p.in_dll(CF, "kCFRunLoopDefaultMode")
 
 _strings: dict[str, int] = {}
@@ -639,7 +644,36 @@ def _wake(root: Ref, app: dict) -> bool:
     if not _is_chromium(app["name"]):
         return False
     get(root, "AXRole")
+    _let_press(root, app["pid"])
     return True
+
+
+#: The browsers whose full description Neo switched on, and when (by process).
+_described: dict[int, float] = {}
+_TAKES_SECONDS = 4.0
+
+
+def _let_press(root: Ref, pid: int) -> None:
+    """What is on a page can only be pressed while the browser describes it in full.
+
+    Without that Edge lists no way to press a button on a page, and says it worked when asked to.
+    The switch works two seconds after it was asked for, and asking again starts them anew.
+    """
+
+    if get(root, "AXEnhancedUserInterface") is True:
+        return
+    now = time.monotonic()
+    if now - _described.get(pid, -_TAKES_SECONDS) >= _TAKES_SECONDS:
+        _described[pid] = now
+        _ax_set(root.pointer, _cf("AXEnhancedUserInterface"), _TRUE)
+
+
+def leave() -> None:
+    """Neo needs the browsers no longer: the full description costs them time on large pages."""
+
+    for pid in _described:
+        _ax_set(_ax_app(pid), _cf("AXEnhancedUserInterface"), _FALSE)
+    _described.clear()
 
 
 @lru_cache(maxsize=64)
@@ -856,7 +890,16 @@ def press(number: int, careful: bool = False) -> dict:
         if _settable(element.ref, "AXSelected"):
             _check(_ax_set(element.ref.pointer, _cf("AXSelected"), _TRUE), "choose it")
             return {"pressed": element.name, "app": element.app["name"]}
-    for action in ("AXPress", "AXOpen", "AXPick", "AXConfirm", "AXShowMenu"):
+    until = _described.get(element.app["pid"], -_TAKES_SECONDS) + _TAKES_SECONDS
+    while "AXPress" not in actions and time.monotonic() < until and _in_page(element.ref):
+        time.sleep(0.05)
+        actions = _can(element.ref)
+    ways = ["AXPress", "AXOpen", "AXPick", "AXConfirm"]
+    if element.role in {"AXMenuButton", "AXPopUpButton", "AXComboBox"}:
+        ways.append("AXShowMenu")  # of anything else that is the menu of the right mouse button
+    if element.role in {"AXTextField", "AXTextArea"}:
+        ways = []  # "confirm" would send off what is in it
+    for action in ways:
         if action in actions:
             code = _ax_do(element.ref.pointer, _cf(action))
             # A button that opens a window of its own answers only when that is closed.
@@ -1197,6 +1240,59 @@ def picture(folder: str, app: str | None = None) -> dict:
     return {"path": str(path), "app": found["name"]}
 
 
+# -- what the person has selected --------------------------------------------------------
+
+
+def selection(app: str | None = None) -> dict:
+    """The text the person has selected in an app, and the address of the page it is on.
+
+    Nothing is copied, pressed or brought to the front. A password field gives nothing.
+    """
+
+    if not _ax_trusted():
+        _check(-25211, "look")
+    found = _find_app(app)
+    root = Ref(_ax_app(found["pid"]))
+    _ax_timeout(root.pointer, 1.0)
+    until = time.monotonic() + (1.0 if _wake(root, found) else 0)
+    while True:
+        text, address = _selected_in(get(root, "AXFocusedUIElement"))
+        if text or time.monotonic() >= until:
+            return {"text": text, "address": address}
+        time.sleep(0.1)  # a browser only now begins to describe its page
+
+
+def _selected_in(spot) -> tuple[str, str | None]:
+    text = ""
+    for _ in range(40):  # from the field or the link up to the page
+        if not isinstance(spot, Ref) or get(spot, "AXSubrole") == "AXSecureTextField":
+            return "", None
+        page = get(spot, "AXRole") == "AXWebArea"
+        if not text:
+            said = get(spot, "AXSelectedText")
+            text = said if isinstance(said, str) and said.strip() else _marked(spot)
+        if page:
+            address = get(spot, "AXURL")
+            return text, address if isinstance(address, str) else None
+        spot = get(spot, "AXParent")
+    return text, None
+
+
+def _marked(spot: Ref) -> str:
+    """The selected words of a web page, which go from one part of it to another."""
+
+    marks = c_void_p()
+    if _ax_get(spot.pointer, _cf("AXSelectedTextMarkerRange"), byref(marks)) or not marks.value:
+        return ""
+    marked, words = Ref(marks.value), c_void_p()
+    if _ax_ask_about(
+        spot.pointer, _cf("AXStringForTextMarkerRange"), marked.pointer, byref(words)
+    ) or not words.value:
+        return ""
+    said = _python(Ref(words.value).pointer)
+    return said if isinstance(said, str) else ""
+
+
 # -- the person -------------------------------------------------------------------------
 
 
@@ -1247,7 +1343,7 @@ LOOKS_BESIDE = True
 OPERATIONS = {
     "apps": running_apps, "find": find, "open": open_thing, "look": look, "press": press,
     "type": type_text, "key": key, "menu": menu, "scroll": scroll, "picture": picture, "idle": idle,
-    "status": status, "ask": ask, "frame": frame,
+    "status": status, "ask": ask, "frame": frame, "selection": selection,
 }
 
 

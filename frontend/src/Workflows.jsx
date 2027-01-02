@@ -271,10 +271,10 @@ export default function Workflows({ onOpenChat }) {
     drafting.current = control;
     setThinking(true); setNotice("");
     try {
-      const { workflow, understood } = await api.workflowDraft(words.trim(), timezone(), control.signal);
+      const { workflow, understood, why } = await api.workflowDraft(words.trim(), timezone(), control.signal);
       setEditing({
         ...workflow,
-        note: understood ? "" : "Neo could not split this into steps, so it is one step for now. You can change it and add more.",
+        note: understood ? "" : `${why ? `No AI could work out the steps. ${why} For now it is one step.` : "Neo could not split this into steps, so it is one step for now."} You can change it and add more.`,
       });
     } catch (error) {
       if (error.name !== "AbortError") setNotice(error.message);

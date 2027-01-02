@@ -25,13 +25,14 @@ from app.services.disclosure.egress import EgressTimeoutError, EgressTransportEr
 from app.services.disclosure.egress import request as http_request
 from app.services.disclosure.gate import GrantStore
 from app.services.disclosure.service_credentials import CredentialScopeError, ServiceCredential
+from app.services.search import safe
 from app.services.search.query_guard import (
     PRIVACY_BLOCK,
     PRIVACY_BLOCK_MESSAGE,
     WITHHELD,
     QueryGuard,
 )
-from app.services.search.types import SearchResult, WebSearchResponse
+from app.services.search.types import NO_RESULTS, SearchResult, WebSearchResponse
 
 PROVIDER_INFO = {
     # "searxng" is Neo's own instance, imported into this process by
@@ -347,7 +348,7 @@ class SearXNGSearchProvider(WebSearchProvider):
             "q": query,
             "format": "json",
             "language": "en",
-            "safesearch": 1,
+            "safesearch": safe.level(query),
         }
         if time_filter in {"day", "week", "month", "year"}:
             params["time_range"] = "week" if time_filter == "day" else time_filter
@@ -415,7 +416,8 @@ class DuckDuckGoSearchProvider(WebSearchProvider):
     ) -> WebSearchResponse:
         try:
             response = self._http("GET",
-                f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
+                f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+                f"&kp={-1 if safe.asked_for(query) else 1}",
                 headers={"User-Agent": self.user_agent},
                 timeout=self.timeout_seconds,
             )
@@ -452,7 +454,7 @@ class BingHTMLSearchProvider(WebSearchProvider):
         try:
             response = self._http("GET",
                 "https://www.bing.com/search",
-                params={"q": query},
+                params={"q": query, "adlt": "moderate" if safe.asked_for(query) else "strict"},
                 headers={"User-Agent": self.user_agent},
                 timeout=self.timeout_seconds,
             )
@@ -498,7 +500,10 @@ class BraveSearchProvider(WebSearchProvider):
                 provider=self.name,
                 error="Brave Search requires WEB_SEARCH_API_KEY or BRAVE_API_KEY.",
             )
-        params = {"q": query, "count": max_results}
+        params = {
+            "q": query, "count": max_results,
+            "safesearch": "moderate" if safe.asked_for(query) else "strict",
+        }
         if time_filter in {"day", "week", "month", "year"}:
             params["freshness"] = time_filter
         try:
@@ -832,6 +837,8 @@ class ProviderRegistry:
         return [self.provider(name) for name in names]
 
     def list_providers(self) -> list[dict[str, object]]:
+        from app.services.search import searxng_install
+
         rows: list[dict[str, object]] = []
         for provider_id, (label, needs_key, _) in PROVIDER_INFO.items():
             rows.append(
@@ -843,6 +850,10 @@ class ProviderRegistry:
                     "active": provider_id == self.settings.web_search_provider.lower().strip(),
                 }
             )
+            if provider_id == "searxng":
+                status = searxng_install.state["status"]
+                rows[-1]["setting_up"] = status == "installing"
+                rows[-1]["problem"] = searxng_install.state["error"] if status == "failed" else ""
         return rows
 
 
@@ -858,6 +869,8 @@ def _results_response(
     for item in raw_results:
         item_url = str(item.get("url") or "")
         if not item_url or item_url in seen:
+            continue
+        if not safe.fit_to_show(query, str(item.get("title") or ""), item_url):
             continue
         seen.add(item_url)
         results.append(
@@ -878,5 +891,5 @@ def _results_response(
         query=query,
         provider=provider,
         results=results,
-        error=None if results else "Search returned no results.",
+        error=None if results else NO_RESULTS,
     )

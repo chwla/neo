@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 
 from sqlalchemy import and_, bindparam, exists, func, or_, select, text, update
@@ -70,7 +71,7 @@ def _like_pattern(value: str) -> str:
 
 def _snippet(content: str, query: str, window: int = 70) -> str:
     """A short excerpt centred on the match, so the reason for the hit is visible."""
-    flat = " ".join(content.split())
+    flat = " ".join(re.sub(r"[*`#|]+|~~|__+", "", content).split())
     position = flat.lower().find(query.lower())
     if position == -1:
         return flat[: window * 2] + ("..." if len(flat) > window * 2 else "")

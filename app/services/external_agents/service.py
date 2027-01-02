@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from app.core.child_env import NO_GIT
 from app.core.config import get_settings
 from app.services import chat_prefs
 from app.services.agent_core import events, store
@@ -61,7 +62,7 @@ from app.services.external_agents.types import (
     InvocationContext,
     RunOutcome,
 )
-from app.services.git.executor import run_git
+from app.services.git.executor import git_available, run_git
 from app.services.repos import store as repos_store
 from app.services.skills import resolver as skills_resolver
 
@@ -149,7 +150,9 @@ def _resume_id(session: AgentSession, executor: str) -> str | None:
     if not session.chat_id:
         return None
     try:
-        return store.last_external_session_id(session.chat_id, executor, exclude=session.id)
+        return store.last_external_session_id(
+            session.chat_id, executor, exclude=session.id, repo_id=session.repo_id
+        )
     except Exception:  # pragma: no cover - continuity is a nicety, never fatal
         return None
 
@@ -242,7 +245,7 @@ def _launch(
         )
     except isolation.IsolationUnavailable as exc:
         raise ExternalAgentError(
-            f"External engines are unavailable on this machine: {exc}"
+            f"Coding apps cannot be used on this computer: {exc}"
         ) from exc
     except isolation.IsolationRefused as exc:
         raise ExternalAgentError(str(exc)) from exc
@@ -341,6 +344,8 @@ def _empty_folder(session: AgentSession, executor: str) -> Path:
     name = hashlib.sha256(f"{executor}:{_neo_thread_scope(session)}".encode()).hexdigest()[:24]
     folder = data_root() / "workspaces" / _active_profile_id() / "apps" / name
     if not (folder / "README.md").is_file():
+        if not git_available():
+            raise ExternalAgentError(NO_GIT)
         folder.mkdir(parents=True, exist_ok=True, mode=private_dir_mode())
         run_git(folder, ["init"])
         run_git(folder, ["config", "--local", "user.name", "Neo"])
@@ -558,11 +563,14 @@ def run_step(
     settings = get_settings()
     if not chat_prefs.external_agents_enabled():
         raise ExternalAgentError(
-            "External engines are off for this profile. Turn them on from the engine "
-            "picker in Agent mode."
+            "Coding apps are switched off for this profile. Turn them on in Settings, under "
+            "Coding apps."
         )
 
+    from app.services.agent_core import copies
+
     session = _session(session_id)
+    copy = copies.of_repo(session.repo_id) if session.repo_id else None
     spec = detect.spec(executor)
     if spec is None:
         raise ExternalAgentError(f"Unknown executor '{executor}'.")
@@ -646,6 +654,7 @@ def run_step(
             {
                 "scoped_workspace": str(root),
                 "source_manifest_hash": scoped_copy.manifest_digest(root),
+                "source_executables": scoped_copy.executables(root),
                 "disclosure_id": approved.approval_id,
                 "disclosure_tags": sorted(approved.payload.label.tags),
             },
@@ -711,6 +720,7 @@ def run_step(
     granted = _granted_segments(session, objective) if approved is None else []
     payload = approved.payload if approved is not None else ext_disclosure.build_payload(
         objective=Labeled(objective, _objective_label(session)),
+        copy=copy,
         history=[] if resume_id else history,
         engine=executor,
         thread_id=resume_id or session.id,
@@ -816,11 +826,13 @@ def run_step(
     # Per-thread state, so an engine keeps its own transcripts and caches where no
     # other profile or thread can read them, and the user's real ~/.claude and
     # ~/.codex stay denied outright.
-    thread_home = _thread_state_dir(
-        _active_profile_id(), executor,
-        f"session:{session.id}" if approved is not None else _neo_thread_scope(session),
-    )
-    lending = run_files is not None and lend.possible(executor, resolved_mode)
+    scope = _neo_thread_scope(session)
+    if copy:
+        scope += f":copy:{copy['id']}"
+    if approved is not None:
+        scope = f"session:{session.id}"
+    thread_home = _thread_state_dir(_active_profile_id(), executor, scope)
+    lending = not copy and run_files is not None and lend.possible(executor, resolved_mode)
     sandbox_args = _sandbox_arguments(executor, root, run_files, resolved_mode, thread_home)
     if lending:
         sandbox_args += lend.arguments(executor, run_files)
@@ -898,6 +910,10 @@ def run_step(
         child_env.update(own_sandbox.environment(executor, thread_home))
     else:
         child_env["HOME"] = str(thread_home)
+    if copy:
+        child_env = copies.child_environment(copy, child_env)
+        if any(copies.without_folder(copy, arg) != arg for arg in argv):
+            raise ExternalAgentError("This engine needs access outside the copy.")
     timeout = float(settings.external_agent_timeout_seconds)
 
     if approved is not None and not disclosure_approvals.still_active(

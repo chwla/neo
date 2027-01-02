@@ -102,6 +102,12 @@ def _totals(records: list[dict], seconds: int, start: str) -> tuple[int, int]:
     return requests, tokens
 
 
+def seconds_left(seconds: int = 60, now: datetime | None = None) -> int:
+    """How long the window ``now`` falls in still lasts."""
+
+    return seconds - int((now or datetime.now(UTC)).timestamp()) % seconds
+
+
 def decision(
     records: list[dict], route_name: str, tokens: int, now: datetime | None = None
 ) -> dict:
@@ -116,19 +122,22 @@ def decision(
     current window could go unenforced. Selecting by window start makes an
     expired window simply stop matching, so a new window naturally starts from
     zero.
+
+    A request that is larger than a minute's tokens on its own goes when nothing else was
+    sent in that minute. It would never fit otherwise, and a long chat could not go on.
     """
     minute_start = window_key(60, now)
     day_start = window_key(86400, now)
     minute_requests, minute_tokens = _totals(records, 60, minute_start)
     daily_requests, _ = _totals(records, 86400, day_start)
-    blocked = (
-        minute_requests >= DEFAULT_RPM
-        or minute_tokens + tokens > DEFAULT_TPM
-        or daily_requests >= DEFAULT_DAILY
+    day_is_full = daily_requests >= DEFAULT_DAILY
+    blocked = day_is_full or minute_requests >= DEFAULT_RPM or (
+        minute_tokens > 0 and minute_tokens + tokens > DEFAULT_TPM
     )
     return {
         "allowed": not blocked,
         "reason": "soft route limit exceeded" if blocked else None,
-        "reset_estimate_seconds": 60 if blocked else 0,
+        "window": "day" if day_is_full else "minute",
+        "reset_estimate_seconds": seconds_left(86400 if day_is_full else 60, now) if blocked else 0,
         "route_name": route_name,
     }

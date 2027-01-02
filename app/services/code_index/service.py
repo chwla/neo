@@ -143,7 +143,7 @@ class CodeIndexService:
     def search(self, repo_id: str, query: str, limit: int = 50) -> list[dict]:
         self.get(repo_id)
         terms = [term for term in re.findall(r"[A-Za-z0-9_./-]{2,}", query.lower())][:12]
-        symbols, _ = store.list_symbols(repo_id, limit=500)
+        symbols, _ = store.list_symbols(repo_id, words=terms, limit=5_000) if terms else ([], 0)
         results = []
         for symbol in symbols:
             result = self._symbol_result(symbol, terms)
@@ -196,7 +196,10 @@ class CodeIndexService:
                         "line_end": None,
                     }
                 )
-        results.sort(key=lambda item: (-item["score"], item["relative_path"], item["name"]))
+        # What is called that comes before what only mentions it.
+        results.sort(key=lambda item: (
+            -item["score"], item["name"].lower() not in terms, item["relative_path"], item["name"]
+        ))
         return results[:limit]
 
     def routes(self, repo_id: str) -> list[dict]:

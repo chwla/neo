@@ -268,6 +268,271 @@ def audit_citations(
     )
 
 
+# ----------------------------------------------------------------------- sources as bullets
+#
+# A small model often answers in one sentence and then lists the pages it used: "- Smithsonian
+# Magazine (www.smithsonianmag.com) [4]". Neo writes that list itself, so the numbers go to the
+# sentence and the bullets go away.
+
+_BULLET_LINE = re.compile(r"^\s*(?:[-*\u2022]|\d{1,2}[.)])\s+(?P<said>.*\S)\s*$")
+_ENOUGH_OF_A_TITLE = 4
+
+
+def _names_only_a_page(said: str, above: set[str], pages: dict[int, SourceCitation]) -> bool:
+    cited = [int(n) for group in _MARKER.findall(said) for n in group.split(",")]
+    if not cited or any(n not in pages for n in cited):
+        return False
+    words = set(_norm(re.sub(r"\([^()]*\)", " ", _MARKER.sub(" ", said))).split())
+    if words <= above:
+        return True  # "- Mount Elbrus [1]", under the sentence that says so
+    for page in (pages[n] for n in cited):
+        host = re.sub(r"^https?://(?:www\.)?|/.*$", "", page.url)
+        if len(words) <= 8 and host and f"({host})" in said.replace("(www.", "("):
+            return True
+        title = set(_norm(page.title).split())
+        if words <= title and len(words) >= max(_ENOUGH_OF_A_TITLE, 0.6 * len(title)):
+            return True
+    return False
+
+
+#: "- [3] does not provide advice on treating a fever.", "indianagri.com does not mention rice.":
+#: tells of a page that was no help, and not of what was asked.
+_NO_HELP = re.compile(
+    r"^\s*(?:(?:[-*\u2022]|\d{1,2}[.)])\s+)?(?:\*\*)?(?:however, |but )?"
+    r"(?:(?:source )?\[\d+(?:\s*,\s*\d+)*\]|source \d+|(?:www\.)?[\w-]+(?:\.[\w-]+)*\.[a-z]{2,6})"
+    r"(?:\*\*)?:?(?:\s*(?:\[\d+\]|\([^()\n]{0,80}\)))?\s+(?:also |only )?"
+    r"(?:does|do|did)(?:\s+not|n't)\s+(?:\w+\s+)?(?:provide|contain|mention|offer|include|address|give|discuss|specify|say|state|"
+    r"answer|cover)\b",
+    re.I,
+)
+
+
+_NOTHING_THERE = re.compile(
+    r"\bno (?:mention|information|details?|data|advice|evidence)\b|"
+    r"\b(?:does|do|did)(?:\s+not|n't)\s+(?:\w+\s+)?(?:provide|contain|mention|offer|"
+    r"include|address|discuss|specify|cover)\b", re.I,
+)
+
+
+def tells_of_the_wrong_pages(body: str) -> bool:
+    """Whether an answer mostly goes through pages that hold nothing: cats and army rations, for
+    somebody who asks about the rice from yesterday."""
+
+    said = [part for part in re.split(r"(?<=[.!?\]])\s+|\n+", body[:6000]) if len(part) > 20]
+    empty = sum(1 for part in said if _NOTHING_THERE.search(part[:400]))
+    return empty >= 2 and empty * 3 >= len(said)
+
+
+def without_page_talk(body: str) -> str:
+    """``body`` without the sentences that only say that one page does not help."""
+
+    kept = []
+    for line in body.split("\n"):
+        parts = _SENTENCE_PARTS.split(line) if "not" in line or "n't" in line else [line]
+        left = "".join(
+            "" if n % 2 == 0 and _NO_HELP.match(part[:400]) else part
+            for n, part in enumerate(parts)
+        )
+        if left == line or not re.fullmatch(r"[\s*\u2022-]*(?:\d{1,2}[.)])?\s*", left):
+            kept.append(left if left == line else left.rstrip())
+    said = "\n".join(kept)
+    return said if said.strip() else body
+
+
+def fold_listed_sources(
+    body: str, citations: list[SourceCitation], sources: dict[int, str]
+) -> str:
+    """``body`` without bullets that only name a page. A list that says something stays."""
+
+    pages = {citation.index: citation for citation in citations}
+    lines = body.split("\n")
+    kept: list[str] = []
+    at = 0
+    while at < len(lines):
+        end, run = at, []
+        while end < len(lines) and (found := _BULLET_LINE.match(lines[end])) is not None:
+            run.append(found["said"])
+            end += 1
+        above = next((n for n in range(len(kept) - 1, -1, -1) if kept[n].strip()), None)
+        text = kept[above].rstrip() if above is not None else ""
+        if not run or not text or text.endswith(":") or text.lstrip().startswith(("#", "|")) or (
+            _BULLET_LINE.match(text)
+        ) or not all(_names_only_a_page(said, set(_norm(text).split()), pages) for said in run):
+            kept.extend(lines[at : max(end, at + 1)])
+            at = max(end, at + 1)
+            continue
+        if not _MARKER.search(text):
+            cited = [int(n) for said in run for group in _MARKER.findall(said)
+                     for n in group.split(",")]
+            last = re.split(r"(?<=[.!?])\s+", text)[-1]
+            figures = {value for value in _values(last) if value > _SMALLEST_FIGURE}
+            names = {start for name in sentence_anchors(last).hard for start in _name_starts(name)}
+            holds = [n for n in dict.fromkeys(cited) if (
+                figures & _values(sources.get(n, "")) if figures
+                else names & _name_starts(sources.get(n, ""))
+            )]  # fmt: skip
+            marker = ", ".join(str(n) for n in sorted((holds or cited[:1])[:2]))
+            head, tail = _TRAILING.match(text).groups()
+            kept[above] = f"{head.rstrip()} [{marker}]{tail}"
+        at = end
+    return "\n".join(kept)
+
+
+# ------------------------------------------------------------------------------ figures
+#
+# A model can write "[1]" after a figure that stands in none of the pages it was shown. The
+# marker makes an invented number look checked, so it goes when most figures of its sentence are
+# not in what the model read. Half of them may be worked out, such as miles beside kilometres. A
+# year alone holds nothing up where the sentence has other figures. The same goes for a name.
+
+_FIGURE = re.compile(
+    r"(?<![\w.,])(\d[\d.,\u00a0\u202f']*\d|\d)(?:\s?(k|m|bn|mio|mrd|lakhs?|crores?|hundred|thousand|"
+    r"tausend|mil|millones|million(?:en|s)?|milli?ard(?:e|en|s)?|billion(?:s)?|trillion(?:s)?)\b)?",
+    re.I,
+)
+_TIMES = {
+    "k": 1e3, "m": 1e6, "bn": 1e9, "mio": 1e6, "mrd": 1e9, "lakh": 1e5, "crore": 1e7,
+    "hundred": 1e2, "thousand": 1e3, "tausend": 1e3, "mil": 1e3, "million": 1e6,
+    "millones": 1e6, "millionen": 1e6, "milliard": 1e9, "miliard": 1e9, "billion": 1e9,
+    "trillion": 1e12,
+}  # fmt: skip
+_CLOCK = re.compile(
+    r"\b\d{1,2}[:.]\d\d\s?(?:[ap]\.?m\b\.?|uhr|h)|\b\d{1,2}:\d\d\b|\b\d{1,2}\s?[ap]\.?m\b", re.I
+)
+_ROUGHLY = re.compile(
+    r"\b(?:about|around|approximately|approx|roughly|nearly|almost|over|under|more than|less than|"
+    r"up to|some|etwa|rund|circa|ca|environ|unos|cerca)\b|~", re.I,
+)
+#: Smaller ones are counts ("3 kinds"), which a page writes as words or not at all.
+_SMALLEST_FIGURE = 12
+
+
+def _values(text: str) -> set[float]:
+    """Every value that the figures in a text can stand for: "1.973" is two numbers."""
+
+    found: set[float] = set()
+    for digits, word in _FIGURE.findall(text):
+        plain = re.sub(r"[\u00a0\u202f']", "", digits)
+        if len(plain) > 25:  # no figure anybody would check
+            continue
+        readings = {re.sub(r"[.,]", "", plain)}
+        if re.fullmatch(r"[\d.,]*\d[.,]\d{1,2}|\d{1,3}[.,]\d+", plain):
+            whole, part = re.split(r"[.,](?=\d+$)", plain)
+            readings.add(f"{re.sub(r'[.,]', '', whole) or 0}.{part}")
+            if re.search(r"[.,]\d{1,2}$", plain):  # never a mark between thousands
+                readings.discard(re.sub(r"[.,]", "", plain))
+        word = word.lower()
+        times = _TIMES.get(word) or _TIMES.get(word.rstrip("s"), 1)
+        found |= {float(reading) * times for reading in readings}
+        if word in {"m", "k", "mil"}:  # also metres
+            found |= {float(reading) for reading in readings}
+    return found
+
+
+#: "The Spanish team" is no name to look for where the page says Spain.
+_OF_A_LAND = re.compile(r"(?:ish|ese|[aei]an|[cm]an|ench|utch|iss|reek|[aeq]i)s?$")
+
+
+def _in_english(text: str) -> bool:
+    words = _norm(text[:20_000]).split()
+    return 7 * sum(word in _COMMON for word in words) >= len(words) > 0
+
+
+def _name_starts(text: str) -> set[str]:
+    """How its words begin: "Argentina" and "Argentinian" begin alike."""
+
+    return {word[:5] for word in _norm(text).split() if len(word) > 2}
+
+
+#: "She is 41 years old", and in the other languages of most questions. "$25" is no age, though
+#: a page on a museum from 2002 holds the year for it.
+_OF_AGE = re.compile(
+    r"\b(?:aged?|old|turn(?:s|ed|ing)|birthday|alt|jahre|ans|a\u00f1os|anni|anos|jaar|saal|umar)\b|"
+    r"\b\d{1,3}-year|\u0938\u093e\u0932|\u0909\u092e\u094d\u0930", re.I,
+)
+
+
+def without_invented_figures(
+    body: str,
+    evidence: str,
+    *,
+    asked: str = "",
+    year: int | None = None,
+    sources: dict[int, str] | None = None,
+) -> tuple[str, int]:
+    """``body`` with the markers taken off sentences whose figures no source holds, and how many.
+
+    A sentence without figures is held to its names: "won by Argentina [1]". With ``sources``, a
+    marker that stands for the wrong page is moved to the one that holds what is said.
+    """
+
+    shown = _values(evidence)
+    given = _values(asked)
+    pages = {n: (_values(text), _name_starts(text)) for n, text in (sources or {}).items()}
+    # Names are written another way in another language, and German gives every noun a capital.
+    by_name = all(_in_english(text) for text in (body, *(sources or {0: evidence}).values()))
+    names_shown = _name_starts(evidence) if by_name else set()
+    names_asked = _name_starts(asked)
+    dropped = 0
+
+    def is_year(value: float) -> bool:
+        return value == int(value) and 1800 <= value <= 2100
+
+    def held(value: float, leeway: float, among: set[float], of_age: bool) -> bool:
+        if value in among:
+            return True
+        if of_age and year and 0 < value < 130 and {year - value, year - value - 1} & among:
+            return True  # an age, where the page has the year of birth
+        if is_year(value):
+            return False  # the one or another, never nearly
+        return any(abs(value - other) <= leeway * value for other in among)
+
+    def sentence(part: str) -> str:
+        nonlocal dropped
+        cited = [int(n) for group in _MARKER.findall(part) for n in group.split(",")]
+        if not cited:
+            return part
+        said = _CLOCK.sub(" ", _MARKER.sub(" ", re.sub(r"^\s*\d+[.)]\s", "", part)))
+        figures = {
+            value for value in _values(said) - given
+            if value > _SMALLEST_FIGURE or value != int(value)
+        }  # fmt: skip
+        leeway = 0.1 if _ROUGHLY.search(said) else 0.01
+        of_age = _OF_AGE.search(f"{said} {asked}") is not None
+        figures = {value for value in figures if not is_year(value)} or figures
+        names: set[str] = set()
+        if not figures and by_name:
+            plain = re.sub(r"[*_#>\[\]()]|^\s*[-+]\s", " ", said)
+            named = [name for name in sentence_anchors(plain).hard if not name[:1].isdigit()]
+            named = [word for name in named for word in name.split() if not _OF_A_LAND.search(word)]
+            names = _name_starts(" ".join(named)) - names_asked
+
+        def held_in(values: set[float], starts: set[str]) -> bool:
+            if figures:
+                found = sum(held(value, leeway, values, of_age) for value in figures)
+                return 2 * found >= len(figures)
+            return bool(names & starts)
+
+        if not figures and not names:
+            return part
+        if not held_in(shown, names_shown):
+            dropped += 1
+            return re.sub(rf"[ \t]*{_MARKER.pattern}", "", part)
+        if any(n not in pages or held_in(*pages[n]) for n in cited):
+            return part
+        right = next((n for n, page in pages.items() if held_in(*page)), None)
+        if right is None:
+            return part
+        first = _MARKER.search(part)
+        rest = re.sub(rf"[ \t]*{_MARKER.pattern}", "", part[first.end() :])
+        return f"{part[: first.start()]}[{right}]{rest}"
+
+    # A marker may follow the full stop that it belongs to: "... a day. [1]".
+    parts = re.split(r"((?<=[.!?])\s+(?!\[\d)|(?<=\])\s+(?=[A-Z])|\n+)", body)
+    edited = "".join(part if n % 2 else sentence(part) for n, part in enumerate(parts))
+    return (edited.rstrip() if dropped else edited), dropped
+
+
 # --------------------------------------------------------------------------- attachment
 #
 # A small model often answers correctly from the evidence and leaves out the [n]

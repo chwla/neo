@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -22,6 +23,17 @@ def manifest_digest(root: Path) -> str:
     manifest = _manifest(root)
     encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def executables(root: Path) -> list[str]:
+    """The files that may be run as programs. The manifest only knows what stands in them."""
+
+    return sorted(
+        path.relative_to(root).as_posix()
+        for current, _dirs, files in os.walk(root, followlinks=False)
+        for path in (Path(current) / name for name in files)
+        if path.lstat().st_mode & 0o111 and not path.is_relative_to(root / ".git")
+    )
 
 
 def create(source: Path, *, profile_id: str, session_id: str) -> Path:

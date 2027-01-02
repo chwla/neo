@@ -201,8 +201,10 @@ def _stored_note_label(profile_id: str, source_id: str) -> Label:
 
 def _payload(
     *, profile_id: str, engine: str, thread_id: str, objective: str, source_id: str,
-    source_text: str, source_kind: str = "chat_message",
+    source_text: str, source_kind: str = "chat_message", chat_id: int,
 ) -> Payload:
+    from app.services.agent_core import copies
+
     source_tag = f"note:{source_id}" if source_kind == "note" else f"chat:{source_id}"
     source_label = Label.private(source_tag)
     if source_kind == "note":
@@ -221,6 +223,7 @@ def _payload(
         ttl_seconds=PREVIEW_LIFETIME_SECONDS,
     )
     return build_payload(
+        copy=copies.of_chat(chat_id),
         objective=Labeled(objective, public(f"user_input:{thread_id}")),
         engine=engine,
         thread_id=thread_id,
@@ -272,7 +275,7 @@ def preview(
     payload = _payload(
         profile_id=profile_id, engine=engine, thread_id=request_id,
         objective=objective.strip(), source_id=source_id, source_kind=source_kind,
-        source_text=source_text,
+        source_text=source_text, chat_id=chat_id,
     )
     if len(payload.segments) != 2 or payload.withheld:
         raise DisclosureApprovalError("payload_not_authorized")
@@ -404,7 +407,7 @@ def consume_for_run(
             profile_id=profile_id, engine=engine, thread_id=session_id,
             objective=objective.strip(), source_id=row["source_id"],
             source_kind=row["source_kind"],
-            source_text=source_text,
+            source_text=source_text, chat_id=chat_id,
         )
         if payload.content_hash != row["payload_hash"] or payload.text != row["payload_text"]:
             raise DisclosureApprovalError("payload_changed_preview_again")

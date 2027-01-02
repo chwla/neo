@@ -32,9 +32,10 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
+from app.core.output import Kept, read_parts
 from app.core.paths import remove_tree
 from app.services.isolation import environment, procs
 from app.services.isolation.attest import AttestationFailed
@@ -69,7 +70,6 @@ class RunResult:
     quarantine_reason: str = ""
     survivors: tuple = ()
     killed: tuple = ()
-    lines: list = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -594,15 +594,12 @@ def _spawn(
             result.quarantined = True
             result.quarantine_reason = str(exc)
 
-    stderr_chunks: list[str] = []
+    kept_errors = Kept(64 * 1024, 128 * 1024)
 
     def drain() -> None:
         try:
-            for line in process.stderr:
-                if sum(len(c) for c in stderr_chunks) < 64 * 1024:
-                    stderr_chunks.append(
-                        line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
-                    )
+            for part in read_parts(process.stderr):
+                kept_errors.add(part)
         except (OSError, ValueError):
             pass
 
@@ -663,10 +660,9 @@ def _spawn(
     watcher = threading.Thread(target=watch, name="neo-iso-watch", daemon=True)
     watcher.start()
 
-    out: list[str] = []
+    out = Kept()
     binary_out: list[bytes] = []
     binary_size = 0
-    lines: list[str] = []
     try:
         if raw_stdout:
             while chunk := process.stdout.read(64 * 1024):
@@ -676,16 +672,16 @@ def _spawn(
                     process.kill()
                     break
                 binary_out.append(chunk)
+        elif on_line is None:
+            for part in read_parts(process.stdout):
+                out.add(part)
         else:
             for raw in process.stdout:
-                line = raw.rstrip("\n")
-                out.append(raw)
-                lines.append(line)
-                if on_line is not None:
-                    try:
-                        on_line(_parse(line))
-                    except Exception:  # pragma: no cover - a parse slip is not fatal
-                        _LOG.warning("isolation_on_line_failed", exc_info=True)
+                out.add(raw)
+                try:
+                    on_line(_parse(raw.rstrip("\n")))
+                except Exception:  # pragma: no cover - a parse slip is not fatal
+                    _LOG.warning("isolation_on_line_failed", exc_info=True)
     except (OSError, ValueError):
         pass
     finally:
@@ -709,12 +705,11 @@ def _spawn(
     result.exit_code = process.returncode
     result.stdout_bytes = b"".join(binary_out)
     result.stdout = (
-        result.stdout_bytes.decode("utf-8", errors="replace") if raw_stdout else "".join(out)
+        result.stdout_bytes.decode("utf-8", errors="replace") if raw_stdout else out.text()
     )
-    result.stderr = "".join(stderr_chunks).strip()
+    result.stderr = kept_errors.text().strip()
     result.timed_out = state["timed_out"]
     result.cancelled = state["cancelled"]
-    result.lines = lines
     return result
 
 

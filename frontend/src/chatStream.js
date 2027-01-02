@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { entryFromEvent } from "./AgentTurn.jsx";
 
+//: Said on the page when a reminder is due or was put away in another one.
+export const REMINDER_EVENT = "neo:reminder";
+
 const TERMINAL_EVENTS = new Set([
   "run.completed",
   "run.failed",
@@ -321,6 +324,10 @@ export function useChatStreams({ onTurnEnd, onWorkflow, onWaiting, onAsk, onNews
       if (event.type.startsWith("workflow.")) {
         // About the run, not about a reply: it must not look like one being written.
         workflowRef.current?.(event.chat_id, event);
+        return;
+      }
+      if (event.type === "reminder.due") {
+        window.dispatchEvent(new Event(REMINDER_EVENT));
         return;
       }
       if (event.type.startsWith("research.")) {

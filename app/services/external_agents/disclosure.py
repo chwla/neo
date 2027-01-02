@@ -197,6 +197,7 @@ def build_payload(
     change_summary: Labeled | None = None,
     granted: list[Labeled] | None = None,
     grants: GrantStore | None = None,
+    copy: dict | None = None,
 ) -> Payload:
     """Assemble one engine's input, dropping anything it is not authorized to see."""
 
@@ -243,6 +244,11 @@ def build_payload(
     )
     task = "\n\n".join(f"Your task:\n{s.text.strip()}" for s in objective_segments)
     text = f"{preamble}\n\n---\n\n{task}" if preamble and task else (task or preamble)
+
+    if copy:
+        from app.services.agent_core import copies
+
+        text = copies.without_folder(copy, f"{copies.instructions(copy)}\n\n{text}")
 
     label = join(*[s.label for s in kept]) if kept else Label.unknown("empty_payload")
     return Payload(

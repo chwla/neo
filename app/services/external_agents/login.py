@@ -181,10 +181,10 @@ def start(executor: str) -> dict[str, Any]:
     from app.services import chat_prefs
 
     if executor not in detect.SPECS:
-        raise ExternalAgentError(f"Unknown engine '{executor}'.")
+        raise ExternalAgentError(f"Neo does not know the coding app '{executor}'.")
     if not chat_prefs.external_agents_enabled():
         raise ExternalAgentError(
-            "External engines are off for this profile. Turn them on before signing in."
+            "Coding apps are switched off for this profile. Turn them on, then sign in."
         )
     name = detect.SPECS[executor].name
     binary = detect.resolve_binary(executor)

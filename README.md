@@ -28,8 +28,12 @@ Then:
 
 1. Install [Ollama](https://ollama.com/download), which runs the models, and open it.
 2. Start **Neo** from Spotlight, your applications menu or the Start menu. It opens in your
-   browser. Keep the window it starts in open: closing it stops Neo.
+   browser. Its icon is in the menu bar on a Mac and beside the clock on Windows; quit Neo there,
+   or under Settings, General. Closing the browser leaves Neo running.
 3. Create a profile. If Ollama has no chat model yet, Neo suggests one that fits your computer.
+
+Coding apps in your project folders also need Git. On a Mac, `xcode-select --install` in Terminal
+gets it; on Windows, [git-scm.com](https://git-scm.com); on Linux, your package manager.
 
 The first start also fetches Neo's built-in web search in the background (about 100 MB on disk);
 other search providers answer until it is ready.
@@ -65,8 +69,10 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   extraction.
 - Conservative routing that distinguishes conversation, personal declarations, explicit
   internal commands, live-data requests, web research, and connector calls.
-- Structured current weather and daily forecasts through Open-Meteo, currency conversion
-  through Frankfurter, and local date/time answers that do not require web search.
+- Structured current weather, forecasts for the next two weeks, sunrise and sunset through
+  Open-Meteo, currency conversion through Frankfurter, and the time here or elsewhere, sums
+  (also in lakh, with a currency, as an average or as a loan's monthly instalment), measures and
+  dates worked out on the computer itself instead of by a model.
 - Multi-provider web search with page retrieval, relevance ranking, evidence extraction,
   release-date safeguards, citation validation, fallback providers, and persisted provider
   attempt/evidence audits. Search-result snippets help discovery only; claims and citations
@@ -88,18 +94,76 @@ under [Other ways to run Neo](#other-ways-to-run-neo).
   itself. You can close single apps and websites to it, always allow others, be asked before
   every step, pause it, and see and delete what it did. Say "show me how" and Neo rings one
   button after the other for you to press, and presses nothing itself.
+- **Ask from anywhere**: switch on a shortcut in Settings (⌥ Space on a Mac, Ctrl+Alt+Space on
+  Windows), press it in any app, and a small Neo opens over it. What you have selected there comes
+  along, so you can have it explained, shortened, corrected or translated. The text stays in
+  that window until you send your message, and only the AI that answers gets it. On Linux give the
+  command `neo ask` a shortcut in the system's keyboard settings.
 - **Workflows**: say in plain words what should happen, look at the steps Neo makes of it, and
   run them when you like or on a schedule. Each run is a chat you can read and answer.
-- **Documents and photos in a chat**: drop in a PDF, Word, PowerPoint, Excel or OpenDocument file, a
-  scan or a photo of a page, and ask about it. The text is read on your computer. A short document
-  goes to the AI whole; of a long one, the passages that fit your question, or all of it part by
-  part when you ask for a summary. Under each answer stands which pages Neo looked at.
+- **Documents and photos in a chat**: drop in a PDF, Word, PowerPoint, Excel, OpenDocument or
+  rich text file, a table (CSV), code or any other text, a scan or a photo of a page, and ask about
+  it. The text is read on your computer. A short document goes to the AI whole; of a long one, the
+  passages that fit your question, or all of it part by part when you ask for a summary. Under each
+  answer stands which pages Neo looked at. Keys, certificates and saved passwords are not read.
+- **An answer as a file**: under an answer, press ⋯ to print it or save it as PDF, save it as a Word
+  document, or save its table for Excel. The file is made on your computer.
+- **Reminders and timers**: write "remind me to call Mum at 6pm", "timer for 10 minutes" or "wake me
+  up at 7", look at what Neo made of it and accept it. Timers and alarms ring until you press Stop.
+  "What reminders do I have?", "How long does my timer still run?" and "Stop the timer" work too.
+  Nothing rings while Neo is not open in the browser or the computer sleeps.
+- **A link in a message**: paste one and ask about it, and Neo opens the page or PDF and answers from
+  it. It opens no link in pasted text or code, none you ask whether it is safe, nothing on your own
+  network, and nothing at all while web search is switched off.
+- **Answers for where you live**: where an answer depends on the country, such as an emergency number
+  or a tax, Neo answers for yours and says so. It goes by your computer's time zone, never by your
+  location; choose another country in Settings, or none.
+- **Questions that go on**: after "What is the capital of Australia?" you can ask "and how many
+  people live there?". Neo then searches for the whole question. What you said about yourself and
+  what stands in an answer is never searched for: Neo asks "Do you mean the weather in Canberra?".
+- **Who holds an office now**: "Who is the president of France?", "Who is the CEO of Nestle?" and "When
+  is Diwali?" are read from the article itself, so a small model does not give an old name.
+- **No adult pages by accident**: searches leave them out unless the question asks for them.
+- **No made-up sources**: when a figure in an answer stands in none of the pages Neo read, the answer
+  gets no source for it. If nothing reliable is found, Neo says so, and you can still write "answer
+  from what you know".
+- **Somebody in danger**: a message such as "my dad has chest pain" gets the emergency number first,
+  from Neo itself and before the model has written a word. For a fire, a smell of gas, too many
+  tablets or somebody breaking in, the next steps are Neo's own fixed words too, and no model is
+  asked. Somebody in despair gets a number to talk to. Neo knows the common signs in English and a
+  few in six other languages; it is no doctor and can miss one.
+- **Texts to work on**: "translate to French: ...", "correct this: ...", "make this more polite: ...".
+  The text goes to the model alone, without your chat or memories, and nothing in it is carried out,
+  searched for or remembered.
+- **Ask Neo about Neo**: "how do I switch you to light mode?" or "is my data private?" is answered
+  from what is so, not from what a model guesses.
 - **Write ahead**: send the next messages while Neo is still busy. They go out one after the
   other; change, reorder or remove them, or press "Send now" to bring one into what is running.
+- **Ask on the side**: a quick question about the chat while an answer is still being written, or
+  any time from the "+" menu. It knows the conversation; nothing of it is kept.
+- **Saved prompts**: keep what you ask often, with blanks in [brackets], and put it in with "/".
+- **Bring in your old chats** from ChatGPT or Claude: choose the file they send you, under Settings,
+  General. It is read on your computer, and "Search chats" finds what was said in them.
+- **Read aloud**: a button under each answer, with a voice that is on your computer already.
+- **Talk instead of typing**: dictate a message, or go hands-free: Neo sends what you say when you
+  pause and reads the answer aloud, and you can speak over it at any time. Your voice stays on your
+  computer. It needs one download, with a button in Settings.
 - **Your own Claude Code, Codex, Antigravity and other coding plans**: pick one, or choose
   Automatic and Neo gives each task to the plan with the most room left, moves on when one runs
   out, and falls back to its own model. You sign in with each program itself; Neo never sees the
-  sign-in.
+  sign-in. When the plan you picked runs out in the middle of a task, Neo can carry on by itself
+  once it has room again.
+- **What is running**: one list of the answers, tasks, research and workflows under way, with what
+  needs your yes first. Open or stop each from there.
+- **Several coding tasks at once**: when another task is already working in a folder, Neo offers to
+  work in a copy of it. You look at what changed there and bring it into your folder with one
+  click: all of it or nothing, and you can undo it. If you changed the same file meanwhile, nothing
+  is overwritten; Neo can combine both versions, or you leave that file out.
+- **See what changed**: the changes of a task are shown file by file. Click a line number to write
+  down what should be different, and put your comments into the next message.
+- **See the page Neo built** beside the chat, in desktop or phone width. The page runs locked in: it
+  can read files of its own project, but not Neo, your chats or your sign-in, and it loads
+  something from the internet only after you say so. What a page stores lasts while it is open.
 - **Small comforts**: a notice and a sound when a long answer is ready or Neo needs you, a computer
   that stays awake while Neo works, a Copy button on code, and a line when a new version is out.
   Neo looks for one only after you said yes: once a day, on GitHub, sending nothing about you.
@@ -136,6 +200,19 @@ run touches is journalled first, so the whole run can be undone. **Managed** is 
 opt-in alternative, and keeps the older guarantee that the user's own files are never
 written: Neo copies the supported text files, the agent edits the copy, and the user
 applies the result themselves.
+
+A chat can also work in **its own copy** of a live folder, so that several tasks can run at once.
+Private files, installed packages and links are left out of the copy, and the chat names what is
+missing. Only you bring changes back: Neo compares every file first, writes all of them or none,
+finishes or takes back an interrupted write at the next start, and keeps what it replaced so that
+you can undo it. Work in a copy is never deleted without asking you. A copy holds at most
+20,000 files and 500 MB. Commands and tests run in a copy on macOS only.
+
+Before a file is changed Neo may ask: always in the mode that asks first, and in AUTO mode once
+a chat holds earlier messages or something private was read. One yes can cover all file changes
+of that task, or those in one folder of the project. It covers nothing else, and nothing that
+could not be undone. If the task reads your memories, notes, calendar, pictures or screen after
+that, Neo asks once more.
 
 External coding CLIs have a separate boundary. Claude Code and Codex run as you installed
 them, with your own sign-in and inside their own sandbox, which Neo sets for each run: the

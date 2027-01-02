@@ -5,6 +5,7 @@ import re
 import uuid
 from pathlib import Path
 
+from app.core.child_env import NO_GIT
 from app.core.config import get_settings
 from app.services.agent_core import store as agent_store
 from app.services.chat_intent import is_internal_chat_command
@@ -151,7 +152,7 @@ class GitService:
                 "default_branch": state.get("default_branch") if state else None,
                 "changed_files": [],
                 "clean": True,
-                "error": "Git is not installed in this runtime.",
+                "error": NO_GIT,
             }
         if not state or not state["git_initialized"]:
             return {
@@ -204,7 +205,7 @@ class GitService:
             raise ValueError("Git initialization requires confirm=true.")
         repo = self._repo(repo_id)
         if not git_available():
-            raise RuntimeError("Git is not installed in this runtime.")
+            raise RuntimeError(NO_GIT)
         existing = store.get_git_repo(repo_id)
         if existing and existing["git_initialized"]:
             checkpoints, _ = store.list_checkpoints(repo_id=repo_id, limit=1)
@@ -663,37 +664,37 @@ class GitContextService:
         checkpoints, _ = store.list_checkpoints(limit=5)
         if not checkpoints:
             return (
-                "There are no stored Git checkpoints yet. Open the repository Git / "
-                "Checkpoints panel to initialize or create one explicitly."
+                "There are no points to go back to yet. Open the folder's page under Settings, "
+                "Advanced, Repositories, and choose Go back to start keeping them."
             )
         latest = checkpoints[0]
         files = ", ".join(item.get("path", "") for item in latest["changed_files"][:10])
         return (
-            f"Latest checkpoint: {latest['title']} ({latest['commit_sha'][:12]}), "
+            f"The last point to go back to is {latest['title']} ({latest['commit_sha'][:12]}), "
             f"status {latest['status']}. Files: {files or 'none recorded'}. "
-            "Commit and restore actions require explicit confirmation in the Git panel."
+            "To keep another or to go back, open the folder's page and choose Go back."
         )
 
     @staticmethod
     def _answer_status(repo_id: str | None) -> str:
         if not repo_id:
-            return "No repository is attached to this chat. Attach one to check its Git status."
+            return "No folder is connected to this chat. Connect one to see what has changed in it."
         try:
             status = GitService().status(repo_id)
         except LookupError:
-            return "The repository attached to this chat is unavailable. Select a repository again."
+            return "The folder connected to this chat is not there any more. Choose one again."
         except (OSError, RuntimeError, ValueError):
-            return "I couldn't read this repository's Git status. Check it in the Git panel."
+            return "Neo could not read this folder's Git status. Its page, under Go back, says why."
         if not status["available"]:
-            return "Git is not installed in this runtime."
+            return NO_GIT
         if not status["initialized"]:
-            return "Neo Git checkpoints are not initialized for the attached repository."
+            return "Neo keeps no points to go back to for this folder yet."
         branch = status["default_branch"] or "detached HEAD"
         if status["clean"]:
-            return f"Git status for the attached repository ({branch}): working tree clean."
+            return f"Git status of the connected folder ({branch}): nothing has changed."
         changes = len(status["changed_files"])
         noun = "file" if changes == 1 else "files"
-        return f"Git status for the attached repository ({branch}): {changes} changed {noun}."
+        return f"Git status of the connected folder ({branch}): {changes} changed {noun}."
 
 
 def _context_text(checkpoints: list[dict]) -> str:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 from app.services.agent_core import events, store
@@ -144,6 +145,28 @@ def last_used(chat_id: str | None, *, before: str | None = None) -> str | None:
     return None
 
 
+def worked_last(run: dict) -> str:
+    """The engine a task ended with. One that hands over keeps the name of its first."""
+
+    now = str((run.get("handoff") or {}).get("executor") or "")
+    return now if now in detect.SPECS else str(run.get("executor") or "")
+
+
+def just_ran_out(chat_id: str | None, *, before: str | None = None) -> str | None:
+    """The engine whose plan ended this chat's last task, until that plan has room again. The
+    figures can be older than that end, and then it would look as if there were some left."""
+
+    rows = store.list_sessions(chat_id=chat_id, limit=2) if chat_id else []
+    last = next((row for row in rows if row.get("id") != before), None)
+    if last is None or last.get("status") != "failed" or last.get("executor") not in detect.SPECS:
+        return None
+    if not used_up(f"{last.get('error') or ''}\n{last.get('summary') or ''}"):
+        return None
+    who = worked_last(last)
+    again = usage.free_again(who)
+    return who if again is not None and again > time.time() else None
+
+
 def first(
     *, mode: str, chat_id: str | None, repo_id: str | None, apps: bool = False
 ) -> str:
@@ -163,8 +186,9 @@ def first(
             snapshot.ensure_git_worktree(repo_root(repo_id))
     except Exception:  # Neo can work in a folder the engines cannot
         return NEO
+    out = just_ran_out(chat_id)
     found = _fit(choices(mode=mode, current=last_used(chat_id)), mode, apps)
-    return found[0].executor if found else NEO
+    return next((one.executor for one in found if one.executor != out), NEO)
 
 
 def apps_blocked(
@@ -185,6 +209,10 @@ def _fit(found: list[Choice], mode: str, apps: bool) -> list[Choice]:
     from app.services.computer import lend
 
     return [one for one in found if lend.possible(one.executor, mode)] if apps else found
+
+
+def used_up(reason: str) -> bool:
+    return bool(_USED_UP.search(reason))
 
 
 def moves_on(executor: str, reason: str) -> str | None:
@@ -271,7 +299,7 @@ def run_auto(session_id: str, objective: str) -> RunOutcome | None:
     repo_id = session.get("repo_id")
     apps = not repo_id or bool((session.get("handoff") or {}).get("apps"))
     before = snapshot.capture(repo_root(repo_id)) if repo_id else None
-    tried: set[str] = set()
+    tried: set[str] = {just_ran_out(session.get("chat_id"), before=session_id) or ""}
     current = last_used(session.get("chat_id"), before=session_id)
     previous_name: str | None = None
     done: str | None = None
@@ -301,7 +329,7 @@ def run_auto(session_id: str, objective: str) -> RunOutcome | None:
                 "name": choice.name,
                 "role": "Continue" if previous_name else "Automatic",
                 "why": choice.why,
-                "index": len(tried) - 1,
+                "index": len(tried) - 2,
             },
         )
         _say(session_id, f"Using {choice.name}: {choice.why}.", executor=choice.executor)
@@ -332,4 +360,6 @@ def run_auto(session_id: str, objective: str) -> RunOutcome | None:
         previous_name = choice.name
 
 
-__all__ = ["AUTO", "NEO", "Choice", "choices", "first", "last_used", "moves_on", "run_auto"]
+__all__ = [
+    "AUTO", "NEO", "Choice", "choices", "first", "last_used", "moves_on", "run_auto", "used_up",
+]

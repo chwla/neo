@@ -25,14 +25,17 @@ from app.api.routes.accounts import router as accounts_router
 from app.api.routes.agent_framework import router as agent_framework_router
 from app.api.routes.agent_sessions import router as agent_sessions_router
 from app.api.routes.appearance import router as appearance_router
+from app.api.routes.aside import router as aside_router
 from app.api.routes.bundles import router as bundles_router
 from app.api.routes.calendar import router as calendar_router
 from app.api.routes.chat import router as chat_router
+from app.api.routes.chat_copies import router as chat_copies_router
 from app.api.routes.code_index import router as code_index_router
 from app.api.routes.command_sandbox import router as command_sandbox_router
 from app.api.routes.computer import router as computer_router
 from app.api.routes.context_memory import router as context_memory_router
 from app.api.routes.continuity import router as continuity_router
+from app.api.routes.desk import router as desk_router
 from app.api.routes.evaluation import router as evaluation_router
 from app.api.routes.external_agents import router as external_agents_router
 from app.api.routes.files import router as files_router
@@ -53,6 +56,9 @@ from app.api.routes.memory_retrieval import router as memory_retrieval_router
 from app.api.routes.model_compare import router as model_compare_router
 from app.api.routes.native_runtime import router as native_runtime_router
 from app.api.routes.notes import router as notes_router
+from app.api.routes.old_chats import router as old_chats_router
+from app.api.routes.pages import is_page_read, page_source
+from app.api.routes.pages import router as pages_router
 from app.api.routes.patches import router as patches_router
 from app.api.routes.performance import router as performance_router
 from app.api.routes.projects import router as projects_router
@@ -60,6 +66,8 @@ from app.api.routes.provider_runtime import router as provider_runtime_router
 from app.api.routes.repos import router as repos_router
 from app.api.routes.research import router as research_router
 from app.api.routes.rules import router as rules_router
+from app.api.routes.running import router as running_router
+from app.api.routes.saved_prompts import router as saved_prompts_router
 from app.api.routes.search import router as search_router
 from app.api.routes.security import router as security_router
 from app.api.routes.sidebar_nav import router as sidebar_nav_router
@@ -139,6 +147,10 @@ PUBLIC_API_PREFIXES = (
     "/api/health",
     # Called by a program Neo started, which shows a secret of its own (``computer/lend.py``).
     "/api/computer/lent",
+    # The small window's way in, with an address that works once (``services/desk.py``).
+    "/api/desk/enter",
+    # "neo ask", which shows the key from the data folder.
+    "/api/desk/ask",
 )
 
 # Only the JSON APIs are gated. The SPA shell, /assets, the service worker and the
@@ -273,6 +285,12 @@ class NoStoreMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         response = await call_next(request)
+        if is_page_read(request):
+            # Keep the page sandbox and allow only its opaque origin, even with dev CORS.
+            response.headers["Access-Control-Allow-Origin"] = "null"
+            if "Access-Control-Allow-Credentials" in response.headers:
+                del response.headers["Access-Control-Allow-Credentials"]
+            return response
         # On every response: no MIME sniffing (a stored upload must never be read as
         # HTML), no framing by another site (clickjacking), and no URLs -- which can
         # carry ids -- leaking to sites the interface links to.
@@ -283,7 +301,7 @@ class NoStoreMiddleware(BaseHTTPMiddleware):
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                 "img-src 'self' data: blob:; font-src 'self' data:; "
-                "connect-src 'self'; object-src 'none'; frame-src 'none'; "
+                f"connect-src 'self'; object-src 'none'; frame-src {page_source(request)}; "
                 "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
             )
         if _within(request.url.path, PROTECTED_PREFIXES):
@@ -314,6 +332,8 @@ class ProfileSessionMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request, call_next):
+        if is_page_read(request):
+            return await call_next(request)
         # A CORS preflight carries no cookies; CORSMiddleware answers it.
         # Public static assets and the SPA shell need no registry lookup.
         if request.method == "OPTIONS" or not _within(request.url.path, PROTECTED_PREFIXES):
@@ -324,7 +344,9 @@ class ProfileSessionMiddleware(BaseHTTPMiddleware):
         if session is None:
             if requires_authenticated_profile(request.url.path):
                 return JSONResponse(
-                    status_code=401, content={"detail": "authenticated_profile_required"}
+                    status_code=401,
+                    content={"detail": "authenticated_profile_required"},
+                    headers={"X-Neo-Signed-Out": "1"},
                 )
             return await call_next(request)
         # All tabs share one session. A page still showing another profile must not change
@@ -505,6 +527,7 @@ def create_app() -> FastAPI:
     # Last added, so outermost: no body is read past its ceiling by anything below.
     app.add_middleware(BodySizeLimitMiddleware)
     app.include_router(accounts_router, prefix="/api")
+    app.include_router(pages_router, prefix="/api")
     app.include_router(security_router, prefix="/api")
     app.include_router(projects_router, prefix="/api")
     app.include_router(agent_sessions_router, prefix="/api")
@@ -524,7 +547,10 @@ def create_app() -> FastAPI:
     app.include_router(evaluation_router, prefix="/api")
     app.include_router(external_agents_router, prefix="/api")
     app.include_router(chat_router, prefix="/api")
+    app.include_router(chat_copies_router, prefix="/api")
     app.include_router(waiting_router, prefix="/api")
+    app.include_router(old_chats_router, prefix="/api")
+    app.include_router(aside_router, prefix="/api")
     app.include_router(memory_health_router, prefix="/api")
     app.include_router(memory_router, prefix="/api")
     app.include_router(memory_retrieval_router, prefix="/api")
@@ -549,6 +575,7 @@ def create_app() -> FastAPI:
     app.include_router(repos_router, prefix="/api")
     app.include_router(code_index_router, prefix="/api")
     app.include_router(computer_router, prefix="/api")
+    app.include_router(desk_router, prefix="/api")
     app.include_router(command_sandbox_router, prefix="/api")
     app.include_router(context_memory_router, prefix="/api")
     app.include_router(symbols_router, prefix="/api")
@@ -556,6 +583,8 @@ def create_app() -> FastAPI:
     app.include_router(git_router, prefix="/api")
     app.include_router(github_router, prefix="/api")
     app.include_router(rules_router, prefix="/api")
+    app.include_router(saved_prompts_router, prefix="/api")
+    app.include_router(running_router, prefix="/api")
     app.include_router(skills_router, prefix="/api")
     initialize_notes_tables()
     initialize_profile_registry()

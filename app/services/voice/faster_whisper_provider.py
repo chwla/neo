@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from app.core.config import get_base_settings, get_settings
+from app.services.voice import install
 from app.services.voice.audio import SAMPLE_RATE
 from app.services.voice.types import (
     AvailabilityReport,
@@ -126,14 +127,14 @@ class FasterWhisperProvider:
                 message="Voice input is switched off.",
                 remedy="Turn it on in Settings, under Voice input.",
             )
-        try:
-            import faster_whisper  # noqa: F401
-        except Exception:
+        # Looked for, not loaded: this is asked at every start, and loading takes half a second
+        # and 50 MB that somebody who only types never needs.
+        if not install.installed():
             return AvailabilityReport(
                 available=False,
                 reason="dependency_missing",
                 message="Speech recognition is not installed.",
-                remedy='Run: pip install -e ".[voice]"',
+                remedy=install.why_not() or "Install it in Settings, under Voice input.",
             )
         model_id = settings.voice_model
         if not _model_files_present(model_id):
@@ -214,6 +215,8 @@ class FasterWhisperProvider:
         time a first impression is being formed.
         """
 
+        if self._model is not None:
+            return  # it did this when it was loaded
         model = self._ensure()
         silence = np.zeros(SAMPLE_RATE // 2, dtype=np.float32)
         segments, _ = model.transcribe(silence, language="en", beam_size=1, vad_filter=False)

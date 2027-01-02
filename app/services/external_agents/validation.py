@@ -30,6 +30,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.core.child_env import NO_GIT, find_git
 from app.core.config import get_settings
 from app.core.paths import remove_tree
 from app.services.external_agents import compat, detect, own_sandbox
@@ -78,14 +79,17 @@ def _adapter(executor: str):
 
 
 def _scratch_repo(parent: Path) -> Path:
+    git = find_git()
+    if git is None:
+        raise ExternalAgentError(NO_GIT)
     repo = parent / "repo"
     repo.mkdir(parents=True)
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(parent / "githome")}
     (repo / "README.md").write_text("# validation\n", encoding="utf-8")
     for argv in (
-        ["git", "init", "-q"],
-        ["git", "add", "-A"],
-        ["git", "-c", "user.name=neo", "-c", "user.email=neo@localhost", "commit", "-qm", "init"],
+        [git, "init", "-q"],
+        [git, "add", "-A"],
+        [git, "-c", "user.name=neo", "-c", "user.email=neo@localhost", "commit", "-qm", "init"],
     ):
         subprocess.run(argv, cwd=repo, env=env, check=True, capture_output=True)
     return repo

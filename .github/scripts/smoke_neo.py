@@ -242,7 +242,7 @@ def smoke(directory: Path, model_port: int) -> None:
                         time.sleep(0.25)
                     raise AssertionError("Git status chat turn did not complete.")
 
-                assert "No repository is attached" in git_reply()
+                assert "No folder is connected to this chat" in git_reply()
                 api(git_chat, {"repo_id": managed["id"]}, method="PATCH")
                 assert "1 changed file." in git_reply()
 

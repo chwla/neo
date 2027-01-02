@@ -25,9 +25,14 @@ renamed over the target, so a crash or a refusal never leaves a half-written fil
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
+import re
 import secrets
 import stat
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
 #: Components that can never be part of a safe relative path.
@@ -96,7 +101,11 @@ class _WindowsWalk:
     :class:`UnsafePath`; a missing directory stays a ``FileNotFoundError``.
     """
 
-    def __init__(self, root, parts: tuple[str, ...], *, create: bool):
+    def __init__(
+        self, root, parts: tuple[str, ...], *, create: bool,
+        identity: tuple[int, int] | None = None,
+    ):
+        self._identity = identity
         self._root = root
         self._parts = parts
         self._create = create
@@ -110,6 +119,10 @@ class _WindowsWalk:
         try:
             handle = _windows.open_root(self._root)
             self._handles.append(handle)
+            if self._identity is not None:
+                info = _windows._info(handle)
+                if (info.volume, info.index) != self._identity:
+                    raise UnsafePath("The folder has been replaced.")
             for name in self._parts[:-1]:
                 handle = _windows.open_dir(handle, name, create=self._create)
                 self._handles.append(handle)
@@ -297,6 +310,7 @@ def write_file(
     *,
     create_parents: bool = True,
     permission_mode: int | None = None,
+    _exact_mode: bool = False,
 ) -> None:
     """Write ``data`` to ``relative`` inside ``root``, atomically and anchored.
 
@@ -337,7 +351,7 @@ def write_file(
                         raise OSError("anchored write made no progress")
                     remaining = remaining[written:]
                 if permission_mode is not None:
-                    if permission_mode not in {0o600, 0o644, 0o755}:
+                    if not _exact_mode and permission_mode not in {0o600, 0o644, 0o755}:
                         raise UnsafePath("unsupported restored file mode")
                     os.fchmod(fd, permission_mode)
                 elif before is not None:
@@ -395,14 +409,20 @@ def write_text(
     write_file(root, relative, body.encode(encoding))
 
 
-def read_file(root: str | os.PathLike[str], relative: str | os.PathLike[str]) -> bytes:
+def read_file(
+    root: str | os.PathLike[str],
+    relative: str | os.PathLike[str],
+    *,
+    max_bytes: int | None = None,
+    consume: Callable[[bytes], None] | None = None,
+) -> bytes:
     """Read a file through the same anchored walk, refusing links on the way."""
 
     parts = _relative_parts(relative)
     if _WINDOWS:
         with _WindowsWalk(root, parts, create=False) as (handle, name):
             try:
-                data, info = _windows.read(handle, name)
+                data, info = _windows.read(handle, name, max_bytes=max_bytes, consume=consume)
             except Exception as exc:
                 raise _windows_refusal(exc) from exc
             # Decided from the handle that was read, so there is no gap between
@@ -421,9 +441,16 @@ def read_file(root: str | os.PathLike[str], relative: str | os.PathLike[str]) ->
                 or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
             ):
                 raise UnsafePath("the target changed while being opened for an anchored read")
+            size = 0
             chunks = []
             while chunk := os.read(fd, 1 << 20):
-                chunks.append(chunk)
+                size += len(chunk)
+                if max_bytes is not None and size > max_bytes:
+                    raise UnsafePath("The file is too large to read.")
+                if consume is None:
+                    chunks.append(chunk)
+                else:
+                    consume(chunk)
             return b"".join(chunks)
         finally:
             os.close(fd)
@@ -563,3 +590,334 @@ __all__ = [
     "write_file",
     "write_text",
 ]
+
+
+def _rename_at(parent: int, source: str, target: str, *, swap: bool) -> bool:
+    """False means this filesystem needs the checked rename fallback."""
+    import ctypes
+
+    mac = sys.platform == "darwin"
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameatx_np" if mac else "renameat2", None)
+    if rename is None:
+        return False
+    # RENAME_SWAP and RENAME_EXCHANGE are both 2.
+    flags = 2 if swap else (4 if mac else 1)
+    if rename(parent, os.fsencode(source), parent, os.fsencode(target), flags) == 0:
+        return True
+    code = ctypes.get_errno()
+    if code in {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}:
+        return False
+    raise OSError(code, os.strerror(code))
+
+
+class KeptFile(UnsafePath):
+    """A second save was kept beside the file."""
+
+
+class Untouched(UnsafePath):
+    """The operation failed before it could change the target."""
+
+
+@contextmanager
+def _before_change() -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, FileExistsError):
+            detail = "exists"
+        elif _windows is not None and isinstance(exc, OSError) and _windows.is_busy(exc):
+            detail = "busy"
+        elif isinstance(exc, PermissionError):
+            detail = "permission"
+        elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            detail = "full"
+        else:
+            detail = "failed"
+        raise Untouched(detail) from exc
+
+
+def valid_temporary(name: object) -> bool:
+    return isinstance(name, str) and bool(re.fullmatch(r"\.neo-write-[a-zA-Z0-9-]+", name))
+
+
+def writable(root: Path | int, relative: str) -> bool:
+    parts = _relative_parts(relative)
+    if _WINDOWS:
+        with _WindowsWalk(root, parts, create=False) as (handle, name):
+            info = _windows.inspect(handle, name)
+            return info is not None and not info.attributes & 1
+    with _Walk(root, parts, create=False) as (parent, name):
+        return os.access(
+            name, os.W_OK, dir_fd=parent, effective_ids=os.access in os.supports_effective_ids,
+        )
+
+
+def _digest_at(parent: int, name: str) -> str:
+    digest = hashlib.sha256()
+    read_file(parent, name, consume=digest.update)
+    return digest.hexdigest()
+
+
+def _verify_version(parent: int, name: str, digest: str, mode: int | None) -> None:
+    if mode is not None and file_mode(parent, name) != mode:
+        raise UnsafePath("The file permissions changed.")
+    if not writable(parent, name) or _digest_at(parent, name) != digest:
+        raise UnsafePath("The file changed or is read-only.")
+
+
+def exact_replace(
+    root: Path | int, relative: str, data: bytes | None, expected_hash: str | None,
+    expected_mode: int | None, mode: int | None, identity: tuple[int, int],
+    *, temporary: str | None = None,
+) -> None:
+    """Check the version displaced by the rename, including an editor's late save."""
+    with _before_change():
+        parts = _relative_parts(relative)
+        if temporary is not None and (not valid_temporary(temporary) or temporary == parts[-1]):
+            raise UnsafePath("Invalid temporary name.")
+    if _WINDOWS:
+        walk = _WindowsWalk(root, parts, create=data is not None, identity=identity)
+        with _before_change(), walk as (handle, name):
+            if expected_hash is None:
+                if data is not None:
+                    _windows.write(
+                        handle, name, data, unchanged_since=None, temporary=temporary,
+                    )
+                elif _windows.inspect(handle, name) is not None:
+                    raise FileExistsError(name)
+            else:
+                with ExitStack() as stack:
+                    opened, before = stack.enter_context(
+                        _windows.checked(handle, name, expected_hash, deleting=data is None)
+                    )
+                    if data is None:
+                        _windows._set_disposition(opened)
+                    else:
+                        _windows.write(
+                            handle, name, data, unchanged_since=before, temporary=temporary,
+                            before_legacy=stack.close,
+                        )
+        return
+
+    with ExitStack() as stack:
+        with _before_change():
+            fd = _open_root(root)
+            stack.callback(os.close, fd)
+            if root_identity(fd) != identity:
+                raise UnsafePath("The folder has been replaced.")
+            parent, name = stack.enter_context(_Walk(fd, parts, create=data is not None))
+        _exact_at(parent, name, data, expected_hash, expected_mode, mode, temporary=temporary)
+        os.fsync(parent)
+
+
+def _link_at(parent: int, source: str, target: str) -> None:
+    os.link(source, target, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+
+
+def _unlink_link(parent: int, source: str, target: str) -> None:
+    if not os.path.samestat(os.lstat(source, dir_fd=parent), os.lstat(target, dir_fd=parent)):
+        raise UnsafePath("The file changed.")
+    os.unlink(source, dir_fd=parent)
+
+
+def recover_link(
+    root: Path, relative: str, temporary: str, identity: tuple[int, int],
+) -> None:
+    """Undo the extra link left by an interrupted exclusive move."""
+    if _WINDOWS:
+        return  # Windows renames by handle and never uses the link fallback.
+    parts = _relative_parts(relative)
+    if not valid_temporary(temporary) or temporary == parts[-1]:
+        raise UnsafePath("Invalid temporary name.")
+    fd = _open_root(root)
+    try:
+        if root_identity(fd) != identity:
+            raise UnsafePath("The folder has been replaced.")
+        with _Walk(fd, parts, create=False) as (parent, name):
+            aside = os.lstat(temporary, dir_fd=parent)
+            if not stat.S_ISREG(aside.st_mode) or aside.st_nlink != 2:
+                return
+            # The other name is the file's own, or the one a second save was kept under.
+            for other in (name, *os.listdir(parent)):
+                try:
+                    same = other != temporary and os.path.samestat(
+                        aside, os.lstat(other, dir_fd=parent))
+                except FileNotFoundError:
+                    continue
+                if same:
+                    _unlink_link(parent, temporary, other)
+                    os.fsync(parent)
+                    return
+    except FileNotFoundError:
+        return
+    finally:
+        os.close(fd)
+
+
+def _move_free(parent: int, source: str, target: str, *, installing: bool = False) -> None:
+    try:
+        if _rename_at(parent, source, target, swap=False):
+            return
+    except FileExistsError as exc:
+        if installing:
+            raise Untouched("exists") from exc
+        raise
+    with _before_change() if installing else nullcontext():
+        _link_at(parent, source, target)
+    _unlink_link(parent, source, target)
+
+
+def _keep_beside(parent: int, temporary: str | int, name: str) -> str:
+    path = PurePosixPath(name)
+    number = 1
+    while True:
+        extra = "" if number == 1 else f" {number}"
+        kept = f"{path.stem} (kept by Neo{extra}){path.suffix}"
+        try:
+            if _WINDOWS:
+                _windows._rename_over(temporary, parent, kept, replace=False)
+            else:
+                _move_free(parent, temporary, kept)
+            return kept
+        except FileExistsError:
+            number += 1
+
+
+def _restore(parent: int, temporary: str, name: str, ours: str | None) -> None:
+    if ours is None:
+        _move_free(parent, temporary, name)
+        return
+    if not _rename_at(parent, temporary, name, swap=True):
+        raise UnsafePath("Neo could not put the file back.")
+    try:
+        _verify_version(parent, temporary, ours, None)
+    except OSError as exc:
+        if not _rename_at(parent, temporary, name, swap=True):
+            raise UnsafePath("Neo could not put the file back.") from exc
+        kept = _keep_beside(parent, temporary, name)
+        raise KeptFile(f"Neo kept both {name} and {kept}.") from exc
+    os.unlink(temporary, dir_fd=parent)
+
+
+def resolve_temporary(
+    root: Path, relative: str, temporary: str, identity: tuple[int, int], digest: str,
+    *, discard: bool = False, keep: bool = False, ours: str | None = None,
+) -> str | None:
+    """Finish a recorded move without overwriting a later save."""
+    parts = _relative_parts(relative)
+    if not valid_temporary(temporary) or temporary == parts[-1]:
+        raise UnsafePath("Invalid temporary name.")
+    if _WINDOWS:
+        with _WindowsWalk(root, parts, create=False, identity=identity) as (parent, name):
+            with _windows.checked(parent, temporary, digest, deleting=True) as (handle, _):
+                if discard:
+                    _windows._set_disposition(handle)
+                elif keep:
+                    return _keep_beside(parent, handle, name)
+                else:
+                    if ours is not None:
+                        with _windows.checked(parent, name, ours, deleting=True) as (old, _):
+                            _windows._set_disposition(old)
+                    _windows._rename_over(handle, parent, name, replace=False)
+        return None
+    fd = _open_root(root)
+    try:
+        if root_identity(fd) != identity:
+            raise UnsafePath("The folder has been replaced.")
+        with _Walk(fd, parts, create=False) as (parent, name):
+            if _digest_at(parent, temporary) != digest:
+                raise UnsafePath("The file changed.")
+            kept = None
+            if discard:
+                os.unlink(temporary, dir_fd=parent)
+            elif keep:
+                kept = _keep_beside(parent, temporary, name)
+            else:
+                _restore(parent, temporary, name, ours)
+            os.fsync(parent)
+            return kept
+    finally:
+        os.close(fd)
+
+
+def _exact_at(
+    parent: int, name: str, data: bytes | None, digest: str | None,
+    expected_mode: int | None, mode: int | None, *, temporary: str | None = None,
+) -> None:
+    temporary = temporary or f".neo-write-{secrets.token_hex(12)}"
+    with _before_change():
+        if digest is None:
+            if _check_target(parent, name) is not None:
+                raise FileExistsError(name)
+            if data is None:
+                return
+        else:
+            _verify_version(parent, name, digest, expected_mode)
+        if mode is not None and not 0 <= mode <= 0o777:
+            raise UnsafePath("Unsupported file permissions.")
+    if data is None:
+        try:
+            moved = _rename_at(parent, name, temporary, swap=False)
+        except FileExistsError as exc:
+            raise Untouched("exists") from exc
+        if not moved:
+            with _before_change():
+                # Prove we can restore without overwriting before moving the only name.
+                _link_at(parent, name, temporary)
+                _unlink_link(parent, temporary, name)
+                if _check_target(parent, temporary) is not None:
+                    raise FileExistsError(temporary)
+            os.rename(name, temporary, src_dir_fd=parent, dst_dir_fd=parent)
+    else:
+        with _before_change():
+            ours = hashlib.sha256(data).hexdigest()
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fchmod(fd, mode if mode is not None else expected_mode or 0o600)
+                    os.fsync(fd)
+            except BaseException:
+                os.unlink(temporary, dir_fd=parent)
+                raise
+        try:
+            if digest is None:
+                _move_free(parent, temporary, name, installing=True)
+                return
+            if not _rename_at(parent, temporary, name, swap=True):
+                with _before_change():
+                    _verify_version(parent, name, digest, expected_mode)
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+                return
+        except BaseException:
+            try:
+                _verify_version(parent, temporary, ours, None)
+            except OSError:
+                pass
+            else:
+                os.unlink(temporary, dir_fd=parent)
+            raise
+    try:
+        _verify_version(parent, temporary, digest, expected_mode)
+    except BaseException:
+        _restore(parent, temporary, name, ours if data is not None else None)
+        raise
+    os.unlink(temporary, dir_fd=parent)
+
+
+def remove_empty(root: Path, relative: str, identity: tuple[int, int]) -> None:
+    parts = _relative_parts(relative)
+    if _WINDOWS:
+        with _WindowsWalk(root, parts, create=False, identity=identity) as (handle, name):
+            _windows.remove_empty(handle, name)
+        return
+    fd = _open_root(root)
+    try:
+        if root_identity(fd) != identity:
+            raise UnsafePath("The folder has been replaced.")
+        with _Walk(fd, parts, create=False) as (parent, name):
+            os.rmdir(name, dir_fd=parent)
+    finally:
+        os.close(fd)

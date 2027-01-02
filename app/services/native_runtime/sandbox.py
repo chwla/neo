@@ -10,7 +10,7 @@ sandbox limits what such an engine could then do. On macOS (Seatbelt) it:
 * sends no network traffic: outbound connections and local sockets are refused; it
   can only answer on its own loopback port.
 
-Measured on an Apple M5 (neo-tests evidence ``native-p0``): no change to generation
+Measured on an Apple M5: no change to generation
 speed. The engine cannot write a shader cache either, so its GPU programs are compiled
 ahead of time by the engine binary alone (``shader_cache``).
 

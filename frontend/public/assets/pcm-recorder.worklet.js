@@ -17,9 +17,9 @@
  * 375 messages a second, so they are gathered into blocks first.
  */
 
-// ~43 ms at 48 kHz: frequent enough that the level meter looks live, large enough that
-// the message rate stays around twenty a second.
-const BLOCK_SAMPLES = 2048;
+// ~43 ms at any rate: frequent enough that the level meter looks live and the gaps between
+// words are seen, large enough that the message rate stays around twenty a second.
+const BLOCK_SAMPLES = 128 * Math.max(1, Math.round((sampleRate * 0.043) / 128));
 
 class PcmRecorder extends AudioWorkletProcessor {
   constructor() {

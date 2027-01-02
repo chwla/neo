@@ -16,6 +16,7 @@ import socket
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 #: What needs no screen. Everything else waits until the person has unlocked the computer:
@@ -106,6 +107,7 @@ def _serve(line: Line, driver, sign, busy: dict) -> None:
         pass
     finally:
         # Neo has gone, or closed the line. Nothing may go on without it.
+        _leave(driver)
         os._exit(0)
 
 
@@ -131,10 +133,18 @@ def _watch_lock(line: Line, driver, busy: dict) -> None:
                 busy["turn"].release()
 
 
-def _rest(busy: dict) -> None:
+def _rest(driver, busy: dict) -> None:
     while time.monotonic() - busy["since"] < IDLE_SECONDS:
         time.sleep(5)
+    _leave(driver)
     os._exit(0)
+
+
+def _leave(driver) -> None:
+    """Put back what the driver switched on in other apps."""
+
+    with suppress(Exception):  # on the way out, there is nobody to tell
+        getattr(driver, "leave", lambda: None)()
 
 
 def main() -> None:
@@ -142,7 +152,7 @@ def main() -> None:
     busy = {"since": time.monotonic(), "sign": "", "turn": threading.Lock()}
     sign = driver.sign(lambda: line.send({"event": "stop"})) if hasattr(driver, "sign") else None
     line.send({"event": "ready", "pid": os.getpid(), "sign": sign is not None})
-    threading.Thread(target=_rest, args=(busy,), daemon=True).start()
+    threading.Thread(target=_rest, args=(driver, busy), daemon=True).start()
     threading.Thread(target=_watch_lock, args=(line, driver, busy), daemon=True).start()
     if sign is None:
         _serve(line, driver, None, busy)

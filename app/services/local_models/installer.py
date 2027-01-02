@@ -16,15 +16,19 @@ its own guidance rather than an error.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import threading
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import requests
 
-from app.core.config import get_settings
+from app.core import shutdown
+from app.core.config import active_profile_database_url, active_profile_storage_dir, get_settings
+from app.services import stay_awake
 from app.services.llm import LLMRegistry
 from app.services.llm_registry.service import LLMRegistryService
 from app.services.llm_registry.types import ProviderCreate
@@ -36,29 +40,136 @@ OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 
 # A pull of a 40 GB model on a slow connection is a long wait, but a connection that has
 # gone away should not hold the screen forever. Applied per chunk, not to the whole
-# download, so a live transfer is never cut off.
-_CHUNK_TIMEOUT_SECONDS = 120
+# download, so a live transfer is never cut off. Long, because Ollama says nothing while
+# it checks the finished file, and giving up then makes it check from the start again.
+_CHUNK_TIMEOUT_SECONDS = 1200
 _REACHABILITY_TIMEOUT_SECONDS = 3
 
 Event = dict[str, Any]
 
-# One flag per in-progress install, keyed by the catalog model id. A model download
-# runs for minutes and the browser tab driving it can be closed or navigated away from
-# long before it finishes -- without a way to signal cancellation the pull just keeps
-# consuming bandwidth and disk on Ollama's side with nobody watching it.
-_cancel_events: dict[str, threading.Event] = {}
-_cancel_lock = threading.Lock()
+
+
+class AlreadyInstalling(RuntimeError):
+    """Another model is on its way; two at once would only share the line."""
+
+
+class Install:
+    """One model on its way. It goes on in Neo, whoever looks, until it ends or is cancelled."""
+
+    def __init__(self, model: dict[str, Any]) -> None:
+        self.model_id = str(model.get("id"))
+        self.cancelled = threading.Event()
+        self._model = model
+        self._changed = threading.Condition()
+        self._event: Event = {"type": "checking", "message": "Checking your computer is ready"}
+        self._count = 0
+        self._over = False
+        #: Whether anybody was told how it ended.
+        self.told = False
+
+    @property
+    def running(self) -> bool:
+        """Whether it goes on. One that was cancelled may still wait for Ollama's next word."""
+
+        return not self._over and not self.cancelled.is_set()
+
+    def start(self) -> None:
+        # The profile the model is set up for is the one that asked.
+        context = contextvars.copy_context()
+        threading.Thread(
+            target=context.run, args=(self._run,), name="neo-model-install", daemon=True
+        ).start()
+
+    def _run(self) -> None:
+        try:
+            with stay_awake.working():
+                for event in install(self._model, self.cancelled):
+                    self._say(event)
+        except Exception:  # noqa: BLE001 - whoever waits is told that it ended
+            _LOG.exception("Setting up %s failed", self.model_id)
+            self._say({"type": "error", "message": "The setup did not finish. Try again."})
+        finally:
+            with self._changed:
+                self._over = True
+                self._changed.notify_all()
+
+    def _say(self, event: Event) -> None:
+        with self._changed:
+            self._event, self._count = event, self._count + 1
+            self._changed.notify_all()
+
+    def now(self) -> Event:
+        return self._event
+
+    def watch(self) -> Generator[Event, None, None]:
+        """What happens from here on. A slow reader gets the newest, never a backlog."""
+
+        seen = -1
+        while True:
+            with self._changed:
+                while self._count == seen and not self._over and not shutdown.requested():
+                    self._changed.wait(1)
+                if self._count == seen:
+                    break
+                event, seen = self._event, self._count
+            yield event
+            # Asked for more, so this one has arrived.
+            self.told = self.told or event["type"] in ENDS
+
+
+#: How an install can end.
+ENDS = frozenset({"done", "error", "cancelled", "needs_engine", "manual_only"})
+#: The last one of each profile, which is also the only one.
+_installs: dict[str, Install] = {}
+_installs_lock = threading.Lock()
+
+
+def _whose() -> str:
+    return active_profile_database_url.get() or ""
+
+
+def begin(model: dict[str, Any]) -> Install:
+    """Start setting this model up, or join what is under way for it already."""
+
+    with _installs_lock:
+        known = _installs.get(_whose())
+        if known is not None and known.running:
+            if known.model_id == str(model.get("id")):
+                return known
+            raise AlreadyInstalling("Another model is being set up. Wait for it, or cancel it.")
+        new = _installs[_whose()] = Install(model)
+        new.start()
+        return new
+
+
+def current() -> Install | None:
+    """The install under way, or one whose end nobody has seen."""
+
+    with _installs_lock:
+        known = _installs.get(_whose())
+    if known is None or known.cancelled.is_set():
+        return None
+    return known if known.running or not known.told else None
 
 
 def cancel(key: str) -> bool:
-    """Ask the install running under ``key`` to stop. Returns whether one was running."""
+    """Ask the install of model ``key`` to stop. Returns whether one was running."""
 
-    with _cancel_lock:
-        event = _cancel_events.get(key)
-    if event is None:
+    with _installs_lock:
+        known = _installs.get(_whose())
+    if known is None or not known.running or known.model_id != key:
         return False
-    event.set()
+    known.cancelled.set()
     return True
+
+
+def stop() -> None:
+    """The profile goes away: nobody is left who could cancel what it was fetching."""
+
+    with _installs_lock:
+        known = _installs.pop(_whose(), None)
+    if known is not None:
+        known.cancelled.set()
 
 
 def _base_url() -> str:
@@ -120,6 +231,40 @@ def _progress_message(status: str, completed: float, total: float) -> str:
     return "Getting the model ready"
 
 
+_BROKE_OFF = "The download broke off. Check that Ollama is running, then try again."
+_NO_INTERNET = (
+    "no such host", "dial tcp", "i/o timeout", "tls handshake", "network is unreachable",
+    "connection re", "max retries", "unexpected eof", "no route to host", "stalled",
+)
+
+
+def _why_failed(error: str) -> str:
+    """Ollama's own words name hosts, files and digests."""
+
+    said = error.lower()
+    if "no space left" in said or "not enough space" in said:
+        return "The disk has no room left for this model. Free some, or choose a smaller one."
+    if "newer version of ollama" in said:
+        return "This model needs a newer Ollama. Update Ollama, then try again."
+    if any(mark in said for mark in _NO_INTERNET):
+        return (
+            "Ollama could not reach the internet. Check your connection, then try again. "
+            "What is here already is kept."
+        )
+    if "does not exist" in said or "not found" in said:
+        return "Ollama does not offer this model any more. Choose another one."
+    return "The download failed. Try again, or choose another model."
+
+
+def _lines(response: requests.Response) -> Generator[bytes, None, None]:
+    """The lines of the download as far as they come: Ollama may be quit meanwhile."""
+
+    try:
+        yield from response.iter_lines()
+    except requests.RequestException as exc:
+        _LOG.warning("The download of a model broke off: %s", exc)
+
+
 def _pull(tag: str, cancel_event: threading.Event) -> Generator[Event, None, bool]:
     """Stream Ollama's pull, yielding progress. Returns True if the model is present."""
 
@@ -132,16 +277,16 @@ def _pull(tag: str, cancel_event: threading.Event) -> Generator[Event, None, boo
         )
         response.raise_for_status()
     except requests.RequestException as exc:
+        _LOG.warning("The download of a model could not be started: %s", exc)
         yield {
             "type": "error",
-            "message": "The download could not be started. Check your internet "
-            "connection and try again.",
-            "detail": str(exc),
+            "message": "The download could not be started. Check that Ollama is running, "
+            "then try again.",
         }
         return False
 
     last_percent = -1
-    for line in response.iter_lines():
+    for line in _lines(response):
         if cancel_event.is_set():
             # Closing the connection is what actually stops Ollama pulling more of the
             # model -- returning from this generator without it would leave the
@@ -157,7 +302,8 @@ def _pull(tag: str, cancel_event: threading.Event) -> Generator[Event, None, boo
             continue
 
         if update.get("error"):
-            yield {"type": "error", "message": f"The download failed: {update['error']}"}
+            _LOG.warning("Ollama could not download a model: %s", update["error"])
+            yield {"type": "error", "message": _why_failed(str(update["error"]))}
             return False
 
         status = str(update.get("status") or "")
@@ -184,7 +330,10 @@ def _pull(tag: str, cancel_event: threading.Event) -> Generator[Event, None, boo
             return True
 
     # The stream ended without saying so; trust what is actually on disk.
-    return tag in installed_tags()
+    if tag in installed_tags():
+        return True
+    yield {"type": "error", "message": _BROKE_OFF}
+    return False
 
 
 def _ensure_provider(registry: LLMRegistryService) -> dict[str, Any]:
@@ -233,7 +382,9 @@ def _select_in_picker(tag: str) -> None:
         _LOG.warning("Could not move the model picker to %s: %s", tag, exc)
 
 
-def install(model: dict[str, Any]) -> Generator[Event, None, None]:
+def install(
+    model: dict[str, Any], cancel_event: threading.Event | None = None
+) -> Generator[Event, None, None]:
     """Download ``model`` and make it the model Neo is using.
 
     A generator so the caller can stream each event as it happens: a multi-gigabyte
@@ -244,7 +395,6 @@ def install(model: dict[str, Any]) -> Generator[Event, None, None]:
 
     name = model.get("display_name") or model.get("id") or "this model"
     tag = model.get("ollama")
-    key = model.get("id") or tag or name
 
     if not tag:
         yield {
@@ -273,18 +423,17 @@ def install(model: dict[str, Any]) -> Generator[Event, None, None]:
     if tag in installed_tags():
         yield {"type": "progress", "message": "Already downloaded", "percent": 100}
     else:
-        cancel_event = threading.Event()
-        with _cancel_lock:
-            _cancel_events[key] = cancel_event
-        try:
-            yield {"type": "progress", "message": "Starting the download", "percent": 0}
-            downloaded = yield from _pull(tag, cancel_event)
-        finally:
-            with _cancel_lock:
-                _cancel_events.pop(key, None)
+        yield {"type": "progress", "message": "Starting the download", "percent": 0}
+        downloaded = yield from _pull(tag, cancel_event or threading.Event())
         if not downloaded:
             return
 
+    if cancel_event is not None and cancel_event.is_set():
+        yield {"type": "cancelled", "message": "Download cancelled."}
+        return
+    folder = active_profile_storage_dir.get()
+    if folder and not Path(folder).is_dir():
+        return  # A guest who left, or a profile deleted meanwhile.
     yield {"type": "registering", "message": f"Setting {name} up in Neo"}
 
     # Registration happens only after the download has succeeded, so a failed or
@@ -300,7 +449,7 @@ def install(model: dict[str, Any]) -> Generator[Event, None, None]:
         # order the /llms/active/select route uses.
         _select_in_picker(tag)
         selected = registry.bind_picker_routes(tag, _base_url())
-    except Exception as exc:  # noqa: BLE001 - the download worked; say so honestly
+    except Exception:  # noqa: BLE001 - the download worked; say so honestly
         _LOG.exception("Could not register %s after downloading it", tag)
         yield {
             "type": "error",
@@ -308,7 +457,6 @@ def install(model: dict[str, Any]) -> Generator[Event, None, None]:
                 f"{name} downloaded, but Neo could not switch to it automatically. You "
                 "can pick it from the model menu in the chat box."
             ),
-            "detail": str(exc),
         }
         return
 

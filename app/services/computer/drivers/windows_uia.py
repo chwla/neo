@@ -113,6 +113,12 @@ class Automation:
         return Node(self._system.object(
             10, handle, self._whole.pointer, types=(c_void_p, c_void_p)))
 
+    def focused(self) -> Node | None:
+        """What the keyboard writes into right now, in whichever app that is."""
+
+        found = self._system.object(8)
+        return self.now(found) if found else None
+
     def now(self, element: Com, all_of_it: bool = False) -> Node:
         """The same control as it is now."""
 
@@ -184,6 +190,21 @@ def read(element: Com, most: int) -> str | None:
         return whole.text(12, most, types=(c_int,)) if whole else None
     except ComError:
         return None
+
+
+def selected(element: Com, most: int) -> str:
+    """The text that is selected in a field or a document."""
+
+    found = way(element, READ)
+    if found is None:
+        return ""
+    try:
+        parts = found.object(5)
+        many = parts.number(3) if parts else 0
+        ranges = [parts.object(4, index, types=(c_int,)) for index in range(min(many, 50))]
+        return "\n".join(one.text(12, most, types=(c_int,)) for one in ranges if one)
+    except ComError:
+        return ""
 
 
 def scroll(element: Com, down: bool) -> bool:

@@ -7,11 +7,6 @@ import { registerModal } from "./modalStack.js";
  * Same popover mechanics as the composer's "+": escape and an outside click
  * close it, and choosing an action closes it too.
  */
-//: Roughly the tallest this menu gets (six items plus padding, the agent-turn
-//: case). Measuring the menu itself would need it laid out first, which is the
-//: thing being decided.
-const MENU_SPACE = 210;
-
 export function MessageActionsMenu({ label, children }) {
   const [open, setOpen] = useState(false);
   const [dropUp, setDropUp] = useState(false);
@@ -28,7 +23,9 @@ export function MessageActionsMenu({ label, children }) {
       return;
     }
     const rect = buttonRef.current?.getBoundingClientRect();
-    setDropUp(Boolean(rect) && window.innerHeight - rect.bottom < MENU_SPACE);
+    if (!rect) return;
+    const below = window.innerHeight - rect.bottom;
+    setDropUp(below < menuRef.current.offsetHeight + 4 && rect.top > below);
   }, [open]);
 
   useEffect(() => {

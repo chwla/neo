@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from app.services.agent_core import copies
 from app.services.agent_core.permissions import PermissionResolver
 from app.services.agent_core.tool_protocol import ToolProtocolError, request_tool_calls
 from app.services.agent_core.tools.base import ToolContext
@@ -32,6 +33,14 @@ class Model:
 class AgentToolsChecks(unittest.TestCase):
     def setUp(self):
         self.registry = ToolRegistry()
+        data = tempfile.TemporaryDirectory()
+        self.addCleanup(data.cleanup)
+        database = patch(
+            "app.services.agent_core.store._db_path", return_value=str(Path(data.name) / "neo.db")
+        )
+        database.start()
+        self.addCleanup(database.stop)
+        copies.initialize_tables()
 
     def test_menu_matches_exposed_tools_with_and_without_folder(self):
         legacy_disabled = {"read_file", "list_dir", "write_file", "edit_file", "delete_file"}

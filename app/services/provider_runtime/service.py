@@ -509,9 +509,8 @@ class ProviderRuntimeService:
         limit = decision(store.rate_records(route_name), route_name, tokens)
         if limit["allowed"]:
             return None
-        store.record_rate(
-            route_name, provider["provider_type"], model["model_name"], tokens, True
-        )
+        # Nothing was sent, so its tokens do not count for this minute.
+        store.record_rate(route_name, provider["provider_type"], model["model_name"], 0, True)
         return limit
 
     def _run_route(
@@ -605,8 +604,13 @@ class ProviderRuntimeService:
                 request["id"],
                 "blocked",
                 route,
-                "rate_limited",
-                f"Rate limit: {limit['reason']}; retry after about {limit['reset_estimate_seconds']} seconds.",
+                "daily_limit" if limit["window"] == "day" else "rate_limited",
+                (
+                    "Neo sent as many requests to this AI today as it may. Try again tomorrow."
+                    if limit["window"] == "day" else
+                    "Neo sent this AI as much as it may in one minute. Try again in "
+                    f"{limit['reset_estimate_seconds']} seconds."
+                ),
                 0,
                 [],
                 redaction,
@@ -877,7 +881,7 @@ class ProviderRuntimeService:
                             category,
                             exc_info=retry_exc,
                         )
-                if category == "auth_or_config":
+                if category in {"auth_or_config", "model_missing"}:
                     break
         # ``message`` is what the caller is allowed to render, so it is derived from the
         # category rather than from the provider's own text. The provider's text stays in

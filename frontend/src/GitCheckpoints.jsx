@@ -72,7 +72,7 @@ export default function GitCheckpoints({ repo, compact = false }) {
     <>
       <section className="ws-section">
         {head}
-        {status?.available === false && <div className="ws-error">Git is not installed on this computer, and Neo needs it for this.</div>}
+        {status?.available === false && <div className="ws-error">{status.error}</div>}
         {status?.available && !status.initialized && (
           <button className="neo-button primary" type="button" disabled={busy} onClick={start}>{busy ? "Starting…" : "Start keeping points"}</button>
         )}

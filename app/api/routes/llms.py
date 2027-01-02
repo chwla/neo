@@ -11,6 +11,7 @@ from app.services.llm_registry.privacy import note_told, to_ask_about
 from app.services.llm_registry.selection import NOT_BINDABLE, NotSelectable, select_model
 from app.services.llm_registry.service import NATIVE_PROVIDER_ID, LLMRegistryService
 from app.services.llm_registry.types import check_key_env_name
+from app.services.local_models import faster
 
 router = APIRouter(prefix="/llms", tags=["llms"])
 
@@ -74,6 +75,14 @@ def list_llms() -> LLMListResponse:
     LLMRegistryService()
     configs, active_id = _registry().list()
     return LLMListResponse(active_id=active_id, llms=_listed(configs))
+
+
+@router.get("/faster")
+def faster_llm() -> dict[str, str | None]:
+    """A clearly smaller AI that is on this computer already; nothing is downloaded for it."""
+
+    configs, active_id = _registry().list()
+    return {"id": faster.than(active_id, _listed(configs), configs) if active_id else None}
 
 
 @router.put("/{config_id}", response_model=LLMListResponse)

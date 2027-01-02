@@ -37,6 +37,7 @@ function StatusRow({ label, state, detail }) {
 export default function VoiceSettings({ status, onStatusChange }) {
   const [models, setModels] = useState(null);
   const [busyId, setBusyId] = useState(null);
+  const [engineSeconds, setEngineSeconds] = useState(null);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState("");
   const [mic, setMic] = useState(null);
@@ -133,6 +134,34 @@ export default function VoiceSettings({ status, onStatusChange }) {
     refresh();
   }
 
+  async function installEngine() {
+    setError("");
+    setEngineSeconds(0);
+    try {
+      await api.installVoiceEngine((event) => {
+        if (!aliveRef.current) return;
+        if (event.type === "progress") setEngineSeconds(event.seconds ?? 0);
+        else if (event.type === "error") setError(event.message || "The voice engine could not be installed.");
+      });
+    } catch (caught) {
+      if (aliveRef.current) setError(caught.message || String(caught));
+    } finally {
+      if (aliveRef.current) {
+        setEngineSeconds(null);
+        refresh();
+      }
+    }
+  }
+
+  const engine = status?.engine;
+  /* Started from another window, or before this page was reloaded: it goes on in the server. */
+  const installingElsewhere = Boolean(engine?.installing) && engineSeconds === null;
+  useEffect(() => {
+    if (!installingElsewhere) return undefined;
+    const timer = setInterval(refresh, 2000);
+    return () => clearInterval(timer);
+  }, [installingElsewhere, refresh]);
+
   const engineInstalled = status?.reason !== "dependency_missing";
   const ready = Boolean(status?.available);
 
@@ -173,20 +202,30 @@ export default function VoiceSettings({ status, onStatusChange }) {
       </section>
 
       {!engineInstalled ? (
-        /* The one case a button cannot fix. Installing a Python package into the
-           server's own environment needs a restart to take effect, so pretending
-           otherwise with an in-app installer would be a worse experience than saying
-           plainly what to run. */
-        <section className="voice-panel is-blocked">
-          <h3>Voice support is not installed</h3>
+        <section className="voice-panel">
+          <h3>Install the voice engine</h3>
           <p>
-            Voice input needs an extra component that is not part of the standard
-            install. Add it from a terminal, then restart Neo:
+            {engine?.why_not
+              || `The part that turns speech into text is not included with Neo. It is a download of about ${engine?.download_mb ?? 100} MB, takes about 200 MB of space and runs on this computer only. You can go on using Neo meanwhile.`}
           </p>
-          <pre className="voice-command">pip install -e &quot;.[voice]&quot;</pre>
-          <button type="button" className="neo-button" onClick={refresh}>
-            Check again
-          </button>
+          {engineSeconds !== null || engine?.installing ? (
+            <div className="voice-progress">
+              <span className="voice-progress-text" role="status">
+                Installing{engineSeconds ? ` · ${engineSeconds} s` : "…"}
+              </span>
+              <button
+                type="button"
+                className="neo-button is-quiet"
+                onClick={() => api.cancelVoiceEngineInstall().catch(() => {})}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : engine?.why_not ? null : (
+            <button type="button" className="neo-button" onClick={installEngine}>
+              Install
+            </button>
+          )}
         </section>
       ) : null}
 
@@ -263,8 +302,9 @@ export default function VoiceSettings({ status, onStatusChange }) {
 
       {ready ? (
         <p className="voice-ready-note" role="status">
-          Voice input is ready. Press <kbd>⌘⇧D</kbd>, or use the Dictate button in the
-          composer. It takes the send button's place while there is nothing to send.
+          Voice input is ready. Use Dictate in the message box, where the send button is while
+          there is nothing to send. While it listens, Hands-free lets you talk back and forth
+          without pressing anything.
         </p>
       ) : null}
 

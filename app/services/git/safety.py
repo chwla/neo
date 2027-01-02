@@ -95,7 +95,21 @@ def validate_git_args(args: list[str]) -> list[str]:
         raise ValueError("Forbidden Git operation.")
     operation = args[0]
     valid = False
-    if args == ["init"]:
+    if args in (
+        ["init", "--template="],
+        ["add", "-f", "--", "."],
+        ["add", "-A", "--", "."],
+        ["commit", "--allow-empty", "--no-gpg-sign", "-m", "Starting files"],
+    ):
+        valid = True
+    elif args[:5] == ["-c", "core.quotePath=false", "check-ignore", "--no-index", "--"]:
+        validate_git_args(args[2:])
+        return list(args)
+    elif args[:3] == ["check-ignore", "--no-index", "--"]:
+        valid = len(args) > 3 and all(
+            not Path(name).is_absolute() and ".." not in Path(name).parts for name in args[3:]
+        )
+    elif args == ["init"]:
         valid = True
     elif operation == "config" and len(args) == 4:
         valid = args[1] == "--local" and args[2] in {"user.name", "user.email"}

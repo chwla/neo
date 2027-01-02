@@ -301,6 +301,9 @@ def initialize_agent_core_tables() -> None:
         conn.commit()
     finally:
         conn.close()
+    from app.services.agent_core import copies
+
+    copies.initialize_tables()
 
 
 def delete_chatless_sessions() -> int:
@@ -336,6 +339,82 @@ def delete_chatless_sessions() -> int:
         return int(cursor.rowcount or 0)
     finally:
         conn.close()
+
+
+def delete_runs_of_gone_chats() -> int:
+    """What a deleted chat's tasks were told, read and did goes with the chat. One that is still
+    coming to its end goes the next time; a task on the task list keeps its own."""
+
+    from app.services.agent_core import worker
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        gone = [row["id"] for row in conn.execute(
+            "SELECT id FROM workspace_agent_sessions WHERE chat_id IS NOT NULL"
+            " AND COALESCE(task_id, '') = '' AND chat_id NOT IN (SELECT id FROM chats)"
+        )]
+        ended = [(one,) for one in gone if not worker.is_active(one)]
+        conn.executemany("DELETE FROM workspace_agent_sessions WHERE id = ?", ended)
+        conn.commit()
+        return len(ended)
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return 0  # no chats in this database yet
+    finally:
+        conn.close()
+
+
+def take_back_runs(chat_id: int, message_ids: list[int]) -> None:
+    """The tasks under messages that were just taken out of a chat go too, and the coding apps do
+    not go on with a conversation in which those messages were said."""
+
+    from app.services.agent_core import worker
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        marks = ",".join("?" for _ in message_ids)
+        under = [dict(row) for row in conn.execute(
+            "SELECT id, task_id, external_session_id, external_meta_json"
+            " FROM workspace_agent_sessions"
+            f" WHERE chat_id = ? AND anchor_message_id IN ({marks})", (chat_id, *message_ids)
+        )]
+        # A task that was handed over talked with more than one app.
+        over = {said for row in under for said in _conversations(row)}
+        for row in conn.execute(
+            "SELECT id, external_session_id, external_meta_json FROM workspace_agent_sessions"
+            " WHERE chat_id = ?", (chat_id,)
+        ).fetchall() if over else ():
+            if not over & _conversations(row):
+                continue
+            meta = {
+                app: {key: value for key, value in known.items()
+                      if key not in _EXTERNAL_ID_KEYS or str(value) not in over}
+                if isinstance(known, dict) else known
+                for app, known in (_loads(row["external_meta_json"], {}) or {}).items()
+            }
+            conn.execute(
+                "UPDATE workspace_agent_sessions SET external_meta_json = ?,"
+                " external_session_id = ? WHERE id = ?",
+                (json.dumps(meta), None if row["external_session_id"] in over
+                 else row["external_session_id"], row["id"]),
+            )
+        for row in under:
+            if not row["task_id"] and not worker.is_active(row["id"]):
+                conn.execute("DELETE FROM workspace_agent_sessions WHERE id = ?", (row["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _conversations(row: Any) -> set[str]:
+    """What the coding apps call the conversations this task was a part of."""
+
+    known = (_loads(row["external_meta_json"], {}) or {}).values()
+    said = [one.get(key) for one in known if isinstance(one, dict) for key in _EXTERNAL_ID_KEYS]
+    return {str(one) for one in (*said, row["external_session_id"]) if one}
 
 
 def _loads(raw: Any, default: Any) -> Any:
@@ -381,8 +460,33 @@ def _row_to_message(row: sqlite3.Row) -> dict:
 
 
 def insert_session(item: dict) -> dict:
+    from app.services.agent_core import copies
+
+    copies.wait_until_free(item.get("repo_id"))
     conn = _connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        copies.check_free(conn, item.get("repo_id"))
+        if item.get("ask_if_busy") and item.get("chat_id") and item.get("repo_id"):
+            if copies.folder_is_busy(item["repo_id"], but_chat=item["chat_id"], conn=conn):
+                raise copies.FolderChoice()
+        if (
+            item.get("chat_id") and not item.get("chat_copy")
+            and item.get("status", "queued") in ACTIVE_STATUSES
+        ):
+            if conn.execute(
+                "SELECT 1 FROM workspace_copies WHERE chat_id = ?", (item["chat_id"],)
+            ).fetchone():
+                raise copies.CopyError("Start this task from the chat with the copy.")
+        if item.get("chat_copy"):
+            owner = conn.execute(
+                "SELECT 1 FROM workspace_copies c JOIN chats ON chats.id = c.chat_id"
+                " WHERE c.id = ? AND c.chat_id = ? AND c.state = 'ready'"
+                " AND c.folder_repo_id = chats.repo_id",
+                (item["chat_copy"], item["chat_id"]),
+            ).fetchone()
+            if not owner:
+                raise copies.CopyError(copies.COPY_CHANGED, code="changed")
         conn.execute(
             """
             INSERT INTO workspace_agent_sessions (
@@ -463,6 +567,8 @@ def list_sessions(
         if task_id:
             rows = conn.execute(
                 "SELECT * FROM workspace_agent_sessions WHERE task_id = ?"
+                " AND NOT EXISTS (SELECT 1 FROM workspace_copies"
+                " WHERE id = workspace_agent_sessions.repo_id)"
                 " ORDER BY created_at DESC LIMIT ?",
                 (task_id, limit),
             ).fetchall()
@@ -474,7 +580,10 @@ def list_sessions(
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM workspace_agent_sessions ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM workspace_agent_sessions"
+                " WHERE NOT EXISTS (SELECT 1 FROM workspace_copies"
+                " WHERE id = workspace_agent_sessions.repo_id)"
+                " ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [_row_to_session(row) for row in rows]
@@ -599,6 +708,20 @@ def cancel_active_sessions() -> list[str]:
 
 
 # --- transcript ---------------------------------------------------------------
+
+
+#: The name on what Neo itself tells the model in the person's place: "You are not finished yet",
+#: or what another plan did so far. It is for Neo's own eyes and never sent to a model.
+BY_NEO = "neo"
+
+
+def said_by_the_person(session_id: str) -> list[str]:
+    """What the person said in a run, in order, without what Neo put there."""
+
+    return [
+        row["content"] or "" for row in list_messages(session_id)
+        if row["role"] == "user" and row.get("name") != BY_NEO
+    ]
 
 
 def append_message(session_id: str, message: dict) -> dict:
@@ -923,7 +1046,7 @@ _EXTERNAL_ID_KEYS = ("session_id", "thread_id")
 
 
 def last_external_session_id(
-    chat_id: int, executor: str, *, exclude: str | None = None
+    chat_id: int, executor: str, *, exclude: str | None = None, repo_id: str | None = None
 ) -> str | None:
     """The conversation id this executor last used in this chat.
 
@@ -940,8 +1063,8 @@ def last_external_session_id(
             "SELECT id, external_meta_json, external_session_id"
             " FROM workspace_agent_sessions"
             " WHERE chat_id = ? AND executor = ? AND external_session_id IS NOT NULL"
-            " ORDER BY created_at DESC, rowid DESC LIMIT 20",
-            (chat_id, executor),
+            " AND repo_id IS ? ORDER BY created_at DESC, rowid DESC LIMIT 20",
+            (chat_id, executor, repo_id),
         ).fetchall()
     except sqlite3.OperationalError:
         return None
@@ -952,6 +1075,8 @@ def last_external_session_id(
         if exclude and row["id"] == exclude:
             continue
         meta = _loads(row["external_meta_json"], {}) or {}
+        if (meta.get(executor) or {}).get("scoped_workspace"):
+            continue
         # CLIs name their conversation handle differently -- one calls it a
         # session, another a thread. The shared store has no business knowing
         # which is which, so it accepts either and lets the external layer own
@@ -1573,7 +1698,9 @@ def insert_file_snapshot(item: dict) -> None:
         conn.close()
 
 
-def record_snapshot_result(session_id: str, relative_path: str, after_sha256: str) -> None:
+def record_snapshot_result(
+    session_id: str, relative_path: str, after_sha256: str | None
+) -> None:
     """Refresh what the run left behind, so undo can detect later outside edits."""
 
     conn = _connect()

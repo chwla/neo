@@ -58,17 +58,17 @@ class Record:
 
         changed: list[str] = []
         if self.package_hash != current.package_hash:
-            changed.append("the engine's program files changed")
+            changed.append("its program files changed")
         if self.source_path != current.source_path:
-            changed.append("the engine is installed somewhere else now")
+            changed.append("it is installed somewhere else now")
         if self.adapter_version != current.adapter_version:
-            changed.append("Neo's own handling of this engine changed")
+            changed.append("Neo starts it in another way now")
         if self.policy_hash != current.policy_hash:
-            changed.append("Neo's isolation policy changed")
+            changed.append("Neo's own protection rules changed")
         if self.os_version != current.os_version:
-            changed.append("this machine's operating system was updated")
+            changed.append("this computer's system was updated")
         if self.platform != current.platform:
-            changed.append("this is a different kind of machine")
+            changed.append("this is a different kind of computer")
         return changed
 
 
@@ -162,6 +162,13 @@ def forget(executor: str) -> None:
         conn.close()
 
 
+def _name(executor: str) -> str:
+    from app.services.external_agents import detect
+
+    found = detect.spec(executor)
+    return found.name if found else executor
+
+
 def require(
     executor: str, *, package_hash: str, source_path: str, policy_hash: str
 ) -> Record:
@@ -170,9 +177,9 @@ def require(
     stored = load(executor)
     if stored is None:
         raise NotValidated(
-            f"{executor} has not been checked on this machine yet. Validate it from "
-            "Settings > Engines, which runs one harmless task and confirms the "
-            "isolation holds."
+            f"{_name(executor)} has not been checked on this computer yet. In Settings, under "
+            "Coding apps, press Run the check. It runs one harmless task and makes sure that it "
+            "stays in its folder."
         )
     now = current(
         executor, package_hash=package_hash, source_path=source_path, policy_hash=policy_hash
@@ -180,9 +187,9 @@ def require(
     changed = stored.differences(now)
     if changed:
         raise NotValidated(
-            f"{executor} was checked before, but "
+            f"{_name(executor)} was checked before, but "
             + ", and ".join(changed)
-            + ". Validate it again from Settings > Engines before running it."
+            + ". In Settings, under Coding apps, press Run the check before you use it."
         )
     return stored
 

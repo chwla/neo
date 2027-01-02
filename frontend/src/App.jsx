@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 import { api, pageOf, whenAnotherProfile } from "./api.js";
@@ -6,26 +6,35 @@ import { COPY_FAILED_MESSAGE, copyText as copyToClipboard } from "./clipboard.js
 import { useStableActions } from "./useStableActions.js";
 import { createRequestId, createSendGuard } from "./sendGuard.js";
 import { MemoryAsk } from "./MemoryAsk.jsx";
-import { documentsLine, fileState, sentFiles } from "./documents.js";
+import { documentsLine, fileLink, fileState, sentFiles, unreadLine } from "./documents.js";
 import { MemoryNote } from "./MemoryNote.jsx";
 import ChatLines from "./ChatLines.jsx";
+import { FolderChoice, WorkLeft, useFolderCopy } from "./FolderCopy.jsx";
 import { MemoryQuestion, MemoryUsed } from "./MemoryUse.jsx";
 import { OPEN_MEMORY } from "./memoryStatus.js";
 import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
+import { printAnswer } from "./printAnswer.js";
 import { ContextWindowIndicator } from "./ContextWindowIndicator.jsx";
 import AgentTurn, { TERMINAL, executorFacts, senderName } from "./AgentTurn.jsx";
 import { IDLE, isTurn, useChatStreams } from "./chatStream.js";
 import { setGenerating, setPerformanceMode } from "./performance.js";
 import BackgroundTurnToast, { isFresh, shouldNotify } from "./BackgroundTurnToast.jsx";
 import NewVersion from "./NewVersion.jsx";
+import { isPicture } from "./pictures.js";
+import { FOR_A_TEXT, SMALL, heldByDesk, chipsAfterCall, openOutside, putAway, selectionFile } from "./smallWindow.js";
+import { SmallWindowBar, useSmallWindow } from "./SmallWindow.jsx";
+import FasterOffer from "./FasterOffer.jsx";
+import { summary as runningSummary, useRunning } from "./running.js";
 import TellMeWhenDone from "./TellMeWhenDone.jsx";
 import { useFileDrop } from "./useFileDrop.js";
-import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer } from "./MobileShell.jsx";
+import { MobileNavBar, shellTitle, useNarrowShell, useNavDrawer, usePageBeside } from "./MobileShell.jsx";
 import { registerModal } from "./modalStack.js";
+import PagePreview from "./PagePreview.jsx";
 import { useDialogFocus } from "./dialogFocus.js";
 import { visibleSystemNav } from "./systemNav.js";
 import { replaceRange } from "./voice/insertion.js";
 import { useDictation } from "./voice/useDictation.js";
+import { useTalk } from "./voice/useTalk.js";
 import ChatBackground from "./ChatBackground.jsx";
 import SceneSwitch from "./SceneSwitch.jsx";
 import { pulseField } from "./fieldPulse.js";
@@ -43,6 +52,10 @@ import WorkspaceIcon from "./WorkspaceIcon.jsx";
 import CalendarProposalCard from "./CalendarProposalCard.jsx";
 import OwnListCard from "./OwnListCard.jsx";
 import WaitingMessages from "./WaitingMessages.jsx";
+import { firstBlank, matching } from "./savedPrompts.js";
+import PromptChoices from "./PromptChoices.jsx";
+import ReadAloud from "./ReadAloud.jsx";
+import { BETWEEN, canReadAloud, expectAnswer, readAlong, readLines, stopReading, tidy, useReading } from "./readAloud.js";
 import ReminderToast from "./ReminderToast.jsx";
 import GalleryImages from "./GalleryImages.jsx";
 import ImageLightbox from "./ImageLightbox.jsx";
@@ -68,6 +81,8 @@ import {
 } from "./chatPresentation.js";
 
 import { lazyPanel } from "./lazyPanel.jsx";
+import { modelInstall, useModelInstall } from "./modelInstall.js";
+import { pageAddress, pageAt } from "./pageAddress.js";
 import { usePanelPreloading } from "./panelPreload.js";
 import { createKeyedWriter } from "./setWriter.js";
 import { SIDEBAR_FIELDS, patchSidebarChat, shouldCommitLoad } from "./chatView.js";
@@ -83,6 +98,9 @@ const OpenFolderDialog = lazyPanel(() => import("./OpenFolderDialog.jsx"));
 const ChatToolsPanel = lazyPanel(() => import("./ChatToolsPanel.jsx"));
 const UsagePanel = lazyPanel(() => import("./UsagePanel.jsx"));
 const SkillsPanel = lazyPanel(() => import("./SkillsPanel.jsx"));
+const Running = lazyPanel(() => import("./Running.jsx"));
+const SavedPrompts = lazyPanel(() => import("./SavedPrompts.jsx"));
+const SideQuestion = lazyPanel(() => import("./SideQuestion.jsx"), null);
 const CompareModels = lazyPanel(() => import("./CompareModels.jsx"));
 const LocalModels = lazyPanel(() => import("./LocalModels.jsx"));
 const LocalLibrary = lazyPanel(() => import("./LocalLibrary.jsx"));
@@ -137,6 +155,9 @@ const PANEL_PRELOADS = {
   openFolder: OpenFolderDialog,
   chatTools: ChatToolsPanel,
   skills: SkillsPanel,
+  prompts: SavedPrompts,
+  running: Running,
+  aside: SideQuestion,
   usage: UsagePanel,
   rules: RulesProfiles,
   agents: AgentSettings,
@@ -162,7 +183,7 @@ const NEW_CHAT_GUARD_KEY = "new-chat";
 const NEW_CHAT_TARGET = Symbol("new chat");
 
 const EMPTY_SIDEBAR = { projects: [], chats: [] };
-const NOTHING_AHEAD = { chatId: null, messages: [], held: null };
+const NOTHING_AHEAD = { chatId: null, messages: [], held: null, usedUp: null };
 
 function errorMessage(error) {
   if (!error) {
@@ -193,6 +214,21 @@ function parseQueryId(params, key) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+const BEGUN_KEY = "neo-chat-begun";
+
+/** Whether the chat that opens first, by its address or as the last one, had messages in it. */
+export function opensABegunChat() {
+  try {
+    if (SMALL || window.location.search) return false;
+    const link = parsePermalink();
+    const first = link?.type === "chat" || link?.type === "projectChat"
+      ? String(link.id) : window.localStorage.getItem("neo-active-chat-id");
+    return Boolean(first) && window.localStorage.getItem(BEGUN_KEY) === first;
+  } catch {
+    return false;
+  }
+}
+
 function parsePermalink(pathname = window.location.pathname) {
   const projectChatMatch = pathname.match(/^\/projects\/(\d+)\/chat\/(\d+)\/?$/);
   if (projectChatMatch) {
@@ -213,11 +249,13 @@ function parsePermalink(pathname = window.location.pathname) {
   if (/^\/projects\/?$/.test(pathname)) {
     return { type: "projects", id: null };
   }
-  return null;
+  const page = pageAt(pathname);
+  return page ? { type: "page", id: page } : null;
 }
 
 function updatePermalink(path, { replace = false } = {}) {
-  const method = replace ? "replaceState" : "pushState";
+  // A browser lets a page close its own window only while it has nowhere to go back to.
+  const method = replace || SMALL ? "replaceState" : "pushState";
   if (`${window.location.pathname}${window.location.search}` !== path) {
     window.history[method]({}, "", path);
   }
@@ -300,6 +338,7 @@ function NavIcon({ name }) {
     calendar: ["M5 4h14v16H5z", "M5 9h14", "M8 2v4", "M16 2v4"],
     workflows: ["M4 4h6v5H4z", "M14 15h6v5h-6z", "M7 9v5a3 3 0 0 0 3 3h4"],
     files: ["M6 2h8l4 4v16H6z", "M14 2v5h5"],
+    link: ["M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
     repos: ["M4 4h6l2 3h8v13H4z", "M8 12h8", "M8 16h5"],
     gallery: ["M4 5h16v14H4z", "m4 16 5-5 4 4 3-3 4 4", "M15.5 9h.01"],
     localModels: ["M5 5h14v10H5z", "M3 19h18"],
@@ -732,6 +771,10 @@ export const Sidebar = memo(function Sidebar({
   //: Neo's AI is being set up: show how far it is (LocalAiCard.jsx).
   localSetupCard = false,
   onOpenLocalSetup,
+  //: What goes on that the open chat does not show (running.js), in words.
+  runningAsks = "",
+  runningWorks = "",
+  onOpenRunning,
   //: The places this profile turned off. Passed in rather than fetched
   //: here so the sidebar stays a rendering component and the settings panel can
   //: move it without a round trip.
@@ -747,6 +790,7 @@ export const Sidebar = memo(function Sidebar({
   //: is no keyboard shortcut for it and it is the way to screens like Tasks.
   onOpenPalette,
 }) {
+  const going = { asks: runningAsks, works: runningWorks };
   const [projectName, setProjectName] = useState("");
   const asideRef = useRef(null);
   // A closed drawer is off screen; inert keeps it out of the tab order and away
@@ -825,6 +869,19 @@ export const Sidebar = memo(function Sidebar({
 
   const filteredChats = sidebar.chats.filter((chat) => !query || chat.title.toLowerCase().includes(query));
   const filteredArchived = archived.filter((chat) => !query || chat.title.toLowerCase().includes(query));
+  // What was said in a chat is searched on the server, which also knows the ones not listed here.
+  const [found, setFound] = useState({ query: "", chats: [] });
+  useEffect(() => {
+    if (query.length < 2) return undefined;
+    let over = false;
+    const soon = setTimeout(() => {
+      api.searchChats(query).then((chats) => { if (!over) setFound({ query, chats }); })
+        .catch(() => { if (!over) setFound({ query, chats: [] }); });
+    }, 220);
+    return () => { over = true; clearTimeout(soon); };
+  }, [query]);
+  const listed = new Set([...filteredChats, ...filteredProjects.flatMap((project) => project.chats)].map((chat) => chat.id));
+  const alsoFound = query.length < 2 ? [] : found.chats.filter(({ chat }) => !listed.has(chat.id));
   /* The catalogue lives in `systemNav.js`; this only says where each entry goes.
      Splitting them is what lets the settings panel offer the same list without
      either screen owning the other's half, and it keeps "what the sidebar can
@@ -1060,7 +1117,7 @@ export const Sidebar = memo(function Sidebar({
           profile) keeps its place instead of being pushed off the bottom by a
           long history. */}
       {chatsCollapsed ? null : filteredChats.length === 0 ? (
-        <p className="sidebar-caption">{query ? "No chats match." : "Your chats will be listed here."}</p>
+        <p className="sidebar-caption">{query ? (alsoFound.length ? "No title matches." : "No chats match.") : "Your chats will be listed here."}</p>
       ) : (
         <div className="sidebar-scroll-list">
           {filteredChats.map((chat) => (
@@ -1080,6 +1137,21 @@ export const Sidebar = memo(function Sidebar({
           ))}
         </div>
       )}
+
+      {alsoFound.length ? (
+        <>
+          <div className="sidebar-section">Found in what was said</div>
+          <div className="sidebar-scroll-list">
+            {alsoFound.map(({ chat, snippet }) => (
+              <button type="button" className={`found-chat${chat.id === activeChatId ? " active" : ""}`} key={chat.id}
+                onClick={() => onOpenChat(chat.id)}>
+                <strong>{chat.title}</strong>
+                {snippet ? <span>{snippet}</span> : null}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : null}
 
       {/* Where a chat goes when you choose Archive on it, and where you get it
           back from. Nothing else puts a chat here. Hidden entirely until there
@@ -1145,6 +1217,12 @@ export const Sidebar = memo(function Sidebar({
           </nav>
       ) : null}
       <div className="sidebar-end">
+      {going.asks || going.works ? (
+        <button type="button" className={`running-line${going.asks ? " is-asking" : ""}`} onClick={onOpenRunning} data-preload="running">
+          <span className="running-dot" aria-hidden="true" />
+          <span>{[going.asks, going.works].filter(Boolean).join(", ")}</span>
+        </button>
+      ) : null}
       <NewVersion ready={sidebar.chats.length >= 5} />
       <div className="sidebar-footer">
         <button className={activeView === "settings" ? "sidebar-settings active" : "sidebar-settings"} type="button" onClick={onOpenSettings} data-preload="settings">
@@ -1225,6 +1303,7 @@ export function ChatMessage({
   onCopy,
   onEdit,
   onRerun,
+  onAnswer,
   onSaveEdit,
   onSetEditingValue,
   onToggleThinking,
@@ -1241,9 +1320,12 @@ export function ChatMessage({
   agentPatchSessionId,
   onAgentDecide,
   onAgentDeliver,
+  onSeePage,
   onAgentReviewScoped,
   onAgentUndo,
   onAgentFork,
+  onSavePrompt,
+  onUseComments,
   onCloseAgentPatch,
   contextWindowIndex,
   sessionTokensUsed,
@@ -1295,7 +1377,9 @@ export function ChatMessage({
   const patchOpen = isAgentTurn && Boolean(run?.session?.id) && run.session.id === agentPatchSessionId;
   // While the run works the answer has not been written yet, so there is no
   // bubble to show -- the trace above is the whole turn.
-  const hideEmptyBubble = isAgentTurn && !message.content?.trim();
+  const canSeePage = run?.session?.status === "completed" && Boolean(delivery?.pages?.length);
+  const hideEmptyBubble = isAgentTurn && !message.content?.trim() && !canSeePage;
+  const canKeep = !isUser && typeof message.id === "number" && Boolean(message.content?.trim());
   const actionsMenu = (
     <MessageActionsMenu label={isUser ? "Message actions" : "Response actions"}>
       <button type="button" onClick={() => onCopy(message.content)}>
@@ -1305,9 +1389,16 @@ export function ChatMessage({
         New chat from here
       </button>
       {isUser ? (
-        <button type="button" onClick={() => onEdit(message)}>
-          Edit
-        </button>
+        <>
+          <button type="button" onClick={() => onEdit(message)}>
+            Edit
+          </button>
+          {message.content?.trim() ? (
+            <button type="button" onClick={() => onSavePrompt?.(message.content)}>
+              Save as a prompt
+            </button>
+          ) : null}
+        </>
       ) : isAgentTurn ? (
         <>
           <button type="button" onClick={() => onToggleThinking(message.id)}>
@@ -1368,6 +1459,21 @@ export function ChatMessage({
           </button>
         </>
       )}
+      {canKeep ? (
+        <>
+          <button type="button" onClick={() => printAnswer(contentHtml, message.content)}>
+            Print or save as PDF
+          </button>
+          <a href={api.answerFileUrl(message.chat_id, message.id, "word")} download>
+            Save as Word
+          </a>
+          {contentHtml.includes("<table>") ? (
+            <a href={api.answerFileUrl(message.chat_id, message.id, "excel")} download>
+              Save table for Excel
+            </a>
+          ) : null}
+        </>
+      ) : null}
     </MessageActionsMenu>
   );
 
@@ -1381,11 +1487,13 @@ export function ChatMessage({
           <AgentTurn
             run={run}
             entries={agentEntries}
+            reply={message.content}
             traceOpen={thinkingOpen}
             busy={agentBusy}
             onDecide={(decision, predicate) => onAgentDecide(run, decision, predicate)}
             patch={patchOpen ? agentPatch : ""}
             onClosePatch={onCloseAgentPatch}
+            onUseComments={onUseComments}
           />
         ) : null}
         {hideEmptyBubble ? null : (
@@ -1436,8 +1544,8 @@ export function ChatMessage({
             {isUser && message.metadata?.files?.length ? (
               <div className="message-files">
                 {message.metadata.files.map((file) => (
-                  <a key={file.id} href={api.fileDownloadUrl(file.id)} title={`Open ${file.name}`}>
-                    <NavIcon name="files" />
+                  <a key={file.id} {...fileLink(file, api.fileDownloadUrl)}>
+                    <NavIcon name={file.url ? "link" : "files"} />
                     <span>{file.name}</span>
                   </a>
                 ))}
@@ -1462,8 +1570,24 @@ export function ChatMessage({
                 Open Settings
               </button>
             ) : null}
+            {canSeePage ? (
+              <button type="button" className="neo-button message-offer" onClick={() => onSeePage(run)}>
+                See the page
+              </button>
+            ) : null}
+            {!isUser && message.metadata?.search_offer && onRerun ? (
+              <button type="button" className="neo-button message-offer" onClick={() => onRerun(`Search the web: ${message.metadata.search_offer}`)}>
+                Search the web for this
+              </button>
+            ) : null}
             {!isUser && message.metadata?.documents?.length ? (
               <div className="message-documents">{documentsLine(message.metadata.documents)}</div>
+            ) : null}
+            {!isUser && message.metadata?.answered_for ? (
+              <div className="message-documents">Answered for {message.metadata.answered_for}</div>
+            ) : null}
+            {!isUser && message.metadata?.links_unread?.length ? (
+              <div className="message-documents">{unreadLine(message.metadata.links_unread)}</div>
             ) : null}
             {message.metadata?.timings?.cloud ? (
               <div className="message-cloud">Answered online by {message.metadata.timings.cloud}</div>
@@ -1473,6 +1597,12 @@ export function ChatMessage({
             {message.failed && (
               <div className="chat-message-status">Not sent. Edit and try again.</div>
             )}
+            {message.unanswered ? (
+              <div className="message-unanswered" role="status">
+                <p>{message.unanswered}</p>
+                <button type="button" className="neo-button" onClick={() => onAnswer?.(message)}>Try again</button>
+              </div>
+            ) : null}
             {/* The turn's own record -- when it was sent, what answered, and what
                 you can do with it -- rides inside the bubble it belongs to. */}
             <div className="message-footer">
@@ -1481,6 +1611,7 @@ export function ChatMessage({
                   <NavIcon name="copy" />
                 </button>
               )}
+              {isUser || isCompactionSummary ? null : <ReadAloud id={message.id} content={message.content} />}
               {isUser ? null : actionsMenu}
               {sentAt ? <time className="message-time">{sentAt}</time> : null}
               {metadataItems.length > 0 || !isUser ? (
@@ -1536,7 +1667,7 @@ export const ChatTranscript = memo(function ChatTranscript({
     if (message.role === "user") previousUser = message;
     const editing = editingMessageId === message.id;
     const run = agentRuns[message.id];
-    return (
+    const shown = (
       <MemoChatMessage
         key={message.id}
         message={message}
@@ -1555,8 +1686,25 @@ export const ChatTranscript = memo(function ChatTranscript({
         {...actions}
       />
     );
+    return message.unanswered && message.arrived
+      ? [shown, <ArrivedOnly key={`${message.id}-arrived`} content={message.arrived} />]
+      : shown;
   });
 });
+
+/** As much of an answer as had come when it broke off. */
+function ArrivedOnly({ content }) {
+  const html = useMemo(() => renderMessageHtml(content), [content]);
+  return (
+    <article className="neo-chat-message assistant">
+      <div className="message-stack">
+        <span className="sr-only">As much of the answer as arrived</span>
+        {/* Escaped by renderMessageHtml before any tag is emitted. */}
+        <div className="message-bubble"><div className="chat-content" dangerouslySetInnerHTML={{ __html: html }} /></div>
+      </div>
+    </article>
+  );
+}
 
 /**
  * The "Neo is generating" clock, and the reason it is its own component.
@@ -1791,7 +1939,19 @@ function DictationMeter({ dictation }) {
   );
 }
 
-function DictateButton({ available, reason, message, recording, busy, onDictate, onSetUp }) {
+/** What is going on while somebody talks with Neo, and what they can say now. */
+export function talkSays({ phase, reading, asking, generating }) {
+  if (phase === "opening") return "Opening the microphone…";
+  if (phase === "waiting") return "Click anywhere to begin talking";
+  if (phase === "hearing") return "Listening";
+  if (phase === "understanding") return "Writing down what you said…";
+  if (asking) return "Neo needs your yes. Only a button can give it.";
+  if (reading) return "Reading aloud. Just speak to interrupt.";
+  if (generating) return "Neo is working. Say “stop”, or what to do differently.";
+  return "Listening. It goes by itself when you pause.";
+}
+
+function DictateButton({ available, reason, message, recording, busy, talking, onDictate, onSetUp }) {
   /* The control always does something. Every unavailable state that a person can fix
      routes to the settings screen instead of being greyed out, because a disabled
      control that never says why is the thing the old menu entry got wrong. Only a
@@ -1811,7 +1971,7 @@ function DictateButton({ available, reason, message, recording, busy, onDictate,
     disabled: "Turn on voice input",
   }[reason];
 
-  const label = recording ? "Stop dictation" : busy ? "Transcribing…" : "Dictate";
+  const label = talking ? "End hands-free" : recording ? "Stop dictation" : busy ? "Transcribing…" : "Dictate";
 
   return (
     <button
@@ -1841,6 +2001,12 @@ function DictateButton({ available, reason, message, recording, busy, onDictate,
       <MicrophoneIcon />
     </button>
   );
+}
+
+/** From the Mac's small window, which has no microphone: on in the browser, listening already. */
+function talkInBrowser(chatId) {
+  const here = chatId ? `/chats/${chatId}` : "/";
+  api.deskTalk(chatId).then(({ open }) => { openOutside(open); putAway(); }).catch(() => openOutside(here));
 }
 
 function SubmitArrowIcon() {
@@ -1950,6 +2116,11 @@ export const ChatComposer = memo(function ChatComposer({
   onAgentDefinitionChange,
   repos = [],
   selectedRepoId,
+  chatId,
+  guest,
+  onCopyShown,
+  onCombined,
+  onUseComments,
   onRepoChange,
   agentMode = "normal",
   onAgentModeChange,
@@ -1980,6 +2151,11 @@ export const ChatComposer = memo(function ChatComposer({
   //: and a test can put it in any state without a microphone.
   voice = null,
   dictation = null,
+  //: Talking without hands (see useTalk.js), and whether an answer is being read aloud.
+  talk = null,
+  reading = false,
+  //: Whether Neo waits for a yes.
+  asking = false,
   onDictate,
   onOpenVoiceSettings,
   //: Windows of the active engine that are close to or past their limit. Passed
@@ -1998,6 +2174,8 @@ export const ChatComposer = memo(function ChatComposer({
   attaching = false,
   dropping = false,
   attachError = "",
+  /* Something to know about the text that came along, or did not. */
+  askNote = "",
   generating = false,
   onStop,
   stopping = false,
@@ -2011,17 +2189,31 @@ export const ChatComposer = memo(function ChatComposer({
   onAheadNow,
   onAheadFirst,
   onAheadGo,
+  onCarryOn,
   onCompactConversation,
   compacting = false,
+  //: The person's saved prompts, or null until they have been read.
+  prompts = null,
+  onPromptUsed,
+  onOpenPrompts,
+  //: Asks what is in the box on the side; null where there is no conversation to ask about.
+  onAside = null,
+  //: The open window with a question on the side, over the box.
+  aside = null,
   onComposerReady,
   //: Focusing the box is a sign a message is coming: read its prompt ahead.
   onComposerFocus,
 }) {
+  const folderCopy = useFolderCopy(guest ? null : chatId, selectedRepoId, generating, onCombined, onUseComments);
+  useLayoutEffect(() => {
+    onCopyShown?.({ chatId, id: folderCopy.id });
+  }, [chatId, folderCopy.id, onCopyShown]);
   const textareaRef = useRef(null);
   //: Where the caret should land once a programmatic edit has been rendered.
   //: The textarea is controlled, so the new value only exists after React has
   //: put it there, and setting the selection before that moves it in the old one.
   const pendingCaretRef = useRef(null);
+  const usePromptRef = useRef(null);
   const attachInputRef = useRef(null);
   // Everything the run needs but the objective itself lives behind the "+":
   // repo, permission mode, agent, and whatever the clip attaches.
@@ -2070,7 +2262,7 @@ export const ChatComposer = memo(function ChatComposer({
     const at = pendingCaretRef.current;
     if (at === null) return;
     pendingCaretRef.current = null;
-    textareaRef.current?.setSelectionRange(at, at);
+    textareaRef.current?.setSelectionRange(at.start ?? at, at.end ?? at);
   }, [value]);
 
   /* The keyboard needs to put the caret in here, and the DOM node is nobody
@@ -2134,6 +2326,17 @@ export const ChatComposer = memo(function ChatComposer({
         onChange(next.value);
         return next.range;
       },
+      /* After what is there, as a paragraph of its own. */
+      append(text) {
+        const node = textareaRef.current;
+        if (!node || typeof onChange !== "function") return false;
+        const next = [(value ?? "").trimEnd(), text].filter(Boolean).join("\n\n");
+        node.focus();
+        pendingCaretRef.current = next.length;
+        onChange(next);
+        return true;
+      },
+      use: (prompt) => usePromptRef.current(prompt),
       openAttach() {
         if (!attachInputRef.current) return false;
         attachInputRef.current.click();
@@ -2216,6 +2419,57 @@ export const ChatComposer = memo(function ChatComposer({
     setMenuOpen(false);
   }, [mode]);
 
+  // Something selected in another app came along, and nothing is said about it yet.
+  const forText = !value.trim() && !generating && attachments.some((file) => file.selected);
+  const [atOnce, setAtOnce] = useState("");
+  const formRef = useRef(null);
+  useEffect(() => {
+    if (!atOnce) return;
+    setAtOnce("");
+    if (value === atOnce) formRef.current?.requestSubmit();
+  }, [atOnce, value]);
+  function sendAtOnce(text) {
+    onChange(text);
+    setAtOnce(text);
+  }
+
+  // A "/" in an empty message brings up the saved prompts, until Escape puts them away.
+  const [promptAt, setPromptAt] = useState(0);
+  const [promptsAway, setPromptsAway] = useState(false);
+  const asked = prompts && !promptsAway ? matching(prompts, value) : null;
+  const choices = asked && (asked.length || value === "/") ? asked : null;
+  const promptsId = useId();
+  useEffect(() => {
+    setPromptAt(0);
+    if (!value?.startsWith("/")) setPromptsAway(false);
+  }, [value]);
+  function usePrompt(prompt) {
+    pendingCaretRef.current = firstBlank(prompt.text) ?? prompt.text.length;
+    onChange(prompt.text);
+    textareaRef.current?.focus();
+    onPromptUsed?.(prompt);
+  }
+  usePromptRef.current = usePrompt;
+  /** Whether the key was for the list. */
+  function promptKey(event) {
+    if (!choices || event.nativeEvent?.isComposing) return false;
+    if (event.key === "Escape") setPromptsAway(true);
+    else if (!choices.length || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return false;
+    else if (event.key === "ArrowDown") setPromptAt((promptAt + 1) % choices.length);
+    else if (event.key === "ArrowUp") setPromptAt((promptAt + choices.length - 1) % choices.length);
+    else if (event.key === "Enter" || event.key === "Tab") usePrompt(choices[Math.min(promptAt, choices.length - 1)]);
+    else return false;
+    event.preventDefault();
+    event.stopPropagation();
+    return true;
+  }
+
+  function askAside() {
+    setMenuOpen(false);
+    onChange("");
+    onAside(value.trim());
+  }
+
   // A way to begin is the first words of a message, never a message of its own.
   function begin(text) {
     pendingCaretRef.current = text.length;
@@ -2225,6 +2479,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   return (
     <div className={`chat-input-wrap ${mode === "agent" ? "agent-mode" : "chatbot-mode"}${home ? " is-home" : ""}`}>
+      {aside}
+      {folderCopy.line}
       <div className={`chat-input-shell${dropping ? " is-dropping" : ""}`}>
         {dropping ? <p className="composer-drop" role="status">Let go to add it to your message</p> : null}
         {images.length > 0 ? (
@@ -2272,7 +2528,7 @@ export const ChatComposer = memo(function ChatComposer({
             {attachments.map((file) => {
               const state = fileState(file, formatFileSize(file.size_bytes));
               return (
-                <span className={`chat-attachment${state.problem ? " has-problem" : ""}`} key={file.id}>
+                <span className={`chat-attachment${state.problem ? " has-problem" : ""}${file.selected ? " is-words" : ""}`} key={file.id}>
                   <span className="chat-attachment-name">
                     {file.metadata?.relative_path || file.display_name}
                   </span>
@@ -2291,6 +2547,9 @@ export const ChatComposer = memo(function ChatComposer({
         ) : null}
         {attachError ? (
           <div className="chat-attach-error">{attachError}</div>
+        ) : null}
+        {askNote ? (
+          <div className="composer-usage-warning"><span><span role="status">{askNote}</span></span></div>
         ) : null}
         {/* Above the form rather than inside the "+" menu, because a warning
             nobody sees until they open a menu is not a warning. This is the one
@@ -2334,9 +2593,9 @@ export const ChatComposer = memo(function ChatComposer({
             ceiling, the level meter is the only way to catch a microphone muted at the
             operating system level, and Cancel is the exit the button does not offer --
             stopping keeps the take, and somebody who mis-spoke wants it dropped. */}
-        {dictation?.recording || dictation?.busy ? (
+        {dictation?.recording || dictation?.busy || talk?.on ? (
           <div
-            className={`composer-dictation${dictation.nearLimit ? " is-near-limit" : ""}`}
+            className={`composer-dictation${dictation?.nearLimit ? " is-near-limit" : ""}`}
             /* Announced, because the visual cue for "your microphone is open" is a
                coloured dot, and that is exactly the cue a screen-reader user does not
                get. Polite rather than assertive: it should not interrupt speech
@@ -2346,11 +2605,26 @@ export const ChatComposer = memo(function ChatComposer({
           >
             <span className="composer-dictation-dot" aria-hidden="true" />
             <span className="composer-dictation-label">
-              {dictation.busy ? "Transcribing…" : "Listening"}
+              {talk?.on ? talkSays({ phase: talk.phase, reading, asking, generating })
+                : dictation.busy ? "Transcribing…" : "Listening"}
             </span>
-            {dictation.recording ? (
+            {talk?.on ? (
+              <>
+                {talk.phase === "opening" || talk.phase === "waiting" ? null : <DictationMeter dictation={talk} />}
+                {reading ? (
+                  <button type="button" className="composer-dictation-stop" onClick={stopReading}>Skip</button>
+                ) : null}
+                <button type="button" className="composer-dictation-stop" onClick={talk.end}>End</button>
+              </>
+            ) : dictation.recording ? (
               <>
                 <DictationMeter dictation={dictation} />
+                {talk ? (
+                  <button type="button" className="composer-dictation-stop" onClick={talk.begin}
+                    title="Neo sends what you say when you pause, reads the answer aloud and listens again.">
+                    Hands-free
+                  </button>
+                ) : null}
                 <button type="button" className="composer-dictation-stop" onClick={dictation.stop}>
                   Stop
                 </button>
@@ -2361,28 +2635,29 @@ export const ChatComposer = memo(function ChatComposer({
             ) : null}
           </div>
         ) : null}
-        {dictation?.error ? (
+        {(talk?.error ?? dictation?.error) ? (
           /* An error nobody is told about is an error that reads as the feature
              silently not working. */
           <div className="composer-dictation-error" role="alert">
             <span>
-              {dictation.error.message}
-              {dictation.error.remedy ? ` ${dictation.error.remedy}` : ""}
+              {(talk?.error ?? dictation.error).message}
+              {(talk?.error ?? dictation.error).remedy ? ` ${(talk?.error ?? dictation.error).remedy}` : ""}
             </span>
             <button
               type="button"
               className="composer-usage-dismiss"
-              onClick={dictation.dismissError}
+              onClick={talk?.error ? talk.dismissError : dictation.dismissError}
               aria-label="Dismiss"
             >
               ×
             </button>
           </div>
         ) : null}
-        {ahead?.messages.length ? (
+        {ahead?.messages.length || (ahead?.usedUp && !generating) ? (
           <WaitingMessages
             messages={ahead.messages}
             held={ahead.held}
+            usedUp={generating ? null : ahead.usedUp}
             working={generating}
             nowMeans={nowMeans}
             onChange={onAheadChange}
@@ -2390,20 +2665,26 @@ export const ChatComposer = memo(function ChatComposer({
             onNow={onAheadNow}
             onFirst={onAheadFirst}
             onGo={onAheadGo}
+            onCarryOn={onCarryOn}
           />
         ) : null}
-        <form className="chat-input-form" onSubmit={onSubmit}>
-          {home && mode !== "agent" && !value.trim() ? (
-            <div className="composer-openings" role="group" aria-label="Ways to begin">
-              {OPENINGS.map(([label, text]) => (
-                <button type="button" key={label} onClick={() => begin(text)}>{label}</button>
+        <form ref={formRef} className="chat-input-form" onSubmit={onSubmit}>
+          {forText || (home && mode !== "agent" && !SMALL && !value.trim()) ? (
+            <div className="composer-openings" role="group" aria-label={forText ? "What to do with it" : "Ways to begin"}>
+              {(forText ? FOR_A_TEXT : OPENINGS).map(([label, text, whole]) => (
+                <button type="button" key={label} onClick={() => (whole ? sendAtOnce(text) : begin(text))}>{label}</button>
               ))}
             </div>
+          ) : null}
+          {choices ? (
+            <PromptChoices id={promptsId} prompts={choices} at={promptAt} onAt={setPromptAt} onPick={usePrompt} onOpen={onOpenPrompts} />
           ) : null}
           <textarea
             ref={textareaRef}
             value={value}
             onChange={(event) => onChange(event.target.value)}
+            aria-controls={choices ? promptsId : undefined}
+            aria-activedescendant={choices?.length ? `${promptsId}-${promptAt}` : undefined}
             placeholder={
               generating
                 ? "Write the next message"
@@ -2422,6 +2703,13 @@ export const ChatComposer = memo(function ChatComposer({
                  Handled here rather than through the modal stack: the keyboard
                  engine goes inert whenever anything is on that stack, which would
                  disable the very shortcut needed to stop. */
+              if (promptKey(event)) return;
+              if (talk?.on && event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                talk.end();
+                return;
+              }
               if (dictation?.recording) {
                 if (event.key === "Escape") {
                   event.preventDefault();
@@ -2499,13 +2787,15 @@ export const ChatComposer = memo(function ChatComposer({
                     <>
                       <label className="agent-chip">
                         <span className="agent-chip-label">Folder</span>
-                        <select value={selectedRepoId} onChange={(event) => onRepoChange(event.target.value)}
+                        <select disabled={folderCopy.active} value={selectedRepoId} onChange={(event) => onRepoChange(event.target.value)}
                           aria-label="Folder for this task"
                           title="The folder tasks in this chat work on. Without one Neo can still search, look things up and remember.">
                           <option value="">None</option>
                           {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
                         </select>
                       </label>
+                      {!guest && (folderCopy.active || repos.some((repo) => repo.id === selectedRepoId && repo.access === "live"))
+                        ? folderCopy.menu(() => setMenuOpen(false)) : null}
                       <label className="agent-chip">
                         <span className="agent-chip-label">Permission</span>
                         <select value={agentMode} onChange={(event) => onAgentModeChange(event.target.value)}
@@ -2621,7 +2911,7 @@ export const ChatComposer = memo(function ChatComposer({
                           setMenuOpen(false);
                           onOpenFolder?.();
                         }}
-                        disabled={folderAttaching}
+                        disabled={folderAttaching || folderCopy.active}
                         title="Open a folder on this computer. The agent edits it directly."
                         aria-label={folderAttaching ? "Opening a folder" : "Open a folder"}
                       >
@@ -2634,6 +2924,19 @@ export const ChatComposer = memo(function ChatComposer({
                           attachInputRef.current?.click();
                         }}
                       />
+                      <button type="button" className="composer-menu-action" data-preload="prompts"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenPrompts?.();
+                        }}>
+                        Saved prompts
+                      </button>
+                      {onAside ? (
+                        <button type="button" className="composer-menu-action" data-preload="aside" onClick={askAside}
+                          title="A quick question about this chat that does not become part of it">
+                          Ask on the side
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="composer-menu-action agent-tools-button"
@@ -2737,6 +3040,19 @@ export const ChatComposer = memo(function ChatComposer({
                           attachInputRef.current?.click();
                         }}
                       />
+                      <button type="button" className="composer-menu-action" data-preload="prompts"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenPrompts?.();
+                        }}>
+                        Saved prompts
+                      </button>
+                      {onAside ? (
+                        <button type="button" className="composer-menu-action" data-preload="aside" onClick={askAside}
+                          title="A quick question about this chat that does not become part of it">
+                          Ask on the side
+                        </button>
+                      ) : null}
                       <CompactConversationAction
                         compacting={compacting}
                         disabled={generating}
@@ -2764,6 +3080,10 @@ export const ChatComposer = memo(function ChatComposer({
                     <option value="high">Detailed answer</option>
                   </select>
                 </label>
+              ) : null}
+              {generating && onAside && value.trim() ? (
+                <button type="button" className="ahead-word composer-aside" data-preload="aside" onClick={askAside}
+                  title="Ask this now, without adding it to the chat">Ask on the side</button>
               ) : null}
             </div>
             <div className="composer-actions">
@@ -2822,12 +3142,18 @@ export const ChatComposer = memo(function ChatComposer({
                   title={`Goes out when Neo is done. ${NOW_KEYS} sends it right away.`}>
                   <SubmitArrowIcon />
                 </NeoButton>
-              ) : null) : dictating || !value.trim() ? (
+              ) : null) : !value.trim() && heldByDesk() ? (voice?.available ? (
+                <button type="button" className="send-button chat-dictate-button" disabled={!chatId} onClick={() => talkInBrowser(chatId)}
+                  aria-label="Talk with Neo" title="Talk with Neo. It opens in your browser and keeps listening there.">
+                  <MicrophoneIcon />
+                </button>
+              ) : <span className="send-place" />) : dictating || !value.trim() ? (
                 <DictateButton
                   available={voice?.available}
                   reason={voice?.reason}
                   message={voice?.message}
-                  recording={dictation?.recording}
+                  recording={dictation?.recording || talk?.on}
+                  talking={talk?.on}
                   busy={dictation?.busy}
                   onDictate={onDictate}
                   onSetUp={onOpenVoiceSettings}
@@ -3280,22 +3606,26 @@ function ConfirmDeleteDialog({ pendingDelete, onCancel, onConfirm }) {
   }
 
   const isChat = pendingDelete.type === "chat";
-  const title = isChat ? `Delete chat ${pendingDelete.label}?` : `Delete project ${pendingDelete.label}?`;
-  const caption = isChat
+  const isEdit = pendingDelete.type === "edit";
+  const title = isEdit ? "Edit this message?"
+    : isChat ? `Delete chat ${pendingDelete.label}?` : `Delete project ${pendingDelete.label}?`;
+  const caption = isEdit
+    ? "Everything after this message is removed from the chat. A task there changed files in private, and you have not kept those changes yet."
+    : isChat
     ? "This will permanently delete the chat and its messages. What Neo remembered from it stays in Memory."
     : `This will permanently delete the project and ${pendingDelete.chatCount} chat(s) inside it.`;
 
   return (
-    <Modal title="Confirm deletion" onClose={onCancel}>
-      <p className="delete-copy">
-        <strong>{title}</strong>
-      </p>
+    <Modal title={isEdit ? title : "Confirm deletion"} onClose={onCancel}>
+      {isEdit ? null : <p className="delete-copy"><strong>{title}</strong></p>}
       <p className="dialog-caption">{caption}</p>
+      <WorkLeft work={pendingDelete.work} />
+      {pendingDelete.error && <p className="copy-error" role="alert">{pendingDelete.error}</p>}
       <div className="dialog-actions confirm-actions">
         <NeoButton className="danger" onClick={onConfirm}>
-          Confirm
+          {isEdit ? "Edit anyway" : pendingDelete.work ? "Delete anyway" : "Confirm"}
         </NeoButton>
-        <NeoButton onClick={onCancel}>Cancel</NeoButton>
+        <NeoButton onClick={onCancel}>{pendingDelete.work ? "Keep" : "Cancel"}</NeoButton>
       </div>
     </Modal>
   );
@@ -3329,7 +3659,7 @@ export function ConfirmSignOutDialog({ profile, workingCount, onCancel, onConfir
         {isGuest
           ? "Guest profiles are not kept. Signing out permanently deletes this one along with its " +
             "chats, notes, and memory. Save what you need first, or create a profile to keep it."
-          : "You will be returned to the profile picker. Nothing is deleted -- your chats and " +
+          : "You will be returned to the profile picker. Nothing is deleted. Your chats and " +
             "memory are here when you sign back in."}
       </p>
       {workingCount > 0 && (
@@ -3352,7 +3682,21 @@ export function ConfirmSignOutDialog({ profile, workingCount, onCancel, onConfir
 }
 
 /** Closing it leaves the page as it is, so that something typed here can still be copied. */
-export function AnotherProfileDialog({ profile, onClose, onReload }) {
+export function AnotherProfileDialog({ profile, why = "another", onClose, onReload }) {
+  if (why === "nobody") {
+    return (
+      <Modal title="You are logged out" onClose={onClose}>
+        <p className="dialog-caption">
+          {profile?.is_guest ? "The guest profile ended, in another tab or with Neo itself. " : "It happened in another tab, or you were away for a long time. "}
+          If you typed something here that is not saved, copy it first.
+        </p>
+        <div className="dialog-actions confirm-actions">
+          <NeoButton onClick={onReload}>{profile?.is_guest ? "Choose a profile" : "Log in"}</NeoButton>
+          <NeoButton onClick={onClose}>Not yet</NeoButton>
+        </div>
+      </Modal>
+    );
+  }
   return (
     <Modal title="Another profile is open" onClose={onClose}>
       <p className="delete-copy">
@@ -3462,15 +3806,21 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const lastAutoCompactedRef = useRef(new Map());
 
   const [messages, setMessages] = useState([]);
+  //: While Neo starts, the chat it is about to open may have messages in it already. Then the
+  //: ways to begin are not shown first, only to jump away.
+  const [opensBegun, setOpensBegun] = useState(opensABegunChat);
   // What is written ahead in the chat on screen. The server owns the list and answers every
   // change with all of it; the number keeps a slow answer from bringing back an older one.
   const [ahead, setAhead] = useState(NOTHING_AHEAD);
   const aheadSeqRef = useRef({ asked: 0, shown: 0 });
+  // The one written last that is still on its way, so the next one goes behind it.
+  const aheadLineRef = useRef(Promise.resolve());
   const startingRef = useRef(null);
   const showAhead = useCallback((chatId, list, asked = ++aheadSeqRef.current.asked) => {
     if (asked < aheadSeqRef.current.shown) return;
     aheadSeqRef.current.shown = asked;
-    setAhead(list?.messages?.length ? { chatId, messages: list.messages, held: list.held } : NOTHING_AHEAD);
+    setAhead(list?.messages?.length || list?.used_up
+      ? { chatId, messages: list.messages, held: list.held, usedUp: list.used_up } : NOTHING_AHEAD);
   }, []);
   // The whole loaded chat's token spend, for the Context Window popover -- every
   // message shows the same session-wide figure, regardless of which one you open
@@ -3555,12 +3905,15 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const [disclosureNotes, setDisclosureNotes] = useState([]);
   const [disclosureGrants, setDisclosureGrants] = useState(null);
   const [scopedReview, setScopedReview] = useState(null);
-  const [pendingDisclosure, setPendingDisclosure] = useState(null);
-  const disclosureDecisionRef = useRef(null);
+  // One after the other: two chats may ask at once, and each waits for its own answer.
+  const [pendingDisclosures, setPendingDisclosures] = useState([]);
+  const pendingDisclosure = pendingDisclosures[0] ?? null;
   //: What the server says about speech recognition. Null until the first fetch, which
   //: is why the microphone renders disabled rather than absent while it is unknown.
   const [voiceStatus, setVoiceStatus] = useState(null);
   const [editingMessageId, setEditingMessageId] = useState(null);
+  const editingNow = useRef(null);
+  editingNow.current = editingMessageId;
   const [editingValue, setEditingValue] = useState("");
   const [openThinkingMessageId, setOpenThinkingMessageId] = useState(null);
   const [statusError, setStatusError] = useState("");
@@ -3624,20 +3977,22 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
      render body because the keyboard scopes its bindings to it: a command that
      only applies in Notes names "notes", and this is where that token comes
      from. It depends on nothing but the flags above. */
-  const activeView = showSettings ? "settings"
-    : showMemory ? "memory"
-      : showResearch ? "research"
-        : showNotes ? "notes"
-          : showProjects ? "projects"
-            : showTasks ? "tasks"
-              : showCalendar ? "calendar"
-                : showFiles ? "files"
-                  : showGallery ? "gallery"
-                    : showWorkflows ? "workflows"
-                    : showRepos ? "repos"
-                      : showLocalModels ? "localModels"
-                        : showCompareModels ? "compareModels"
-                          : "chat";
+  const underDialogs = showResearch ? "research"
+    : showNotes ? "notes"
+      : showProjects ? "projects"
+        : showTasks ? "tasks"
+          : showCalendar ? "calendar"
+            : showFiles ? "files"
+              : showGallery ? "gallery"
+                : showWorkflows ? "workflows"
+                  : showRepos ? "repos"
+                    : showLocalModels ? "localModels"
+                      : showCompareModels ? "compareModels"
+                        : "chat";
+  const activeView = showSettings ? "settings" : showMemory ? "memory" : underDialogs;
+  //: A page that is open keeps the address bar, whatever chat is loaded or made under it.
+  const pageOpenRef = useRef(false);
+  pageOpenRef.current = pageAddress(underDialogs) !== null;
   /* The sidebar's destinations, named rather than written inline where they are
      passed. A command is registered by id against a function, and an inline
      lambda has no identity to register -- it is a different function every
@@ -3668,8 +4023,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     window.addEventListener(OPEN_MEMORY, openMemory);
     return () => window.removeEventListener(OPEN_MEMORY, openMemory);
   }, [openMemory]);
+  //: The research to open there, { id }, or null for the page as it was.
+  const [researchToOpen, setResearchToOpen] = useState(null);
   const openResearch = useCallback(() => {
-    closeWorkspaces(); setShowResearch(true);
+    closeWorkspaces(); setResearchToOpen(null); setShowResearch(true);
   }, [closeWorkspaces]);
   const openNotes = useCallback(() => {
     closeWorkspaces(); setInitialNoteId(null); setShowNotes(true);
@@ -3707,6 +4064,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const openRepos = useCallback(() => {
     closeWorkspaces(); setShowRepos(true);
   }, [closeWorkspaces]);
+  const openPageAt = useCallback((view) => {
+    ({
+      research: openResearch, notes: openNotes, tasks: openTasks, calendar: openCalendar,
+      workflows: openWorkflows, files: openFiles, gallery: openGallery, repos: openRepos,
+      localModels: openLocalModels, compareModels: openCompareModels,
+    })[view]?.();
+  }, [openResearch, openNotes, openTasks, openCalendar, openWorkflows, openFiles, openGallery, openRepos,
+    openLocalModels, openCompareModels]);
   /* Where each entry under Settings > Advanced goes (ADVANCED_PAGES in
      SettingsDialog.jsx). The dialogs open with a way back to Advanced
      (`fromSettings`); Projects, Files and Repositories are views rather than
@@ -3747,12 +4112,34 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // chip renders as "Default" -- correct even before the answer arrives.
   const [engineModels, setEngineModels] = useState({});
   const [agentRepos, setAgentRepos] = useState([]);
+  //: Questions where to work that wait for their answer, one for each message: { chatId, resolve }.
+  const [folderChoices, setFolderChoices] = useState([]);
+  const [copyShown, setCopyShown] = useState({});
+  const chatCopy = copyShown.chatId === activeChat?.id ? copyShown.id : undefined;
+
+  async function withFolderChoice(send, chat) {
+    try {
+      return await send();
+    } catch (error) {
+      if (error.detail?.code === "changed") window.dispatchEvent(new Event("neo-copy-changed"));
+      if (!error.detail?.choices) throw error;
+      const choice = await new Promise((resolve) => setFolderChoices((current) => [
+        ...current, { resolve, chatId: chat.id, title: chat.title },
+      ]));
+      if (!choice) throw new Error("Choose where to work when you send this again");
+      return send(choice);
+    }
+  }
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentPatch, setAgentPatch] = useState("");
   // Which run's diff is currently open, so "View diff" can toggle closed on a
   // second click instead of only ever opening, and so a patch fetched for one
   // run never renders under a different agent turn's DiffView.
   const [agentPatchSessionId, setAgentPatchSessionId] = useState(null);
+  const [page, setPage] = useState(null);
+  const closePage = useCallback(() => setPage(null), []);
+  useEffect(closePage, [activeChatId, closePage]);
+  const showingPage = page && page.chatId === activeChatId;
   // A device preference rather than profile state, so it is deliberately not in
   // PROFILE_SCOPED_STORAGE_KEYS and survives a profile switch.
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
@@ -3771,6 +4158,20 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   //: the warning above the box has to be there before the panel is opened.
   const [externalUsage, setExternalUsage] = useState({});
   const [showSkills, setShowSkills] = useState(false);
+  //: The question on the side that is open: { chatId, first }, or null.
+  const [aside, setAside] = useState(null);
+  const closeAside = useCallback(() => {
+    setAside(null);
+    composerRef.current?.focus("end");
+  }, []);
+  //: Read when a "/" or the dialog first needs them. `showPrompts` holds a text to save, or "".
+  const [prompts, setPrompts] = useState(null);
+  const [showPrompts, setShowPrompts] = useState(null);
+  const loadPrompts = useCallback(async () => setPrompts((await api.prompts()).prompts), []);
+  const promptsWanted = showPrompts !== null || Boolean(composerValue?.startsWith("/"));
+  useEffect(() => {
+    if (promptsWanted && prompts === null) loadPrompts().catch(() => { /* a "/" is then just a "/" */ });
+  }, [promptsWanted, prompts, loadPrompts]);
   const bootstrapped = useRef(false);
   const createChatPromiseRef = useRef(null);
   const visibleChatIdRef = useRef(null);
@@ -3793,6 +4194,19 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // the sidebar marks it at once. Only the newest navigation sets or clears it.
   const [pendingChatId, setPendingChatId] = useState(null);
   const sendWhenOpen = useRef(null);
+  const activePlaceRef = useRef(null);
+  activePlaceRef.current = activeChat?.id ? { id: activeChat.id, path: chatPermalink(activeChat.id, activeChat.project_id) } : null;
+  useEffect(() => {
+    if (SMALL) return;
+    const address = pageAddress(underDialogs);
+    const chat = activePlaceRef.current;
+    if (address) updatePermalink(address);
+    // Closed without another chat on its way, which would bring its own address.
+    else if (underDialogs === "chat" && pageAt(window.location.pathname) && chat
+      && chatViewRef.current.target === chat.id && !createChatPromiseRef.current) {
+      updatePermalink(chat.path);
+    }
+  }, [underDialogs]);
   // One keyed writer per chat (see `createKeyedWriter`): a chat's PATCHes never
   // overlap, and a slow reply never repaints a newer choice.
   const chatWritersRef = useRef(new Map());
@@ -3976,6 +4390,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     reloadModels();
     refreshLocalAi();
   }, [refreshLocalAi, reloadModels]);
+  // A download goes on in Neo while this page is closed or shows something else.
+  const arriving = useModelInstall();
+  useEffect(() => modelInstall.whenReady(handleModelReady), [handleModelReady]);
+  useEffect(() => { if (!SMALL) modelInstall.resume(); }, []);
   const handleLlmConfigChanged = useCallback((next) => {
     setLlms(next.llms || []);
     setSelectedLlmId(next.active_id || "");
@@ -3998,9 +4416,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const [switching, setSwitching] = useState(null);
   const [switchNote, setSwitchNote] = useState("");
   const switchNoteTimer = useRef(0);
+  const arrivingNow = arriving?.status === "working" ? arriving.message : "";
   const modelNotice = useMemo(() => {
     if (switchNote) return { text: switchNote };
     if (!localAi?.enabled) {
+      if (localAi?.why && arrivingNow) {
+        return { text: `Neo cannot answer yet. ${arrivingNow}.`, action: "See progress", open: openLocalModels };
+      }
       return localAi?.why
         ? { text: `Neo cannot answer yet. ${localAi.why}`, action: "Set up", open: openLocalModels }
         : null;
@@ -4009,7 +4431,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     return localAi.busy
       ? { text: "Neo can answer once its AI is set up.", action: "See progress" }
       : { text: localAi.why || "Neo needs a model before it can answer.", action: "Set up" };
-  }, [localAi, openLocalModels, switchNote]);
+  }, [arrivingNow, localAi, openLocalModels, switchNote]);
 
   // Ask the backend to read ahead what the next message will send: the open
   // chat's prompt and history, then the router's. Event driven only -- Neo
@@ -4101,7 +4523,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     options.onApplied?.(thread);
     setSelectedProjectId(thread.chat.project_id);
     localStorage.setItem("neo-active-chat-id", String(thread.chat.id));
-    if (options.history !== "none") {
+    if (options.history !== "none" && !pageOpenRef.current) {
       updatePermalink(chatPermalink(thread.chat.id, thread.chat.project_id), { replace: options.history === "replace" });
     }
     // The transcript already carries any finished agent turn, so the only thing
@@ -4189,9 +4611,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         const current = parsePermalink();
         const samePlace =
           (current?.type === "chat" || current?.type === "projectChat") && current.id === chat.id;
-        updatePermalink(chatPermalink(chat.id, chat.project_id), {
-          replace: options.history === "replace" || samePlace,
-        });
+        if (!pageOpenRef.current) {
+          updatePermalink(chatPermalink(chat.id, chat.project_id), {
+            replace: options.history === "replace" || samePlace,
+          });
+        }
         await refreshSidebar();
         return chat;
       })();
@@ -4328,7 +4752,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         refreshSidebar().catch(() => {});
         return;
       }
-      if (event?.type === "run.failed" && event.error && visible) setStatusError(event.error);
+      let why = event?.type === "run.failed" && visible ? event.error : "";
       try {
         // `loadChat` switches what is on screen, so it is only right for the chat
         // already there. A background chat is fetched instead -- which costs one
@@ -4344,17 +4768,20 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             // the reply is actually in the thread, so the pane never blanks.
             onApplied: (applied) => {
               const last = applied.messages?.[applied.messages.length - 1];
-              const there = last?.role === "assistant" || (event?.message_id
+              const there = last?.role === "assistant" || last?.unanswered || (event?.message_id
                 && applied.messages?.some((message) => message.id === event.message_id));
               if (there) clearStream(chatId, event);
             },
           })
           : await api.getChat(chatId);
+        // It stands under the question, where it also is after a reload.
+        if (!thread || thread.messages?.at(-1)?.unanswered) why = "";
         // `null` only when the person moved on mid-read; there is no thread to check.
         if (thread) await maybeAutoCompact(chatId, thread.messages || []);
       } catch (error) {
-        if (visible) setStatusError(`Could not reload the chat: ${errorMessage(error)}`);
+        if (visible) why = why || `Could not reload the chat: ${errorMessage(error)}`;
       }
+      if (why) setStatusError(why);
       endTurnFor(chatId, event);
       guardFor(chatId).release();
       // Dropped here at the latest: until the transcript above holds the turn,
@@ -4433,6 +4860,20 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     [statusKey],
   );
 
+  const [showRunning, setShowRunning] = useState(false);
+  const [running, lookAtRunning] = useRunning(`${statusKey} ${ahead.messages.length}`, !SMALL);
+  const runningWords = runningSummary(running.going, {
+    chatId: activeView === "chat" ? activeChat?.id ?? null : null, view: activeView,
+  });
+  function openRunningItem(item) {
+    setShowRunning(false);
+    if (item.kind === "research") {
+      openResearch();
+      setResearchToOpen({ id: item.id });
+    } else if (item.kind === "workflow") openWorkflows();
+    else if (item.chat_id !== null) handleOpenChat(item.chat_id);
+  }
+
   // How many threads are mid-turn, for the sign-out confirmation. Counted off
   // the same `statusFor` the sidebar badges with, so the dialog and the dots
   // beside the chat titles can never disagree about what is still working.
@@ -4510,6 +4951,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           return;
         }
 
+        // The chat still loads, under the page.
+        if (permalink?.type === "page") openPageAt(permalink.id);
+
         if (selectedProjectIdFromQuery) {
           setSelectedProjectId(selectedProjectIdFromQuery);
         }
@@ -4555,7 +4999,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         }
 
         const storedChatId = Number(localStorage.getItem("neo-active-chat-id"));
-        if (storedChatId) {
+        if (storedChatId && !SMALL) {
           try {
             await loadChat(storedChatId, { history: "replace" });
             clearSidebarQueryActions();
@@ -4571,28 +5015,32 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       }
     }
 
-    bootstrap();
-  }, [createActiveChat, loadChat, refreshSidebar]);
+    bootstrap().finally(() => setOpensBegun(false));
+  }, [createActiveChat, loadChat, openPageAt, refreshSidebar]);
 
   useEffect(() => {
     async function restorePermalink() {
       const permalink = parsePermalink();
       if (permalink?.type === "chat" || permalink?.type === "projectChat") {
         closeWorkspaces();
-        await loadChat(permalink.id, { history: "none" });
+        await loadChat(permalink.id, { history: "none" }).catch((error) => setStatusError(errorMessage(error)));
       } else if (permalink?.type === "project" || permalink?.type === "projects") {
         closeWorkspaces();
         setInitialProjectId(permalink.id);
         setShowProjects(true);
+      } else if (permalink?.type === "page") {
+        openPageAt(permalink.id);
+      } else {
+        closeWorkspaces();
       }
     }
     window.addEventListener("popstate", restorePermalink);
     return () => window.removeEventListener("popstate", restorePermalink);
-  }, [closeWorkspaces, loadChat]);
+  }, [closeWorkspaces, loadChat, openPageAt]);
 
   useEffect(() => {
-    visibleChatIdRef.current = showProjects || showTasks || showCalendar || showWorkflows || showNotes || showResearch ? null : activeChat?.id ?? null;
-  }, [activeChat?.id, showCalendar, showNotes, showProjects, showResearch, showTasks, showWorkflows]);
+    visibleChatIdRef.current = underDialogs === "chat" ? activeChat?.id ?? null : null;
+  }, [activeChat?.id, underDialogs]);
 
   async function handleCreateProject(name) {
     setStatusError("");
@@ -4629,6 +5077,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       visibleChatIdRef.current = chat.id;
     } catch (error) {
       visibleChatIdRef.current = previousChatId;
+      sendWhenOpen.current = null;
       // No new chat after all: the one still on screen is what the view wants.
       if (view.target === NEW_CHAT_TARGET) view.target = previousChatId;
       setStatusError(errorMessage(error));
@@ -4700,15 +5149,23 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     }
     const target = pendingDelete;
     setStatusError("");
+    if (target.type === "edit") {
+      setPendingDelete(null);
+      await handleSaveEditedMessage(target.message, target);
+      return;
+    }
 
     try {
+      const context = { memoryEnabled, memoryIncognito, discard: target.work?.digest };
       if (target.type === "chat") {
-        await api.deleteChat(target.id, { memoryEnabled, memoryIncognito });
+        await api.deleteChat(target.id, context);
       } else {
-        await api.deleteProject(target.id);
+        await api.deleteProject(target.id, context.discard);
       }
     } catch (error) {
-      setStatusError(errorMessage(error));
+      setPendingDelete(error.detail?.code === "copy_work"
+        ? { ...target, work: error.detail, error: "" }
+        : { ...target, error: errorMessage(error) });
       return;
     }
 
@@ -4753,8 +5210,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setEditingValue(message.content);
   }
 
-  async function handleSaveEditedMessage(message) {
-    const cleaned = editingValue.trim();
+  /** ``asked``: the edit as it was when its warning came up. The editor may hold another by now. */
+  async function handleSaveEditedMessage(message, asked = null) {
+    const cleaned = asked?.content ?? editingValue.trim();
+    const chatId = asked?.chatId ?? activeChat?.id;
     if (!cleaned) {
       return;
     }
@@ -4767,36 +5226,62 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       setEditingValue("");
       return;
     }
-    if (!activeChat?.id) {
+    if (!chatId) {
       return;
     }
     setStatusError("");
     try {
-      const result = await api.rerunChatMessage(
-        activeChat.id,
-        message.id,
-        cleaned,
-        selectedLlmId || null,
-        createRequestId(),
-        { ...browserChatContext(), memoryEnabled, memoryIncognito },
-      );
-      setMessages((current) => {
-        const index = current.findIndex((item) => item.id === message.id);
-        if (index === -1) return current;
-        return current.slice(0, index + 1).map((item) =>
-          item.id === message.id ? { ...item, content: cleaned } : item,
-        );
-      });
-      setEditingMessageId(null);
-      setEditingValue("");
-      setTurnFor(activeChat.id, {
-        kind: "chat",
-        generationId: result.generation.id,
-        startedAt: parseNeoTimestamp(result.generation.created_at) || Date.now(),
-        stopping: false,
-      });
+      await answerMessage(message, cleaned, { chatId, discard: asked?.work.digest });
+      if (editingNow.current === message.id) {
+        setEditingMessageId(null);
+        setEditingValue("");
+      }
     } catch (error) {
-      setStatusError(errorMessage(error));
+      if (error.detail?.code === "copy_work") setPendingDelete({ type: "edit", message, chatId, content: cleaned, work: error.detail });
+      else setStatusError(errorMessage(error));
+    }
+  }
+
+  /** Answer a message that is in the chat already; what came after it goes. */
+  async function answerMessage(message, content, { chatId = activeChat.id, discard = null, onlyLast = false } = {}) {
+    const result = await api.rerunChatMessage(
+      chatId,
+      message.id,
+      content,
+      selectedLlmId || null,
+      createRequestId(),
+      { ...browserChatContext(), memoryEnabled, memoryIncognito, discard, onlyLast },
+    );
+    setMessages((current) => {
+      const index = current.findIndex((item) => item.id === message.id);
+      if (index === -1) return current;
+      return current.slice(0, index + 1).map((item) =>
+        item.id === message.id ? { ...item, content, unanswered: null, arrived: null } : item,
+      );
+    });
+    setTurnFor(chatId, {
+      kind: "chat",
+      generationId: result.generation.id,
+      startedAt: parseNeoTimestamp(result.generation.created_at) || Date.now(),
+      stopping: false,
+    });
+  }
+
+  /** The last question again, after a try that brought no answer. */
+  async function answerAgain(message) {
+    if (!activeChat?.id || sending) return;
+    const guard = guardFor(activeChat.id);
+    if (guard.begin() === null) return;
+    setStatusError("");
+    try {
+      await answerMessage(message, message.content, { onlyLast: true });
+    } catch (error) {
+      if (error.detail?.code === "went_on" && streamChatIdRef.current === activeChat.id) {
+        await loadChat(activeChat.id, { history: "none", intent: "refresh" }).catch(() => {});
+      }
+      setStatusError(error.detail?.code === "went_on" ? "This chat went on in another window, so nothing was asked again." : errorMessage(error));
+    } finally {
+      guard.release();
     }
   }
 
@@ -4807,19 +5292,18 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
    * user bubble and the failure handling are the same work either way. Only the
    * `mode` differs, and what the server does with it.
    */
-  function finishDisclosureDecision(approved) {
-    const resolve = disclosureDecisionRef.current;
-    disclosureDecisionRef.current = null;
-    setPendingDisclosure(null);
-    resolve?.(approved);
+  function finishDisclosureDecision(shown, approved) {
+    setPendingDisclosures((current) => current.filter((one) => one !== shown));
+    shown?.resolve(approved);
   }
 
   async function approvePendingDisclosure() {
-    if (!pendingDisclosure) return;
+    const shown = pendingDisclosure;
+    if (!shown) return;
     try {
       const { token } = await api.disclosureCsrf();
-      await api.approveDisclosure(pendingDisclosure.id, token);
-      finishDisclosureDecision(true);
+      await api.approveDisclosure(shown.id, token);
+      finishDisclosureDecision(shown, true);
     } catch (error) {
       setStatusError(`Could not approve that context: ${errorMessage(error)}`);
     }
@@ -4869,6 +5353,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       memoryIncognito,
       mode,
       repoId: chat.repo_id ?? null,
+      chatCopy: mode === "agent" && chat.id === activeChat?.id ? chatCopy : undefined,
       agentMode: chat.agent_mode ?? null,
       agentDefinitionId: chat.agent_definition_id ?? null,
       executor: chat.executor ?? null,
@@ -4878,12 +5363,33 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     };
   }
 
+  /**
+   * A message that did not go out stands in the box again, with what was attached. In a chat
+   * that is not on the screen it waits until the person is back there.
+   */
+  function putBack(message, chatId, why = "") {
+    // While another chat opens, the box holds what is for that one.
+    if (streamChatIdRef.current !== chatId || openingRef.current != null) {
+      unsentRef.current.set(chatId, [...(unsentRef.current.get(chatId) ?? []), { message, why }]);
+      return;
+    }
+    const { prompt, files = [], images = [] } = message;
+    setComposerValue((current) => [prompt, current].filter(Boolean).join("\n"));
+    if (files.length) setChatAttachments((current) => [...files, ...current]);
+    if (images.length) setChatImages((current) => [...images, ...current]);
+    if (why) setStatusError(why);
+  }
+  const unsentRef = useRef(new Map());
+  const openingRef = useRef(null);
+  openingRef.current = pendingChatId;
+
+  /** Resolves to false when it was not taken at all, because something else is being sent. */
   async function sendPrompt(prompt, turnMode = "chat", imageIds = [], onUnsent = null, files = []) {
     // `sending` catches a send started by another flow (a rerun, or a generation resumed
     // after reload). It cannot catch a second click in the same tick, because it only
     // becomes true on the next render -- that window is what the guard closes.
     if (!prompt || sending) {
-      return;
+      return false;
     }
     // A chat that does not exist yet cannot have a guard of its own, and two
     // clicks in that state must still collapse into one chat -- which is what
@@ -4892,14 +5398,23 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     const guard = guardFor(activeChat?.id ?? NEW_CHAT_GUARD_KEY);
     const requestId = guard.begin();
     if (requestId === null) {
-      return;
+      return false;
     }
     pulseField();
 
+    function restoreUnsent(chatId = activeChat?.id ?? null, why = "") {
+      if (onUnsent) onUnsent(chatId, why);
+      else putBack({ prompt }, chatId, why);
+    }
+
     const selectedSource = sharedChatMessage?.chatId === activeChat?.id
       ? sharedChatMessage : null;
+    let preparedChoice;
     if (selectedSource && turnMode === "agent" && activeChat?.executor !== "neo") {
       try {
+        const prepared = await withFolderChoice((choice) =>
+          api.changeCopy(activeChat.id, "prepare", { folder_choice: choice, chat_copy: chatCopy }), activeChat);
+        preparedChoice = prepared.folder_choice;
         const { token } = await api.disclosureCsrf();
         const draft = await api.previewDisclosure({
           chat_id: activeChat.id,
@@ -4910,17 +5425,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             ? { source_note_id: selectedSource.id }
             : { source_message_id: selectedSource.id }),
         }, token);
-        const approved = await new Promise((resolve) => {
-          disclosureDecisionRef.current = resolve;
-          setPendingDisclosure(draft);
-        });
+        const approved = await new Promise((resolve) => setPendingDisclosures((current) => [
+          ...current, { ...draft, resolve, chatId: activeChat.id, title: activeChat.title },
+        ]));
         if (!approved) {
-          if (onUnsent) onUnsent(); else setComposerValue(prompt);
+          restoreUnsent();
           guard.release();
           return;
         }
       } catch (error) {
-        if (onUnsent) onUnsent(); else setComposerValue(prompt);
+        restoreUnsent();
         setStatusError(`Could not preview that context: ${errorMessage(error)}`);
         guard.release();
         return;
@@ -4957,13 +5471,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       startedAt = Date.now();
       arrivalsRef.current.mark(replyArrivalKey(chatId, startedAt));
       setTurnFor(chatId, { kind: "chat", startedAt, stopping: false });
-      const result = await api.startChatGeneration(
+      const result = await withFolderChoice((folderChoice) => api.startChatGeneration(
         chat.id,
         prompt,
         selectedLlmId || null,
         requestId,
-        sendContext(chat, turnMode, imageIds, files),
-      );
+        { ...sendContext(chat, turnMode, imageIds, files), folderChoice: folderChoice ?? preparedChoice },
+      ), chat);
       if (result.agent_session_id) {
         if (selectedSource) setSharedChatMessage(null);
         // An agent turn draws into a row of its own, not a pending reply, so the
@@ -4986,15 +5500,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       // bubble failed reaches into whatever transcript is loaded now -- so the
       // transcript edits only apply if this is still the chat on screen. The turn
       // state is keyed by chat and is always safe to clear.
-      if (streamChatIdRef.current === chatId || chatId === null) {
+      if (streamChatIdRef.current === chatId) {
         setMessages((current) =>
           current.map((message) =>
             message.id === pendingId ? { ...message, failed: true } : message,
           ),
         );
-        if (onUnsent) onUnsent(); else setComposerValue(prompt);
-        setStatusError(`${errorMessage(error)}. Your message was not sent, but it was kept.`);
       }
+      restoreUnsent(chatId, `${errorMessage(error).replace(/[.\s]*$/, ".")} Your message was not sent, but it was kept.`);
       setTurnFor(chatId, null);
       // No reply is coming, so its mark would only wait out the registry's bound.
       if (startedAt !== null) arrivalsRef.current.consume(replyArrivalKey(chatId, startedAt));
@@ -5013,20 +5526,26 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     try {
       const uploaded = [];
       const enrolled = [];
+      const refused = [];
       for (const file of files) {
         // An image goes to the gallery, where it is described, embedded and
         // remembered. Everything else stays a plain workspace file.
-        if (file.type?.startsWith("image/")) {
-          const data = await api.uploadGalleryImage(file, {
-            origin: "paste",
-            chatId: activeChat?.id ?? null,
-          });
-          enrolled.push(data.item);
-        } else {
-          const data = await api.uploadFile(file);
-          uploaded.push(data.file);
+        try {
+          if (isPicture(file)) {
+            const data = await api.uploadGalleryImage(file, {
+              origin: "paste",
+              chatId: activeChat?.id ?? null,
+            });
+            enrolled.push(data.item);
+          } else {
+            const data = await api.uploadFile(file);
+            uploaded.push(data.file);
+          }
+        } catch (error) {
+          refused.push(files.length > 1 ? `${file.name}: ${errorMessage(error)}` : errorMessage(error));
         }
       }
+      if (refused.length) setAttachError(refused.join(" "));
       if (uploaded.length) setChatAttachments((current) => [...current, ...uploaded]);
       if (enrolled.length) {
         setChatImages((current) => {
@@ -5066,9 +5585,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     return () => { over = true; clearInterval(timer); };
   }, [readingNow]);
 
+  const stoppedByHand = useRef(false);
   /** Stop whatever is running, whichever kind it is. */
   async function handleStopGeneration() {
     if (!activeTurn || !activeChat?.id || stopping) return;
+    stoppedByHand.current = true;
+    if (talk.on) stopReading();
     setTurnFor(activeChat.id, { stopping: true });
     try {
       if (activeTurn.kind === "agent") await api.cancelAgentSession(activeTurn.sessionId);
@@ -5084,8 +5606,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   async function writeAhead(prompt, imageIds, now, onUnsent, files = []) {
     const chat = activeChat;
     if (sharedChatMessage?.chatId === chat.id) {
-      onUnsent();
-      setStatusError("What you share with a message needs your OK first, so send it once Neo is done.");
+      onUnsent(chat.id, "What you share with a message needs your OK first, so send it once Neo is done.");
       return;
     }
     const key = createRequestId();
@@ -5102,14 +5623,18 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       return list;
     };
     try {
-      // Behind the one before it, also when that is still on its way to Neo.
-      await startingRef.current;
-      const list = show(await api.addWaiting(chat.id, prompt, selectedLlmId || null, key, sendContext(chat, mode, imageIds, files)));
+      // Behind the ones before it, also when those are still on their way to Neo.
+      const added = aheadLineRef.current.then(() => startingRef.current)
+        .then(() => withFolderChoice((folderChoice) => api.addWaiting(
+          chat.id, prompt, selectedLlmId || null, key,
+          { ...sendContext(chat, mode, imageIds, files), chatCopy, folderChoice },
+        ), chat));
+      aheadLineRef.current = added.catch(() => {});
+      const list = show(await added);
       if (now && list.messages.some((message) => message.id === key)) await changeAhead((id) => api.waitingNow(id, key));
     } catch (error) {
       setAhead((current) => ({ ...current, messages: current.messages.filter((message) => message.id !== key) }));
-      onUnsent();
-      setStatusError(`${errorMessage(error)}. Your message was not sent, but it was kept.`);
+      onUnsent(chat.id, `${errorMessage(error).replace(/[.\s]*$/, ".")} Your message was not sent, but it was kept.`);
     }
   }
 
@@ -5135,12 +5660,18 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         return await api.changeWaiting(chatId, id, prompt);
       } catch (error) {
         // It went out while it was being changed: the new words are not thrown away.
-        if (error.status === 404) setComposerValue((current) => current || prompt);
+        if (error.status === 404 && streamChatIdRef.current === chatId) {
+          setComposerValue((current) => [prompt, current].filter(Boolean).join("\n"));
+        }
         throw error;
       }
     });
   }
 
+  const preparingRef = useRef(false);
+  const takenRef = useRef(null); // the attachments of the last message: every message leaves new ones
+  const sendingRef = useRef(false);
+  sendingRef.current = sending;
   async function handleSendMessage(event, now = false) {
     event.preventDefault();
     const prompt = composerValue.trim();
@@ -5153,9 +5684,19 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       sendWhenOpen.current = { chatId: pendingChatId, now };
       return;
     }
+    // The same for a new chat that is only being made.
+    if (chatViewRef.current.target === NEW_CHAT_TARGET && messages.length) {
+      sendWhenOpen.current = { chatId: NEW_CHAT_TARGET, now };
+      return;
+    }
     if (sending && !activeChat?.id) {
       return;
     }
+    // The one before is still getting its selected text ready. This one stays in the box.
+    if (preparingRef.current) return;
+    // A second click of the same moment: this very message is on its way.
+    if (takenRef.current === chatAttachments) return;
+    takenRef.current = chatAttachments;
     const imageIds = chatImages.map((item) => item.id);
     const attachmentsBeforeSend = chatAttachments;
     const imagesBeforeSend = chatImages;
@@ -5163,14 +5704,32 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     setChatAttachments([]);
     setChatImages([]);
     setAttachError("");
-    const putBack = () => {
-      setComposerValue(prompt);
-      setChatAttachments(attachmentsBeforeSend);
-      setChatImages(imagesBeforeSend);
-    };
+    let files = attachmentsBeforeSend;
+    let from = activeChat?.id ?? null;
+    const back = (chatId = from, why = "") =>
+      putBack({ prompt, files: attachmentsBeforeSend, images: imagesBeforeSend }, chatId, why);
+    const prepared = files.some((file) => file.selected);
+    if (prepared) {
+      preparingRef.current = true;
+      try {
+        // Neo may still be opening its first chat.
+        from ??= (await createActiveChat(selectedProjectId, { resetMessages: false })).id;
+        files = await Promise.all(files.map(async (file) =>
+          (file.selected ? (await api.uploadFile(selectionFile(file.selected))).file : file)));
+      } catch (error) {
+        back(from, errorMessage(error));
+        return;
+      } finally {
+        preparingRef.current = false;
+      }
+      if (streamChatIdRef.current !== from) {
+        back(from, "You left this chat before your message went out, so it was kept.");
+        return;
+      }
+    }
     // Something is running here: this one waits for it, or steers it.
-    if (sending) await writeAhead(prompt, imageIds, now, putBack, attachmentsBeforeSend);
-    else await sendPrompt(prompt, chatMode === "agent" ? "agent" : "chat", imageIds, putBack, attachmentsBeforeSend);
+    if (sendingRef.current) await writeAhead(prompt, imageIds, now, back, files);
+    else if (await sendPrompt(prompt, chatMode === "agent" ? "agent" : "chat", imageIds, back, files) === false) back();
   }
 
   useEffect(() => {
@@ -5178,8 +5737,19 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     if (!waiting || pendingChatId != null) return;
     sendWhenOpen.current = null;
     // It did not open, or another one did: nothing is sent, and the words are still there.
-    if (activeChat?.id === waiting.chatId) handleSendMessage({ preventDefault() {} }, waiting.now);
-  }, [pendingChatId]);
+    const opened = waiting.chatId === NEW_CHAT_TARGET ? !messages.length : activeChat?.id === waiting.chatId;
+    if (opened) handleSendMessage({ preventDefault() {} }, waiting.now);
+  }, [pendingChatId, activeChatId]);
+
+  // After that, or what waited to go out would be taken together with it.
+  useEffect(() => {
+    const here = activeChatId ?? null;
+    const kept = pendingChatId == null && unsentRef.current.get(here);
+    if (!kept) return;
+    unsentRef.current.delete(here);
+    openingRef.current = null;
+    for (const { message, why } of kept.reverse()) putBack(message, here, why);
+  }, [activeChatId, pendingChatId]);
 
   /** Persist a composer chip onto the chat it belongs to. */
   async function updateChatAgentSettings(changes) {
@@ -5256,7 +5826,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
       const { token } = await api.disclosureCsrf();
       const result = await api.applyScopedDelivery(scopedReview.sessionId, scopedReview.id, token);
       setScopedReview(null);
-      setChatAgentMessage(`Applied ${result.written?.length ?? 0} reviewed file(s).`);
+      if (scopedReview.into_copy) window.dispatchEvent(new Event("neo-copy-changed"));
+      const count = result.written?.length || 0;
+      const where = scopedReview.into_copy ? "this chat’s copy" : "your folder";
+      setChatAgentMessage(`Updated ${count} ${count === 1 ? "file" : "files"} in ${where}.`);
       await loadChat(activeChat.id, { history: "none", intent: "refresh" });
     } catch (error) {
       setChatAgentMessage(`Could not apply reviewed changes: ${errorMessage(error)}`);
@@ -5393,7 +5966,33 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     });
   }, []);
 
-  const showEmptyState = messages.length === 0 && !sending;
+  const begun = messages.length > 0;
+  const showEmptyState = !begun && !sending && !(opensBegun && activeChatId == null);
+  useEffect(() => {
+    if (activeChatId == null) return;
+    setOpensBegun(false);
+    if (begun) window.localStorage.setItem(BEGUN_KEY, String(activeChatId));
+    else window.localStorage.removeItem(BEGUN_KEY);
+  }, [activeChatId, begun]);
+
+  // The small window was called for, with what is selected in the app behind it.
+  const [askNote, setAskNote] = useState("");
+  useSmallWindow({
+    on: SMALL,
+    tall: !showEmptyState || activeView !== "chat",
+    brings: Boolean(askNote || chatAttachments.length),
+    onAsked: async (call) => {
+      // Before the new chat is waited for: what is selected now may be here sooner.
+      setAskNote(call.why || "");
+      setChatAttachments((current) => chipsAfterCall(current, { ...call, words: composerValue }));
+      if (call.stale && !sending && messages.length) await handleNewChat();
+      composerRef.current?.focus();
+    },
+  });
+  useEffect(() => {
+    if (!SMALL) api.deskHere().catch(() => { /* Neo without its icon */ });
+  }, [profile?.id]);
+
   // The run each agent turn is, keyed by the row that holds its place, with
   // whatever is currently streaming laid over the top: the thread payload is a
   // snapshot from when the chat was loaded, and a run moves on from there.
@@ -5407,6 +6006,15 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     return byMessage;
   }, [messages, agentLive]);
   // What "send now" does to what is running: only Neo's own agent can take words in between.
+  const canAside = Boolean(activeChat?.id) && messages.length > 0 && !SMALL;
+  function openAside(first) {
+    setAside({ chatId: activeChat.id, first });
+  }
+  useEffect(() => { setAside(null); stopReading(); }, [activeChatId]);
+  // What it may have to wait for: the AI on this computer, busy with this chat's own answer.
+  const asideMayWait = sending && Boolean(activeTurn)
+    && llms.find((llm) => llm.id === selectedLlmId)?.on_this_computer !== false
+    && (activeTurn.kind !== "agent" || (activeChat?.executor || "neo") === "neo");
   const nowMeans = activeTurn?.kind !== "agent"
     ? "Stops this answer, keeps what is written, and sends this right away"
     : (live.executor || chatExecutor) === "neo"
@@ -5475,11 +6083,103 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   const dictation = useDictation({
     onText: (text) => {
       const composer = composerRef.current;
-      if (!composer) return;
+      if (!composer) { // somewhere else by now, and it waits in the box
+        setComposerValue((current) => [current, text].filter(Boolean).join(" "));
+        return;
+      }
       composer.insert(text);
       composer.focus("end");
     },
   });
+  const reading = useReading() !== null;
+  const waitsForYes = agentLive.approval ?? null;
+  const talk = useTalk({
+    dictation,
+    working: sending,
+    asking: Boolean(waitsForYes),
+    onStop: handleStopGeneration,
+    onYes: () => readLines(BETWEEN, ["Thank you. For your safety I only take a yes from the button."]),
+    onSay: (text) => {
+      // Not lost when it cannot go: it stands in the box, before what may be there already.
+      const back = (chatId = activeChat?.id ?? null, why = "") => putBack({ prompt: text }, chatId, why);
+      stopReading(); // whatever it was saying, this is about something else now
+      if (sending) writeAhead(text, [], true, back);
+      else {
+        sendPrompt(text, chatMode === "agent" ? "agent" : "chat", [], back)
+          .then((taken) => { if (taken === false) back(); });
+      }
+    },
+  });
+
+  // Somebody who talks wants to hear the answer. It may arrive a moment after the work is over.
+  // One that was stopped is not wanted, half of it least of all.
+  // It is read along while it is written: waiting for the end of a long one is no conversation.
+  const answerKey = live.generationId || live.sessionId || null;
+  useEffect(() => { if (answerKey) expectAnswer(answerKey); }, [answerKey]);
+  const written = talk.on && live.kind === "chat" && canReadAloud() ? streamingAssistant?.content ?? "" : "";
+  const readAt = useRef(0);
+  useEffect(() => {
+    // Putting a long answer into words again for every new word would be work for nothing.
+    if (!written.trim() || stoppedByHand.current) return undefined;
+    const wait = setTimeout(() => {
+      readAt.current = Date.now();
+      readAlong(renderMessageHtml(written));
+    }, Math.max(0, readAt.current + 250 - Date.now()));
+    return () => clearTimeout(wait);
+  }, [written]);
+  useEffect(() => {
+    if (!talk.on || !waitsForYes?.id || !canReadAloud()) return;
+    readLines(BETWEEN, tidy(`I need your yes. ${waitsForYes.summary || ""}`));
+  }, [talk.on, waitsForYes?.id]);
+
+  const answerDue = useRef(false);
+  if (sending) answerDue.current = true;
+  const lastMessage = messages.at(-1);
+  useEffect(() => {
+    if (sending || !answerDue.current || lastMessage?.role !== "assistant" || !lastMessage.content?.trim()) return;
+    answerDue.current = false;
+    const stopped = stoppedByHand.current;
+    stoppedByHand.current = false;
+    if (talk.on && !stopped && canReadAloud()) readAlong(renderMessageHtml(lastMessage.content), lastMessage.id);
+  }, [sending, lastMessage, talk.on]);
+
+  // Opened from the small window to talk. The address alone is not enough, see `wants_to_talk`.
+  // It is for one chat, so it waits until that one is open, and no other gets it.
+  const talkTicket = useRef(SMALL ? null : new URLSearchParams(window.location.search).get("talk"));
+  const talkChat = useRef(Number(/^\/chats\/(\d+)/.exec(window.location.pathname)?.[1]));
+  // A page a task made covers the chat where there is no room beside it.
+  const beside = usePageBeside();
+  const covered = Boolean(showingPage) && !beside;
+  const inSight = useRef(null);
+  inSight.current = activeView === "chat" && !covered ? activeChatId : null;
+  useEffect(() => {
+    const ticket = talkTicket.current;
+    if (!ticket || !activeChatId || !voiceStatus) return;
+    talkTicket.current = null;
+    if (talkChat.current && activeChatId !== talkChat.current) return;
+    api.deskMayTalk(ticket).then(({ may }) => {
+      if (may && voiceStatus.available && inSight.current === activeChatId) talk.begin();
+    }).catch(() => {});
+  }, [activeChatId, voiceStatus, talk.begin]);
+
+  // What is said belongs to the chat on screen when the talk began.
+  const talkedIn = useRef(null);
+  useEffect(() => {
+    const before = talkedIn.current;
+    talkedIn.current = activeChatId;
+    if (before == null || before === activeChatId) return;
+    talk.end();
+    // What was dictated so far goes into the box, to be read, and not into a talk in this chat.
+    dictation.leave();
+  }, [activeChatId, talk.end, dictation.leave]);
+  // Nobody sees what goes out or comes back once the chat is off the screen.
+  useEffect(() => {
+    if (activeView === "chat" && !covered) return;
+    talk.end();
+    dictation.leave();
+    stopReading();
+    if (activeView !== "chat") setAside(null);
+  }, [activeView, covered, talk.end, dictation.leave]);
 
   /* Scrolling declines when there is nothing to scroll, which leaves the
      browser's own behaviour in place rather than replacing it with a worse one. */
@@ -5528,6 +6228,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     "app.toggleSidebar": toggleSidebar,
     "app.openSettings": () => openSettings(),
     "app.openAppearance": () => openSettings("appearance"),
+    "app.oldChats": () => openSettings("general"),
+    "app.running": () => setShowRunning(true),
+    "chat.prompts": () => setShowPrompts(""),
+    "chat.aside": () => {
+      if (!canAside) return false;
+      openAside("");
+      return true;
+    },
     "chat.new": () => handleNewChat(),
     // Declines rather than swallowing the key when there is nothing to stop.
     "chat.stop": () => {
@@ -5558,7 +6266,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     // nothing and looking broken.
     "chat.dictate": () => {
       if (!voiceStatus?.available && !dictation.recording) return false;
-      dictation.toggle();
+      if (talk.on) talk.end(); // one microphone at a time
+      else dictation.toggle();
+      return true;
+    },
+
+    "chat.talk": () => {
+      if (activeView !== "chat") return false;
+      if (talk.on) talk.end();
+      else if (voiceStatus?.available) talk.begin();
+      else openSettings("voice");
       return true;
     },
 
@@ -5591,7 +6308,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     "chat.regenerate": () => {
       const mine = [...messages].reverse().find((message) => message.role === "user");
       if (!mine?.content || sending) return false;
-      sendPrompt(mine.content);
+      if (mine.unanswered) answerAgain(mine);
+      else sendPrompt(mine.content);
       return true;
     },
     "chat.compact": () => {
@@ -5625,7 +6343,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onAheadNow: (id) => changeAhead((chatId) => api.waitingNow(chatId, id)),
     onAheadFirst: (id) => changeAhead((chatId) => api.orderWaiting(chatId, [id])),
     onAheadGo: () => changeAhead((chatId) => api.waitingGo(chatId)),
-    onDictate: () => dictation.toggle(),
+    onCarryOn: (now) => changeAhead((chatId) => withFolderChoice((choice) => api.carryOn(chatId, now, choice, chatCopy), activeChat)),
+    onCombined: (chatId) => {
+      if (streamChatIdRef.current === chatId) {
+        loadChat(chatId, { history: "none", intent: "refresh" }).catch((error) => setStatusError(errorMessage(error)));
+      }
+    },
+    onDictate: () => { stopReading(); if (talk.on) talk.end(); else dictation.toggle(); },
     onOpenVoiceSettings: () => openSettings("voice"),
     onStop: handleStopGeneration,
     onAttachFiles: handleAttachFiles,
@@ -5650,6 +6374,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenFolder: handleOpenFolder,
     onOpenToolsPanel: handleOpenToolsPanel,
     onOpenSkillsPanel: () => setShowSkills(true),
+    onOpenPrompts: () => setShowPrompts(""),
+    onAside: openAside,
+    onPromptUsed: (prompt) => api.promptUsed(prompt.id).then(loadPrompts).catch(() => { /* only the order */ }),
     onOpenUsagePanel: () => setShowUsage(true),
     onOpenLocalSetup: openLocalSetup,
     onOpenAiSettings: () => openSettings("ai"),
@@ -5676,7 +6403,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
   // Where you are, in the tab and for screen readers, in every layout.
   const screenTitle = shellTitle(activeView, activeChat?.title);
   useEffect(() => {
-    document.title = screenTitle === "Neo" ? "Neo" : `${screenTitle} \u00b7 Neo`;
+    // By its name the program with the icon finds the small window (app/desk/windows.py).
+    if (SMALL) document.title = "Ask Neo";
+    else document.title = screenTitle === "Neo" ? "Neo" : `${screenTitle} \u00b7 Neo`;
   }, [screenTitle]);
   const navDrawer = useNavDrawer(narrowShell);
   const sidebarActions = useStableActions({
@@ -5697,6 +6426,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenTasks: openTasks,
     onOpenCalendar: openCalendar,
     onOpenWorkflows: openWorkflows,
+    onOpenRunning: () => setShowRunning(true),
     onOpenGallery: openGallery,
     onOpenLocalModels: openLocalModels,
     onOpenLocalSetup: openLocalSetup,
@@ -5727,7 +6457,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onOpenGalleryItem: (itemId) => { setInitialGalleryItemId(itemId); setShowGallery(true); },
     onOpenSettings: openSettings,
     onRerun: (prompt) => sendPrompt(prompt),
-    onSaveEdit: handleSaveEditedMessage,
+    onAnswer: answerAgain,
+    onSaveEdit: (message) => handleSaveEditedMessage(message),
     onSetEditingValue: setEditingValue,
     onToggleThinking: (messageId) => setOpenThinkingMessageId((current) => current === messageId ? null : messageId),
     onOpenCalendar: () => {
@@ -5743,15 +6474,22 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
     onProposalResolved: handleProposalResolved,
     onAgentDecide: handleAgentDecide,
     onAgentDeliver: handleAgentDeliver,
+    onSeePage: (run) => setPage({ chatId: activeChatId, sessionId: run.session.id, files: run.delivery.pages }),
     onAgentReviewScoped: handleAgentReviewScoped,
     onAgentUndo: handleAgentUndo,
     onAgentFork: handleAgentFork,
+    onSavePrompt: (text) => setShowPrompts(text),
+    onUseComments: (text) => composerRef.current?.append(text) ?? false,
     onCloseAgentPatch: () => { setAgentPatch(""); setAgentPatchSessionId(null); },
   });
 
   return (
-    <div className={`neo-app${sidebarCollapsed && !narrowShell ? " sidebar-collapsed" : ""}${navDrawer.open ? " nav-open" : ""}`}>
-      {narrowShell && (
+    <div className={`neo-app${sidebarCollapsed && !narrowShell ? " sidebar-collapsed" : ""}${navDrawer.open ? " nav-open" : ""}${SMALL ? " is-small" : ""}`}>
+      {SMALL ? (
+        <SmallWindowBar title={activeChat?.title && !showEmptyState ? activeChat.title : ""}
+          inChat={activeView === "chat"} chatId={showEmptyState ? null : activeChat?.id}
+          onBack={closeWorkspaces} onNewChat={() => handleNewChat()} />
+      ) : narrowShell && (
         <MobileNavBar
           title={screenTitle}
           open={navDrawer.open}
@@ -5760,13 +6498,15 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onOpenPalette={openPalette}
         />
       )}
-      <Sidebar
+      {SMALL ? null : <Sidebar
         sidebar={sidebar}
         activeChatId={pendingChatId ?? activeChat?.id ?? null}
         statusFor={statusFor}
         selectedProjectId={selectedProjectId}
         showNewProjectForm={showNewProjectForm}
         hiddenSystemItems={hiddenSystemItems}
+        runningAsks={runningWords.asks}
+        runningWorks={runningWords.works}
         localSetupCard={Boolean(localAi?.card) && localCardLoaded && showLocalModels !== "setup"}
         activeView={activeView}
         profile={profile}
@@ -5774,7 +6514,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         drawer={navDrawer.drawer}
         onOpenPalette={openPalette}
         {...drawerActions}
-      />
+      />}
       {narrowShell && navDrawer.open && (
         <button type="button" className="neo-nav-scrim" aria-label="Close navigation" tabIndex={-1} onClick={navDrawer.close} />
       )}
@@ -5815,7 +6555,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         />
       ) : showLocalModels ? (
         !localAi ? <main className="ws-panel"><p className="view-loading" role="status">Loading…</p></main>
-          : !localAi.enabled ? <LocalModels onModelReady={handleModelReady} />
+          : !localAi.enabled ? <LocalModels onChat={openChatHome} />
             : showLocalModels === "setup" ? (
               <LocalSetup onLibrary={openLocalModels} onProviders={() => setShowLlmSettings(true)} onClose={openChatHome} />
             ) : (
@@ -5857,6 +6597,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         <Repos onOpenFile={(fileId) => { setInitialFileId(fileId); setShowRepos(false); setShowFiles(true); }} />
       ) : showResearch ? (
         <Research
+          opens={researchToOpen}
           onOpenAiSettings={() => openSettings("ai")}
           memoryEnabled={memoryEnabled}
           memoryIncognito={memoryIncognito}
@@ -5865,7 +6606,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           }}
         />
       ) : (
-      <main className={`neo-main ${chatMode === "agent" ? "agent-chat-mode" : ""}`}>
+      <main className={`neo-main ${chatMode === "agent" ? "agent-chat-mode" : ""}${showingPage ? " with-page" : ""}`}>
         {/* First child, so it paints under the transcript. It is fixed to the
             viewport and takes no pointer events, so it is out of the flex flow
             and out of the way of every control above it.
@@ -5876,7 +6617,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
             the bar was a rule drawn across the field for two labels. The other
             six views keep theirs. */}
         <ChatBackground background={background} intensity={intensity} calm={!showEmptyState} />
-        {showEmptyState && <SceneSwitch background={background} onChange={onBackgroundChange} />}
+        {showingPage && (
+          <PagePreview key={page.sessionId} {...page} onClose={closePage}
+            latestRun={messages.findLast((m) => TERMINAL.has(m.agent?.session?.status))?.agent.session.id} />
+        )}
+        {showEmptyState && !SMALL && <SceneSwitch background={background} onChange={onBackgroundChange} />}
         <section className="neo-shell" ref={transcriptRef}>
           {showEmptyState && <h1 className="sr-only">Neo</h1>}
 
@@ -5905,7 +6650,11 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
               />
             )}
 
-            {sending && activeTurn ? <TellMeWhenDone key={`${activeChatId}`} since={generationStartedAt} /> : null}
+            {sending && activeTurn && !SMALL ? <TellMeWhenDone key={`${activeChatId}`} since={generationStartedAt} /> : null}
+            {sending || SMALL || !messages.length ? null : (
+              <FasterOffer messages={messages} llm={llms.find((one) => one.id === selectedLlmId)} llms={llms}
+                onUse={composerActions.onLlmChange} onLook={openLocalModels} />
+            )}
             {statusError && <div className="neo-error">{statusError}</div>}
           </ChatLines>
         </section>
@@ -5916,6 +6665,9 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onComposerFocus={handleComposerFocus}
           voice={voiceStatus}
           dictation={dictation}
+          talk={talk}
+          reading={reading}
+          asking={Boolean(waitsForYes)}
           /* Stop is offered whenever something is running, full stop -- a run
              being steered is still a run someone may want to cancel outright. */
           generating={sending && Boolean(activeTurn)}
@@ -5927,6 +6679,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           attaching={attachingFiles}
           dropping={dropping}
           attachError={attachError}
+          askNote={askNote}
           value={composerValue}
           onChange={setComposerValue}
           /* Never disabled by a missing workspace: an agent turn without one
@@ -5937,6 +6690,10 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onModeChange={setChatMode}
           repos={agentRepos}
           selectedRepoId={activeChat?.repo_id || ""}
+          chatId={activeChatId}
+          guest={profile?.is_guest}
+          onCopyShown={setCopyShown}
+          onUseComments={transcriptActions.onUseComments}
           agentDefinitions={agentDefinitions}
           selectedAgentDefinitionId={activeChat?.agent_definition_id || "general"}
           agentMode={activeChat?.agent_mode || "normal"}
@@ -5953,7 +6710,12 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           agentMessage={chatAgentMessage}
           disclosureSource={sharedChatMessage?.chatId === activeChat?.id ? sharedChatMessage : null}
           compacting={compacting}
+          prompts={prompts}
           {...composerActions}
+          onAside={canAside ? composerActions.onAside : null}
+          aside={aside && aside.chatId === activeChat?.id ? (
+            <SideQuestion chatId={aside.chatId} from={aside} mayWait={asideMayWait} onClose={closeAside} />
+          ) : null}
         />
         {switching && (
           <ModelSwitch key={switching.id} entry={switching} name={switching.title || switching.model}
@@ -6015,8 +6777,8 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         )}
         {scopedReview && (
           <Modal title="Review changes from private run" onClose={() => setScopedReview(null)}>
-            <p>These files will enter your original folder and keep their private context label.
-              Check the exact diff before applying it.</p>
+            <p>These files will go into {scopedReview.into_copy ? "this chat’s copy" : "your folder"}.
+              Check the changes before applying them.</p>
             <pre className="disclosure-preview">{scopedReview.patch || "No file changes."}</pre>
             <div className="dialog-actions">
               <button type="button" onClick={() => setScopedReview(null)}>Cancel</button>
@@ -6026,12 +6788,13 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           </Modal>
         )}
         {pendingDisclosure && (
-          <Modal title="Approve private context" onClose={() => finishDisclosureDecision(false)}>
+          <Modal key={pendingDisclosure.id} title="Approve private context" onClose={() => finishDisclosureDecision(pendingDisclosure, false)}>
+            {pendingDisclosure.chatId === activeChat?.id ? null : <p>This is for the chat “{pendingDisclosure.title}”.</p>}
             <p>This exact prompt will be sent to the selected coding engine. It includes one
               earlier Neo source. The engine will work in a separate copy of the repository.</p>
             <pre className="disclosure-preview">{pendingDisclosure.text}</pre>
             <div className="dialog-actions">
-              <button type="button" onClick={() => finishDisclosureDecision(false)}>Cancel</button>
+              <button type="button" onClick={() => finishDisclosureDecision(pendingDisclosure, false)}>Cancel</button>
               <button type="button" onClick={approvePendingDisclosure}>Approve and send</button>
             </div>
           </Modal>
@@ -6062,6 +6825,14 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         {/* Unlike the tools panel this opens without a chat: the library is
             worth managing before there is a conversation to scope it to, and
             the panel says so rather than the menu entry being dead. */}
+        {showPrompts !== null && (
+          <SavedPrompts prompts={prompts || []} draft={showPrompts} onChanged={loadPrompts}
+            onClose={() => setShowPrompts(null)}
+            onUse={(prompt) => {
+              setShowPrompts(null);
+              composerRef.current?.use(prompt);
+            }} />
+        )}
         {showSkills && (
           <SkillsPanel chatId={activeChat?.id ?? null} onClose={() => setShowSkills(false)} />
         )}
@@ -6093,6 +6864,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
              engine that appears only on the next visit reads as one that did
              not connect. */
           onEnginesChanged={loadAgentContext}
+          onChatsChanged={refreshSidebar}
           integrationReturn={integrationReturn}
         />
       )}
@@ -6131,6 +6903,16 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
         />
       )}
 
+      {folderChoices.length > 0 && (
+        <FolderChoice chat={folderChoices[0].chatId === activeChat?.id ? "" : folderChoices[0].title}
+          decide={(choice) => {
+            setFolderChoices((current) => current.slice(1));
+            folderChoices[0].resolve(choice);
+          }} />
+      )}
+      {showRunning && (
+        <Running list={running} onLook={lookAtRunning} onOpen={openRunningItem} onClose={() => setShowRunning(false)} />
+      )}
       <ConfirmDeleteDialog
         pendingDelete={pendingDelete}
         onCancel={() => setPendingDelete(null)}
@@ -6152,17 +6934,22 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
           onClose={() => setShowCommandPalette(false)}
         />
       )}
-      <BackgroundTurnToast
-        notices={turnNotices}
-        chatTitles={chatTitlesById}
-        onOpen={(chatId, outcome) => {
-          if (outcome === "workflow.waiting") openWorkflows();
-          else if (outcome.startsWith("research.")) openResearch();
-          else handleOpenChat(chatId);
-        }}
-        onDismiss={dismissTurnNotice}
-      />
-      <ReminderToast />
+      {/* What is news belongs to Neo's own page. Over another app it would only be in the way. */}
+      {SMALL ? null : (
+        <>
+          <BackgroundTurnToast
+            notices={turnNotices}
+            chatTitles={chatTitlesById}
+            onOpen={(chatId, outcome) => {
+              if (outcome === "workflow.waiting") openWorkflows();
+              else if (outcome.startsWith("research.")) openResearch();
+              else handleOpenChat(chatId);
+            }}
+            onDismiss={dismissTurnNotice}
+          />
+          <ReminderToast />
+        </>
+      )}
     </div>
   );
 }
@@ -6175,7 +6962,7 @@ function NeoApp({ profile, onProfileUpdated, onSwitchProfile, theme, onThemeChan
 // remembering: reopening it reattaches to a run still executing on the server.
 // The last Notes view can name a folder or tags of this profile
 // (LAST_VIEW_KEY in notes/notesController.js, not imported to keep Notes lazy).
-export const PROFILE_SCOPED_STORAGE_KEYS = ["neo-active-chat-id", "neo-notes-last-view"];
+export const PROFILE_SCOPED_STORAGE_KEYS = ["neo-active-chat-id", "neo-chat-begun", "neo-notes-last-view"];
 
 export function clearProfileScopedState() {
   // Rendered message text is the previous profile's; it must not linger.
@@ -6191,11 +6978,12 @@ export default function App() {
   const [profile, showProfile] = useState(null);
   const setProfile = useCallback((next) => { pageOf(next); showProfile(next); }, []);
   // Another tab has opened another profile: nothing here can be read or saved any more.
-  const [elsewhere, setElsewhere] = useState(false);
+  // ("another"), or nobody is logged in any more ("nobody").
+  const [elsewhere, setElsewhere] = useState("");
   useEffect(() => {
     let told = false;
-    whenAnotherProfile(() => {
-      if (!told) setElsewhere(true);
+    whenAnotherProfile((why) => {
+      if (!told) setElsewhere(why);
       told = true;
     });
     return () => whenAnotherProfile(null);
@@ -6254,6 +7042,7 @@ export default function App() {
   }, []);
 
   async function switchProfile() {
+    whenAnotherProfile(null); // It is this page that logs out.
     try {
       await api.endAccountProfileSession();
     } catch {
@@ -6309,7 +7098,8 @@ export default function App() {
     {elsewhere ? (
       <AnotherProfileDialog
         profile={profile}
-        onClose={() => setElsewhere(false)}
+        why={elsewhere}
+        onClose={() => setElsewhere("")}
         onReload={() => { clearProfileScopedState(); window.location.assign("/"); }}
       />
     ) : null}

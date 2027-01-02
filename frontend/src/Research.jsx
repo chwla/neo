@@ -21,6 +21,9 @@ const EXAMPLES = [
   "How do airlines decide the price of a seat?",
 ];
 
+/* Where the person is by their clock, for a question whose answer depends on the country. */
+const HERE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
 /* How a run ended, in the reader's terms. One chip, read from the run's completion status. */
@@ -277,7 +280,7 @@ export function plannedChild(plan, targetId) {
  * that were used or set aside (with the reason), and the plan with how well each research
  * question ended up covered.
  */
-export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, memoryIncognito }) {
+export default function Research({ opens = null, onOpenNote, onOpenAiSettings, memoryEnabled, memoryIncognito }) {
   const [question, setQuestion] = useState("");
   const [depth, setDepth] = useState("standard");
   //: Set once the person picks a depth, so the default below never overrides it.
@@ -465,7 +468,10 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
   const facts = useMemo(() => heroFacts(run, metrics, targetStates), [run, metrics, targetStates]);
   // The report's own title: the question with request phrasing dropped ("research on X" → "X").
   const reportTitle = useMemo(() => tidyTitle(parseReport(run?.report).title), [run?.report]);
-  const confidence = run?.metadata?.confidence || "";
+  const failed = run?.status === "failed";
+  const confidence = failed ? "" : run?.metadata?.confidence || "";
+  // It ended before it had a plan or a page: why is all there is to show.
+  const nothing = failed && !legacy && !sources.length && !evidence.length && !run.plan;
 
   const stages = useMemo(() => stagesOf(run), [run]);
   const soFar = [
@@ -496,7 +502,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
     setPlanning(true);
     setError("");
     try {
-      const plan = await api.researchPlan({ question, depth }, asked.controller.signal);
+      const plan = await api.researchPlan({ question, depth, timezone: HERE }, asked.controller.signal);
       // A plan answers the question it was made for: ignore one for a question since edited.
       if (planRequest.current !== asked) return;
       setPreview(plan);
@@ -521,6 +527,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
       const started = await api.researchStart({
         query: question,
         depth,
+        timezone: HERE,
         memory_enabled: memoryEnabled,
         incognito: memoryIncognito,
         // The reviewed plan, as edited; without one the run plans for itself.
@@ -567,6 +574,12 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
     setWatchNonce((value) => value + 1);
     focusHeading();
   }
+
+  // Chosen in the list of what is running: { id }, new each time.
+  useEffect(() => {
+    if (opens) open(opens.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- each choice is opened once
+  }, [opens]);
 
   async function saveToNote() {
     if (!run) return;
@@ -902,7 +915,7 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
                   </p>
                 </section>
               )}
-              {run.status === "failed" && (
+              {failed && (
                 <section className="rs-now rs-stopped">
                   <p>{run.error || "Neo could not finish this one."}</p>
                   <button
@@ -919,53 +932,57 @@ export default function Research({ onOpenNote, onOpenAiSettings, memoryEnabled, 
                 </section>
               )}
 
-              <nav className="rs-tabs" aria-label="Parts of this research">
-                {tabs.map(([value, label, count]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    className={`rs-tab ${tab === value ? "on" : ""}`.trim()}
-                    aria-current={tab === value ? "true" : undefined}
-                    onClick={() => setTab(value)}
-                  >
-                    {label}
-                    {count > 0 && <em>{count}</em>}
-                  </button>
-                ))}
-              </nav>
+              {nothing ? null : (
+                <>
+                  <nav className="rs-tabs" aria-label="Parts of this research">
+                    {tabs.map(([value, label, count]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={`rs-tab ${tab === value ? "on" : ""}`.trim()}
+                        aria-current={tab === value ? "true" : undefined}
+                        onClick={() => setTab(value)}
+                      >
+                        {label}
+                        {count > 0 && <em>{count}</em>}
+                      </button>
+                    ))}
+                  </nav>
 
-              {tab === "report" && (
-                run.report ? (
-                  <ResearchReport markdown={run.report} />
-                ) : (
-                  <Placeholder>
-                    {live ? "The report comes last, once every statement has been checked. Until then, Evidence and Sources show what Neo has found." : "There is no report for this one."}
-                  </Placeholder>
-                )
-              )}
+                  {tab === "report" && (
+                    run.report ? (
+                      <ResearchReport markdown={run.report} />
+                    ) : (
+                      <Placeholder>
+                        {live ? "The report comes last, once every statement has been checked. Until then, Evidence and Sources show what Neo has found." : "There is no report for this one."}
+                      </Placeholder>
+                    )
+                  )}
 
-              {tab === "evidence" && (
-                legacy ? (
-                  <Placeholder>This one is from before Neo kept its evidence. Only the report is here.</Placeholder>
-                ) : (
-                  <EvidenceView plan={run.plan} evidence={accepted} linked={linkedEvidence} claims={claims} sources={sources} live={live} states={targetStates} />
-                )
-              )}
+                  {tab === "evidence" && (
+                    legacy ? (
+                      <Placeholder>This one is from before Neo kept its evidence. Only the report is here.</Placeholder>
+                    ) : (
+                      <EvidenceView plan={run.plan} evidence={accepted} linked={linkedEvidence} claims={claims} sources={sources} live={live} states={targetStates} />
+                    )
+                  )}
 
-              {tab === "sources" && (
-                legacy ? (
-                  <Placeholder>This one is from before Neo kept a list of its sources.</Placeholder>
-                ) : (
-                  <SourcesView sources={sources} live={live} />
-                )
-              )}
+                  {tab === "sources" && (
+                    legacy ? (
+                      <Placeholder>This one is from before Neo kept a list of its sources.</Placeholder>
+                    ) : (
+                      <SourcesView sources={sources} live={live} />
+                    )
+                  )}
 
-              {tab === "plan" && (
-                run.plan ? (
-                  <PlanView plan={run.plan} trace={trace} completion={completion} stopDetail={run.metadata?.stop_detail} />
-                ) : (
-                  <Placeholder>{live ? "Neo is still working out the plan." : "No plan was kept for this one."}</Placeholder>
-                )
+                  {tab === "plan" && (
+                    run.plan ? (
+                      <PlanView plan={run.plan} trace={trace} completion={completion} stopDetail={run.metadata?.stop_detail} />
+                    ) : (
+                      <Placeholder>{live ? "Neo is still working out the plan." : "No plan was kept for this one."}</Placeholder>
+                    )
+                  )}
+                </>
               )}
             </>
           )}

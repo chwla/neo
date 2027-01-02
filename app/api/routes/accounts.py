@@ -8,7 +8,9 @@ from threading import Lock
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from app.api.copy_errors import copy_errors
 from app.core.config import get_base_settings
+from app.services import pages
 from app.services.notes import keys as note_keys
 from app.services.profile_accounts import (
     MIN_PASSWORD_LENGTH,
@@ -48,6 +50,8 @@ class UnlockRequest(BaseModel):
 class DeleteProfileRequest(UnlockRequest):
     """Password confirmation for irreversible local account deletion."""
 
+    discard: str | None = None
+
 
 class ProfileUpdateRequest(BaseModel):
     """Partial update of the signed-in account. Omitted fields are left unchanged."""
@@ -77,16 +81,44 @@ def session_for(request: Request) -> dict | None:
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return None
-    with _session_lock:
-        guest = _sessions.get(token)
-    session = guest if guest is not None else profile_for_session(token)
+    session = session_of(token)
     # Reused only within this request. Every new request still checks durable
     # revocation and sees profile updates immediately.
     request.state.neo_profile_session = session
     return session
 
 
-def _start_session(response: Response, profile: dict) -> None:
+def session_of(token: str) -> dict | None:
+    with _session_lock:
+        guest = _sessions.get(token)
+    return guest if guest is not None else profile_for_session(token)
+
+
+def signed_in(request: Request) -> None:
+    if session_for(request) is None:
+        raise HTTPException(status_code=401, detail="Sign in to change this.")
+
+
+def is_at_this_computer(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in {"127.0.0.1", "::1", "testclient"}
+
+
+def at_this_computer(request: Request) -> None:
+    """For whoever sits at the computer, with an account that is signed in."""
+
+    signed_in(request)
+    from_this_computer(request)
+
+
+def from_this_computer(request: Request) -> None:
+    if not is_at_this_computer(request):
+        raise HTTPException(
+            status_code=403, detail="This can only be changed on the computer Neo runs on."
+        )
+
+
+def _give_csrf(response: Response, profile: dict) -> None:
     csrf = secrets.token_urlsafe(32)
     response.set_cookie(
         CSRF_COOKIE,
@@ -97,24 +129,40 @@ def _start_session(response: Response, profile: dict) -> None:
         secure=cookie_secure(),
         path="/",
     )
-    if profile.get("is_guest"):
-        token = secrets.token_urlsafe(32)
-        with _session_lock:
-            _sessions[token] = profile
-        response.set_cookie(
-            SESSION_COOKIE, token, httponly=True, samesite="lax", secure=cookie_secure(), path="/"
-        )
-        return
-    token = create_profile_session(profile)
+
+
+def _give_session(response: Response, profile: dict, token: str) -> None:
     response.set_cookie(
         SESSION_COOKIE,
         token,
-        max_age=PERSISTENT_SESSION_MAX_AGE,
+        max_age=None if profile.get("is_guest") else PERSISTENT_SESSION_MAX_AGE,
         httponly=True,
         samesite="lax",
         secure=cookie_secure(),
         path="/",
     )
+
+
+def share_session(response: Response, token: str) -> bool:
+    """Neo's own small window opens with the session the browser has (``services/desk.py``)."""
+
+    profile = session_of(token)
+    if profile is None:
+        return False
+    _give_csrf(response, profile)
+    _give_session(response, profile, token)
+    return True
+
+
+def _start_session(response: Response, profile: dict) -> None:
+    _give_csrf(response, profile)
+    if profile.get("is_guest"):
+        token = secrets.token_urlsafe(32)
+        with _session_lock:
+            _sessions[token] = profile
+    else:
+        token = create_profile_session(profile)
+    _give_session(response, profile, token)
 
 
 def _end_sessions_for_profile(profile_id: str) -> None:
@@ -123,6 +171,7 @@ def _end_sessions_for_profile(profile_id: str) -> None:
             if profile.get("id") == profile_id:
                 _sessions.pop(token, None)
     revoke_profile_sessions(profile_id)
+    pages.revoke(profile_id)
 
 
 @router.get("")
@@ -158,7 +207,8 @@ def remove_profile(
     request: Request,
     response: Response,
 ) -> Response:
-    delete_profile(profile_id, payload.password)
+    with copy_errors():
+        delete_profile(profile_id, payload.password, discard=payload.discard)
     _end_sessions_for_profile(profile_id)
     response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie(CSRF_COOKIE, path="/")
@@ -211,6 +261,7 @@ def update_current_profile(
     if payload.new_password is not None:
         # A password change signs every other device out; this one keeps working.
         revoke_profile_sessions(profile["id"])
+        pages.revoke(profile["id"])
         token = create_profile_session(updated)
         response.set_cookie(
             SESSION_COOKIE,
@@ -244,12 +295,14 @@ def current_session(request: Request) -> dict:
 @router.post("/session/end", status_code=204)
 def end_session(request: Request, response: Response) -> Response:
     token = request.cookies.get(SESSION_COOKIE)
-    profile = None
+    profile = session_for(request)
     if token:
         with _session_lock:
-            profile = _sessions.pop(token, None)
-        if profile is None:
+            guest = _sessions.pop(token, None)
+        if guest is None:
             revoke_profile_session(token)
+    if profile:
+        pages.revoke(profile["id"])
     if profile and profile.get("is_guest"):
         delete_guest(profile["id"])
     response.delete_cookie(SESSION_COOKIE, path="/")

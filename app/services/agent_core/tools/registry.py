@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from app.services.agent_core import copies
 from app.services.agent_core.permissions import PRIVATE_READ_TOOLS, PermissionResolver
 from app.services.agent_core.tools import (
     calendar,
@@ -212,6 +213,12 @@ class ToolRegistry:
         else:
             source = Label.unknown("unclassified_tool")
         result = self._execute(call, context, disabled=disabled)
+        if context.repo_id and (copy := copies.of_repo(context.repo_id)):
+            result.content = copies.without_folder(copy, result.content)
+            if result.error:
+                result.error = copies.without_folder(copy, result.error)
+            if result.evidence:
+                result.evidence.detail = copies.without_folder(copy, result.evidence.detail)
         return result.model_copy(update={
             "source_label_json": to_json(join(context.source_label, source)),
         })

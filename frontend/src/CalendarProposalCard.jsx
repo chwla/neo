@@ -38,6 +38,17 @@ function statusFor(proposal) {
   return "idle";
 }
 
+/** When Neo reminds the person, and what it takes: reminders show on Neo's own page. */
+export function reminderLine(draft) {
+  const before = draft?.reminder_minutes_before;
+  if (!before?.length) return "";
+  const minutes = Math.min(...before);
+  const [size, unit] = [[1440, "day"], [60, "hour"], [1, "minute"]].find(([each]) => minutes % each === 0);
+  const count = minutes / size;
+  const when = minutes ? `${count} ${unit}${count === 1 ? "" : "s"} before` : "then";
+  return `Neo reminds you ${when}, while its page is open.`;
+}
+
 /**
  * The chat-side half of "Neo asks before touching the calendar": a draft Neo
  * proposed, shown inline in its reply. Clicking Approve is the permission
@@ -89,6 +100,7 @@ export default function CalendarProposalCard({ proposal, messageId, onResolved, 
           {formatWhen(draft.start_at, draft.end_at, draft.all_day)}
         </div>
       ) : null}
+      {reminderLine(draft) ? <div className="calendar-proposal-when">{reminderLine(draft)}</div> : null}
       {status === "idle" ? (
         <div className="calendar-proposal-actions">
           {repeats && occurrence ? (

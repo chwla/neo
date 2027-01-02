@@ -45,7 +45,7 @@ def repo_root(repo_id: str | None) -> Path:
 
     if not repo_id:
         raise WorkspaceError("This action needs a repository. Attach one to the session first.")
-    repo = repos_store.get_repo(repo_id)
+    repo = repos_store.get_repo(repo_id, include_copy=True)
     if repo is None or repo.get("deleted"):
         raise WorkspaceError("Repository not found.")
 
@@ -76,6 +76,10 @@ def repo_root(repo_id: str | None) -> Path:
     expected = (managed_root / repo["id"]).resolve()
     if not same_path(resolved, expected) or not is_within(managed_root, resolved):
         raise WorkspaceError("Repository workspace is outside Neo's managed directory.")
+    if repo.get("access") == repos_store.COPY:
+        if not original == f"copy:{repo_id}" or not resolved.is_dir():
+            raise WorkspaceError("This copy is no longer available.")
+        return resolved
     if same_path(resolved, Path(original).resolve()):
         raise WorkspaceError("Agent file operations may never target the original repository.")
     return resolved

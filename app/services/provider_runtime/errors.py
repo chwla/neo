@@ -79,10 +79,9 @@ _UNAVAILABLE_MARKERS = (
 
 #: Statuses that mean the provider answered and rejected the request as *wrong*,
 #: rather than failing to serve it at all. Asking Ollama for a model it has not
-#: pulled is a plain 404 -- which, as an ``HTTPError``, used to fall through to
-#: "transient_network" and tell the user "Neo could not reach Ollama. Check the
-#: connection", sending them after a connection that was never broken. What is
-#: actually wrong is the configured model, and that is what they should be told.
+#: pulled is a plain 404 (``model_missing`` below) -- which, as an ``HTTPError``,
+#: used to fall through to "transient_network" and tell the user "Neo could not reach
+#: Ollama. Check the connection", sending them after a connection that was never broken.
 #: 429 is deliberately absent: rate limiting is decided before this.
 _CONFIG_STATUSES = frozenset({400, 401, 403, 404, 405})
 
@@ -91,6 +90,11 @@ def _status_code(exc: Exception) -> int | None:
     """The HTTP status a provider answered with, if the failure carries one."""
     code = getattr(getattr(exc, "response", None), "status_code", None)
     return code if isinstance(code, int) else None
+
+
+def _asked_ollama(exc: Exception) -> bool:
+    url = str(getattr(getattr(exc, "response", None), "url", "") or "")
+    return url.endswith(("/api/chat", "/api/generate"))
 
 
 def provider_label(provider_type: str | None) -> str:
@@ -123,6 +127,8 @@ def classify(exc: Exception) -> str:
     # (llama.cpp, LM Studio). It is not a configuration problem: a smaller request works.
     if "context" in message and any(w in message for w in ("large", "length", "exceed", "window")):
         return "context_too_large"
+    if _status_code(exc) == 404 and _asked_ollama(exc):
+        return "model_missing"
     if _status_code(exc) in _CONFIG_STATUSES:
         return "auth_or_config"
     if "unsupported" in message or "capability" in message:
@@ -156,6 +162,8 @@ def user_message(category: str | None, provider_type: str | None = None) -> str:
         return f"{label} is rate limiting requests right now. Wait a moment, then try again."
     if category == "auth_or_config":
         return f"{label} is not set up correctly. Check the model settings, then try again."
+    if category == "model_missing":
+        return f"{label} does not have this model. Download it, or choose another model."
     if category == "unsupported_capability":
         return f"{label} does not support this request. Choose a different model."
     if category == "out_of_memory":

@@ -234,10 +234,18 @@ def list_symbols(
     symbol_type: str | None = None,
     language: str | None = None,
     relative_path: str | None = None,
+    words: list[str] | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> tuple[list[dict], int]:
+    """``words``: those that have at least one of them, in any of their texts."""
+
     where, params = ["repo_id = ?"], [repo_id]
+    if words:
+        texts = ("relative_path", "name", "qualified_name", "signature", "doc_text")
+        each = " || ' ' || ".join(f"coalesce({one}, '')" for one in texts)
+        where.append("(" + " OR ".join([f"instr(lower({each}), ?) > 0"] * len(words)) + ")")
+        params.extend(words)
     for column, value in (
         ("symbol_type", symbol_type),
         ("language", language),

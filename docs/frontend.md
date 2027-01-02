@@ -136,6 +136,9 @@ The core screen, mostly in `App.jsx` (`ChatMessage`, composer) with logic split 
 | `sendGuard.js` | Single-flight guard for submission: `begin` flips synchronously (a ref, not React state), so a double-click in one tick cannot create two turns. Each submission owns one request id (`createRequestId`) reused on retry, which the backend uses for idempotency. |
 | `markdown.js` | Safe markdown to HTML: escapes first, links limited to `http(s)`/`mailto`, code spans split out before emphasis, linear-time regexes. |
 | `AgentTurn.jsx` | Renders an agent run inside the thread: steps, tool calls, approvals, todo, executor labels. |
+| `DiffView.jsx`, `changes.js` | The changes of a run, file by file, with comments on single lines that go into the next message. A comment moves with its line; when that line is different now, it stands above the files instead. |
+| `FolderCopy.jsx` | The line above the box while a chat works in its own copy of the folder, and its dialogs: bring in, undo, combine, leave. Other parts announce a change with the `neo-copy-changed` event. |
+| `PagePreview.jsx` | A page the run wrote, in a sandboxed frame beside the chat (full screen on small windows). |
 | `MessageActionsMenu.jsx`, `ContextWindowIndicator.jsx`, `BackgroundTurnToast.jsx` | Per-message actions, context-usage ring, notification when a background turn finishes. |
 
 Files for a chat arrive by the button, by paste or dropped anywhere on the page (`useFileDrop.js`). Each
@@ -151,9 +154,17 @@ While a chat is busy the composer keeps working: what is sent then is written ah
 change with all of it. `chatStream.js` holds back the events of the turn that follows until the
 ended one is in the transcript, so an answer never disappears for a moment.
 
+`SideQuestion.jsx` is a window over the composer whose answer is kept nowhere. A "/" at the start
+of the box opens `PromptChoices.jsx`; `SavedPrompts.jsx` changes them. `readAloud.js` speaks an
+answer with the browser's own voices, only those that run on the computer. `FasterOffer.jsx` offers a
+smaller local AI once per AI. `running.js` keeps the line "1 needs you, 2 at work" above Settings and
+`Running.jsx` shows the list behind it. The sidebar filters the titles it holds and asks
+`/chats/search` for the rest.
+
 A click on a chat marks its row at once and the thread follows. A message sent in between waits in
 the box and goes into the chat that was clicked (`sendWhenOpen`); if that one does not open,
-nothing is sent.
+nothing is sent. A message that could not be sent goes back into the box of its own chat with the
+reason, also when another chat is open by then (`putBack`).
 
 Flow of one turn: composer -> `sendGuard.begin` -> `api` starts a generation -> the event stream
 reducer shows progressive text/thinking -> on a terminal event (`run.completed`, `run.failed`,
@@ -261,8 +272,15 @@ A full Apple-Notes-style app in `src/notes/` plus `Notes.jsx`.
 - `useDictation.js` owns side effects; `recorder.js` captures audio through an AudioWorklet
   (`public/assets/pcm-recorder.worklet.js`), `resampler.js` converts to the rate the backend expects,
   `meter.js` drives the level indicator, `insertion.js` places text at the caret/selection.
-- Backend support is optional (`.[voice]` extra); `VoiceSettings.jsx` downloads models and shows
-  availability.
+- `useTalk.js` is hands-free talking: one microphone that stays open until it is ended, taken over
+  from a dictation that is running. `conversation.js` decides what happens when, without React or a
+  browser: `listening.js` hears from the loudness alone when somebody speaks, a short pause is
+  written down already, and it is sent once the words sound finished. `readAloud.js` reads an
+  answer along while it is written. Speaking over it silences it at once; if that was only a cough
+  or Neo's own voice from the speakers, it goes on with the same sentence. Leaving the chat, also for
+  another page, ends it, and with it the reading. What was dictated until then goes into the box.
+  The speech engine is asked one thing at a time: it finishes what it began, wanted or not.
+- The engine is optional; `VoiceSettings.jsx` installs it, downloads models and shows availability.
 
 ## Responsive and mobile behaviour
 
@@ -313,7 +331,8 @@ These recur across the codebase; follow them in new code.
 | Connected accounts | `Integrations.jsx` | `/integrations` |
 | Models | `LocalModels.jsx`, `CompareModels.jsx`, `ProviderRuntime.jsx`, `UsagePanel.jsx`, `EvaluationHarness.jsx` | `/local-models`, `/model-compare`, `/provider-runtime`, `/evaluation` |
 | Memory health / retrieval / context | `MemoryRetrieval.jsx`, `ContextMemory.jsx`, `WorkspaceOrchestration.jsx`, `Continuity.jsx`, `Bundles.jsx` | matching routes |
-| Preferences | `AppearanceSettings`, `BackgroundSettings`, `ComputerSettings` (with `ComputerControl`), `KeyboardSettings`, `VoiceSettings`, `SidebarItemsSettings`, `AccountSettings` | `/appearance`, `/computer`, `/keybindings`, `/voice`, `/sidebar-nav` |
+| Preferences | `AppearanceSettings`, `BackgroundSettings`, `ComputerSettings` (with `ComputerControl`), `DeskSettings`, `OldChats`, `QuitNeo`, `KeyboardSettings`, `VoiceSettings`, `SidebarItemsSettings`, `AccountSettings` | `/appearance`, `/computer`, `/keybindings`, `/voice`, `/sidebar-nav` |
+| The small window over other apps (`/?bar=1`) | `SmallWindow.jsx`, `smallWindow.js` | `/desk` |
 | Web search | `WebSearch.jsx` | `/web-search` |
 | Built-in engine: setup, settings, protection, licences | `LocalSetup.jsx`, `LocalAiCard.jsx`, `EngineSettings.jsx`, `localAi.js` + `useLocalAi.js` (store), `localAiParts.jsx`, `localAi.css` | `/native-runtime` |
 

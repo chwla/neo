@@ -456,18 +456,35 @@ Three things help a low-end machine most:
 
 Neo is installed, not hosted, so the OAuth client is yours:
 
-1. In Google Cloud Console, create a project and enable the APIs you want (Calendar, Docs,
-   Drive, Gmail).
-2. Create an OAuth client of type **Desktop app** and register this redirect URI exactly:
-   `http://127.0.0.1:8000/api/integrations/oauth/callback`
-3. Put the values in `.env` as `NEO_GOOGLE_OAUTH_CLIENT_ID` and `NEO_GOOGLE_OAUTH_CLIENT_SECRET`.
-4. In Neo: Settings > Capabilities > Connected accounts.
+1. In [Google Cloud Console](https://console.cloud.google.com), create a project and enable the
+   APIs you want: Gmail, Google Calendar, Google Docs, Google Drive.
+2. Set up its consent screen: choose **External** and add your own address as a test user.
+3. Create a client of type **Desktop app**. It only asks for a name.
+4. In Neo, open **Settings > Connected accounts** and paste the client ID and the client secret.
+
+While the project is in testing, Google ends each connection after seven days, and you connect
+again. To keep it, publish the app in your project. Google then warns you once that it has not
+checked this app; it is your own.
+
+Instead of step 4, `.env` can hold `NEO_GOOGLE_OAUTH_CLIENT_ID` and `NEO_GOOGLE_OAUTH_CLIENT_SECRET`.
+If Docker publishes Neo on another port than 8000, set `NEO_INTEGRATION_OAUTH_REDIRECT_URI` to
+`http://127.0.0.1:PORT/api/integrations/oauth/callback` as well.
 
 ### Voice input
 
-Install the `voice` extra (local) or build with `NEO_WITH_VOICE=1` (Docker), then download a
-speech model in Settings > Voice input. Without the extra, the microphone reports itself
-unavailable and nothing else changes.
+In **Settings > Voice input**, press **Install** (60 to 130 MB) and then **Download** beside a speech
+model. Both run on this computer only. The engine goes into Neo's application-data folder
+(`voice/`), in exactly the versions Neo was tested with; delete that folder to remove it. There is
+no engine for Macs with an Intel processor or for Windows on ARM.
+
+In Docker, build with `NEO_WITH_VOICE=1` instead. Developers can install the `voice` extra by hand.
+Without either, the microphone says what is missing and nothing else changes.
+
+**Hands-free**, beside the microphone while it listens: Neo sends what you say when you pause, reads
+the answer aloud while it is still writing it, and keeps listening. Speak over it to interrupt it, or
+say "stop". The microphone is open until you press **End** or Escape; what it hears is written down
+on this computer and not kept. With loud speakers Neo may take a moment to tell your voice from its
+own; headphones help. A yes to something Neo asks is never taken by voice.
 
 ### External coding CLIs
 

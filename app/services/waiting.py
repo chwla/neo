@@ -21,6 +21,9 @@ from typing import Any
 
 from app.core.config import get_settings
 
+#: Beside what a send carries, for one that goes out at a time of its own.
+AFTER = "not_before"
+
 #: More than anybody types ahead, and few enough for a page to show.
 MOST = 50
 
@@ -59,6 +62,12 @@ class Waiting:
     @property
     def prompt(self) -> str:
         return str(self.message.get("prompt") or "")
+
+    @property
+    def after(self) -> float:
+        """Not before this moment, in epoch seconds; 0 as soon as its turn comes."""
+
+        return float(self.message.get(AFTER) or 0)
 
 
 def _connect() -> sqlite3.Connection:
@@ -163,6 +172,28 @@ def chats() -> list[int]:
         "SELECT chat_id, MIN(created_at) AS since FROM chat_waiting"
         " GROUP BY chat_id ORDER BY since"
     )]
+
+
+def due(now: float) -> bool:
+    """Whether a message with a time of its own has reached it."""
+
+    rows = _rows("SELECT * FROM chat_waiting WHERE message_json LIKE ?", (f'%"{AFTER}":%',))
+    return any(0 < _read(row).after <= now for row in rows)
+
+
+def at_once(identifier: str) -> None:
+    """Its time does not count any more."""
+
+    with _writing() as conn:
+        row = conn.execute(
+            "SELECT message_json FROM chat_waiting WHERE id = ?", (identifier,)
+        ).fetchone()
+        if row is not None:
+            message = {k: v for k, v in json.loads(row["message_json"]).items() if k != AFTER}
+            conn.execute(
+                "UPDATE chat_waiting SET message_json = ?, problem = NULL WHERE id = ?",
+                (json.dumps(message), identifier),
+            )
 
 
 def change(identifier: str, prompt: str) -> bool:

@@ -18,6 +18,26 @@ const BOLD_ITALIC = /\*\*\*([^*\n]+)\*\*\*/g;
 const BOLD = /\*\*((?:[^*\n]|\*[^*\n]+\*)+?)\*\*/g;
 const ITALIC = /(^|[^*])\*([^*\n]+)\*/g;
 
+// A link as Markdown writes it, or an address that simply stands in the text. The text is
+// escaped by now, so a quote or a bracket around an address is already "&quot;" or "&gt;".
+// What stands before it is looked at below: Safari before 16.4 cannot read a "(?<!" and would
+// not show Neo at all.
+const LINK = /\[([^\]]+)\]\(([^)\s]+)\)|https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<>]){1,2000}/gi;
+
+/** An address without the punctuation after it, and without a bracket opened before it. */
+function addressIn(text) {
+  let url = text;
+  for (;;) {
+    const last = url.at(-1);
+    const bracket = last === ")" ? "(" : last === "]" ? "[" : null;
+    const stray = bracket ? url.split(bracket).length < url.split(last).length : /[.,:!?*_…”’]/.test(last) || (last === ";" && !url.endsWith("&amp;"));
+    if (!stray) return url;
+    url = url.slice(0, -1);
+  }
+}
+
+const opens = (url) => `href="${url}" target="_blank" rel="noreferrer noopener"`;
+
 /** Code spans are split out first so their contents never pick up bold or italic. */
 function renderInline(escaped) {
   return escaped
@@ -26,16 +46,24 @@ function renderInline(escaped) {
       if (segment.length > 1 && segment.startsWith("`") && segment.endsWith("`")) {
         return `<code>${segment.slice(1, -1)}</code>`;
       }
+      // Addresses step aside while the stars are read: one may hold stars of its own.
+      const aside = [];
+      const keep = (text) => `\u0001${aside.push(text) - 1}\u0001`;
       return segment
-        .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
+        .replaceAll("\u0001", "")
+        .replace(LINK, (match, label, href, at, text) => {
+          if (label === undefined) {
+            if (at && /[\w@/]/.test(text[at - 1])) return match;
+            const url = addressIn(match);
+            return `${keep(`<a ${opens(url)}>${url}</a>`)}${match.slice(url.length)}`;
+          }
           const url = safeUrl(href);
-          return url
-            ? `<a href="${url}" target="_blank" rel="noreferrer noopener">${label}</a>`
-            : match;
+          return url ? `<a ${keep(opens(url))}>${label}</a>` : match;
         })
         .replace(BOLD_ITALIC, "<strong><em>$1</em></strong>")
         .replace(BOLD, "<strong>$1</strong>")
-        .replace(ITALIC, "$1<em>$2</em>");
+        .replace(ITALIC, "$1<em>$2</em>")
+        .replace(/\u0001(\d+)\u0001/g, (_match, index) => aside[index]);
     })
     .join("");
 }
@@ -197,10 +225,35 @@ function isTableStart(lines, index) {
   );
 }
 
+// What Neo writes under an answer from the web: "[1] Title of the page: https://..."
+const SOURCE = /^\[(\d{1,3})\] (.+): (https?:\/\/\S+)$/;
+
+/** The sources of an answer: each title leads to its page, with the site beside it. */
+function renderSources(sources) {
+  const items = sources.map(({ number, title, url }) => {
+    const site = url.replace(/^https?:\/\/(?:www\.)?/i, "").split(/[/?#]/)[0];
+    return `<li><span>${number}</span><div><a ${opens(escapeHtml(url))}>${escapeHtml(title)}</a> <small>${escapeHtml(site)}</small></div></li>`;
+  });
+  return `<ul class="answer-sources">${items.join("")}</ul>`;
+}
+
+/** The numbers in an answer lead to the same pages as its sources. */
+function linkNumbers(html, sources) {
+  if (!sources.size) return html;
+  return html
+    .split(/(<pre>[\s\S]*?<\/pre>|<code>[\s\S]*?<\/code>|<a [\s\S]*?<\/a>|<[^>]+>)/)
+    .map((part) => (part.startsWith("<") ? part : part.replace(/\[(\d{1,3})\]/g, (match, number) => {
+      const source = sources.get(number);
+      return source ? `<a class="answer-cite" ${opens(escapeHtml(source.url))} title="${escapeHtml(source.title)}">${match}</a>` : match;
+    })))
+    .join("");
+}
+
 function startsNewBlock(lines, index) {
   const line = lines[index];
   return (
     !line.trim() ||
+    SOURCE.test(line) ||
     openingFence(line) !== null ||
     /^#{1,6}\s/.test(line) ||
     /^\s*>/.test(line) ||
@@ -217,6 +270,7 @@ function startsNewBlock(lines, index) {
 export function renderMarkdown(source) {
   const lines = String(source ?? "").split(/\r?\n/);
   const html = [];
+  const cited = new Map();
   let index = 0;
 
   while (index < lines.length) {
@@ -243,6 +297,17 @@ export function renderMarkdown(source) {
 
     if (!line.trim()) {
       index += 1;
+      continue;
+    }
+
+    if (SOURCE.test(line)) {
+      const sources = [];
+      for (let found; (found = SOURCE.exec(lines[index] ?? "")); index += 1) {
+        const source = { number: found[1], title: found[2], url: found[3] };
+        sources.push(source);
+        cited.set(source.number, source);
+      }
+      html.push(renderSources(sources));
       continue;
     }
 
@@ -308,5 +373,5 @@ export function renderMarkdown(source) {
     html.push(`<p>${inline(buffer.join("\n"))}</p>`);
   }
 
-  return html.join("");
+  return linkNumbers(html.join(""), cited);
 }

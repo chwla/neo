@@ -79,7 +79,7 @@ def download_gb(model: dict[str, Any], fit: Fit) -> float:
     return weights_gb(model, fit.quantization)
 
 
-def _download_wait(size_gb: float) -> str:
+def download_wait(size_gb: float) -> str:
     minutes = size_gb * 1000 / DOWNLOAD_MB_PER_SECOND / 60
     if minutes < 1:
         return "under a minute"
@@ -96,8 +96,8 @@ def describe_download(model: dict[str, Any], fit: Fit) -> str:
     if size_gb <= 0:
         return "Neo could not work out how large this download would be."
     if size_gb < 1:
-        return f"{round(size_gb * 1000)} MB download, {_download_wait(size_gb)}."
-    return f"{size_gb:.0f} GB download, {_download_wait(size_gb)} on a typical connection."
+        return f"{round(size_gb * 1000)} MB download, {download_wait(size_gb)}."
+    return f"{size_gb:.0f} GB download, {download_wait(size_gb)} on a typical connection."
 
 
 def describe_download_short(model: dict[str, Any], fit: Fit) -> str:

@@ -53,11 +53,11 @@ def validate_repo_root(raw_path: str) -> Path:
     # Junctions are checked as well as symlinks: on Windows a junction redirects
     # exactly like a symlink but reports ``is_symlink() == False``.
     if is_reparse_point(candidate):
-        raise ValueError("Repository root may not be a symlink or junction.")
+        raise ValueError("That is only a link to a folder. Choose the folder itself.")
     if not candidate.exists():
-        raise ValueError("Repository path does not exist.")
+        raise ValueError("That folder does not exist.")
     if not candidate.is_dir():
-        raise ValueError("Repository path must be a directory.")
+        raise ValueError("That is a file. Choose a folder.")
     resolved = candidate.resolve()
     # Code-only workspace copies and CLI homes are per-profile runtime state.
     # Attaching one as a live repository would let another profile name it as
@@ -68,19 +68,19 @@ def validate_repo_root(raw_path: str) -> Path:
     for name in ("workspaces", "agent-state"):
         scoped = runtime_root / name
         if same_path(resolved, scoped) or is_within(scoped, resolved):
-            raise ValueError("Neo's scoped workspace storage cannot be attached.")
+            raise ValueError("Neo keeps its own data in that folder, so it cannot be opened.")
     if is_reparse_point(resolved):
-        raise ValueError("Repository root may not be a symlink or junction.")
+        raise ValueError("That is only a link to a folder. Choose the folder itself.")
     if same_path(resolved, resolved.anchor):
-        raise ValueError("Root directories cannot be registered.")
+        raise ValueError("That is the whole disk. Choose a project folder on it.")
     if same_path(resolved, Path.home().resolve()):
-        raise ValueError("The user home directory cannot be registered as a repository.")
+        raise ValueError("That is your whole home folder. Choose a project folder inside it.")
     if any(same_path(resolved, container) for container in account_containers()):
         raise ValueError(
-            "This directory holds every user account; choose a project folder inside it."
+            "That folder holds every user of this computer. Choose a project folder inside it."
         )
     if any(is_within(root, resolved) for root in system_roots()):
-        raise ValueError("System directories cannot be registered as repositories.")
+        raise ValueError("That folder belongs to the system, so Neo will not open it.")
     # Checked before Neo's own storage below, which lists the same home paths but
     # would describe them as Neo's data.
     sensitive = _sensitive_overlap(resolved)
@@ -278,6 +278,12 @@ def validate_live_root(raw_path: str) -> Path:
     return resolved
 
 
+def private_workspace(path: Path) -> bool:
+    from app.services.isolation.roots import data_root
+
+    return is_within(data_root(), path)
+
+
 def validate_browse_path(raw_path: str) -> Path:
     """A directory the folder browser may list.
 
@@ -299,6 +305,8 @@ def validate_browse_path(raw_path: str) -> Path:
     resolved = candidate.resolve()
     if is_reparse_point(resolved):
         raise ValueError("That folder is a symlink or junction.")
+    if private_workspace(resolved):
+        raise ValueError("This is Neo's own storage. Choose another folder.")
     roots = _live_roots()
     # Direct host mode can browse local paths without an explicit root. Bound
     # the picker to the user's home; containers still need a real host mount.

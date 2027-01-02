@@ -87,26 +87,41 @@ def install(request: InstallRequest) -> StreamingResponse:
     Newline-delimited JSON rather than a single response: the download is measured in
     gigabytes, and a request that returns nothing for ten minutes reads as a hung
     screen. Matches the streaming convention used by the chat and agent routes.
+
+    The download belongs to Neo, not to this answer: it goes on when the page is closed,
+    and asking for the same model again joins it.
     """
 
     row = catalog.get_model(request.model_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"No model called '{request.model_id}'.")
 
+    try:
+        under_way = installer.begin(row)
+    except installer.AlreadyInstalling as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     def events() -> Iterator[bytes]:
-        for event in installer.install(row):
+        for event in under_way.watch():
             yield (json.dumps(event) + "\n").encode()
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
 
 
+@router.get("/install")
+def install_under_way() -> dict:
+    """What a page that was away can join: the model on its way, or how it ended."""
+
+    known = installer.current()
+    if known is None:
+        return {"model_id": None}
+    if not known.running:
+        known.told = True
+    return {"model_id": known.model_id, "running": known.running, "event": known.now()}
+
+
 @router.post("/install/cancel")
 def cancel_install(request: InstallRequest) -> dict:
-    """Stop an in-progress download.
-
-    Aborting the browser's fetch alone does not stop it -- the pull runs against
-    Ollama in a server-side thread that has nothing to do with the connection to the
-    browser, so it needs its own signal to stop reading and close that connection.
-    """
+    """Stop an in-progress download: closing the page does not."""
 
     return {"cancelled": installer.cancel(request.model_id)}

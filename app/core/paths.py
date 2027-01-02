@@ -92,6 +92,30 @@ def is_within(root: Path, candidate: Path) -> bool:
     return candidate_key.startswith(prefix)
 
 
+def _cloud_files_are_files() -> bool:
+    """Ask Windows to show this process what OneDrive keeps as the plain files and folders they are.
+
+    The Desktop and the Documents of most Windows computers are kept by OneDrive, which marks
+    everything in them as a reparse point. Whether a program sees those marks is decided by Windows
+    for each program, and every check here takes one for a link and refuses it. A symlink, a
+    junction or a mount point is shown as what it is either way.
+    """
+
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+
+    try:
+        ask = ctypes.WinDLL("ntdll").RtlSetProcessPlaceholderCompatibilityMode
+        ask.argtypes, ask.restype = (ctypes.c_byte,), ctypes.c_byte
+        return ask(1) >= 0  # PHCM_DISGUISE_PLACEHOLDER; what it was before, or below 0
+    except (AttributeError, OSError):
+        return False  # a Windows from before such files
+
+
+CLOUD_FILES_ARE_FILES = _cloud_files_are_files()
+
+
 def is_reparse_point(path: Path) -> bool:
     """Whether following this path would leave for somewhere else.
 
@@ -133,7 +157,9 @@ def entry_is_link(entry: os.DirEntry) -> bool:
         return True
 
 
-def walk_contained(root: Path, *, skip_dirs: frozenset[str] = frozenset()):
+def walk_contained(
+    root: Path, *, skip_dirs: frozenset[str] = frozenset(), skipped: set[str] | None = None
+):
     """Yield every regular file under ``root`` without ever leaving it.
 
     ``Path.rglob`` and ``os.walk`` decide what to descend into by asking whether
@@ -146,6 +172,8 @@ def walk_contained(root: Path, *, skip_dirs: frozenset[str] = frozenset()):
     directory is only entered if its real location is still inside ``root`` --
     which also covers a mount point or a reparse kind not known about today.
     Results are sorted, so output is stable across platforms.
+
+    Folders named in ``skip_dirs`` are not entered; the names that were met go into ``skipped``.
     """
 
     try:
@@ -167,6 +195,8 @@ def walk_contained(root: Path, *, skip_dirs: frozenset[str] = frozenset()):
             try:
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name in skip_dirs:
+                        if skipped is not None:
+                            skipped.add(entry.name)
                         continue
                     real = os.path.realpath(entry.path)
                     if not is_within(Path(real_root), Path(real)):
@@ -246,7 +276,7 @@ def normalize_relative_parts(raw_path: str) -> tuple[str, ...]:
         # Naming the fix matters: this message is fed back to the model as a tool
         # error, and an absolute path is its most common first guess.
         raise ValueError(
-            "Path must be relative to the repository root -- pass '.' for the root, "
+            "Path must be relative to the repository root. Pass '.' for the root, "
             "or 'src/main.py', not an absolute path."
         )
     if has_windows_root(raw_path):

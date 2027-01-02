@@ -137,6 +137,7 @@ def _fallbacks(service: LLMRegistryService, features: list[dict]) -> list[dict[s
 
 
 def _web() -> str:
+    from app.services import home_country
     from app.services.search.providers import PROVIDER_INFO
 
     settings = get_settings()
@@ -146,9 +147,13 @@ def _web() -> str:
         return f"Web search is off. {live}"
     name = PROVIDER_INFO.get(provider, (provider,))[0]
     asks = ", which asks other search engines" if provider == "searxng" else ""
+    country = (
+        "" if home_country.chosen() == home_country.NOT_USED
+        else " Where an answer depends on your country, its name goes along."
+    )
     return (
-        f"Search words go to {name}{asks}, or to another search service if that fails. Neo "
-        f"then visits the pages it finds. {live}"
+        f"Search words go to {name}{asks}, or to another search service if that fails.{country} "
+        f"Neo then visits the pages it finds. {live}"
     )
 
 

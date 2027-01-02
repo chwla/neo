@@ -15,9 +15,11 @@ from app.services.research.llm_json import (
     call_json,
 )
 from app.services.research.textutil import (
+    asked_ways,
     compact,
     jaccard,
     normalize_ws,
+    says_what_to_do,
     split_sentences,
     stem_set,
     token_set,
@@ -223,16 +225,25 @@ _ASIDE = re.compile(
     r"^[\"'(]*(?:personally\b|in my (?:opinion|view|experience)\b|imo\b|"
     r"i (?:personally |really |still )?(?:think|feel|believe|prefer|love|like|hate|recommend|"
     r"would|'d)\b|i'd\b|"
-    r"(?:do not|don't|please|remember|make sure|ignore)\b)",
+    r"(?P<order>do not|don't|please|remember|make sure|ignore)\b)",
     re.IGNORECASE,
 )
+#: As long as evidence keeps of a claim or an excerpt: what ends there was cut off.
+_CUT_AT = (400, 600)
 
 
-def _readable(text: str) -> str:
+def _readable(text: str, *, tips: bool = False) -> str:
     """An excerpt as a finding: footnote markers and asides out, whole sentences, never cut
-    mid-word."""
+    mid-word. Of ``tips`` only what tells somebody to do something is kept, if any does:
+    "make sure the filters are clean" is the answer then, and no aside."""
+    cut = len(text or "") in _CUT_AT and not (text or "").rstrip().endswith((".", "!", "?"))
     text = normalize_ws(_FOOTNOTE.sub("", text or ""))
-    sentences = [s for s in split_sentences(text) if not _ASIDE.match(s)]
+    sentences = split_sentences(text)
+    if cut and len(sentences) > 1:
+        sentences = sentences[:-1]
+    sentences = [s for s in sentences if not (said := _ASIDE.match(s)) or (tips and said["order"])]
+    if tips:
+        sentences = [s for s in sentences if says_what_to_do(s)] or sentences
     text = " ".join(sentences)
     if len(text) <= EXTRACTIVE_CHARS:
         return text
@@ -302,6 +313,8 @@ def extractive_claims(
     its excerpt says and still goes through verification like any other.
     """
     by_id = {item.id: item for item in evidence}
+    ways = bool(asked_ways(plan.query))
+    most = MAX_EXTRACTIVE_PER_CELL * (3 if ways else 1)
     generic = _generic_words(plan)
     covered = {
         evidence_id
@@ -328,7 +341,9 @@ def extractive_claims(
         )
         written: list[Claim] = []
         for item in items:
-            text = _readable(item.claim or item.excerpt)
+            text = _readable(item.excerpt, tips=True) if ways else _readable(
+                item.claim or item.excerpt
+            )
             if not text:
                 continue
             words = token_set(text)
@@ -340,7 +355,7 @@ def extractive_claims(
             if same is not None:
                 same.evidence_ids.append(item.id)
                 continue
-            if len(written) >= MAX_EXTRACTIVE_PER_CELL:
+            if len(written) >= most:
                 continue
             number += 1
             while f"c{number}" in taken:
@@ -480,6 +495,7 @@ def _normalize(plan: ResearchPlan, drafts: list[_DraftClaim]) -> list[Claim]:
     for entity in plan.understanding.entities:
         for name in entity.names():
             lookup.setdefault(compact(name), entity.id)
+    ways = bool(asked_ways(plan.query))
     id_map: dict[str, str] = {}
     claims: list[Claim] = []
     by_text: dict[tuple[str, ClaimType], Claim] = {}
@@ -498,6 +514,10 @@ def _normalize(plan: ResearchPlan, drafts: list[_DraftClaim]) -> list[Claim]:
                 if (entity_id := lookup.get(raw) or lookup.get(compact(raw)))
             )
         )
+        if ways and len(entity_ids) < 2 and claim_type in (
+            ClaimType.COMPARISON, ClaimType.TRADEOFF, ClaimType.MECHANISM
+        ):
+            claim_type = ClaimType.FACT  # A tip has no other side that could be missing.
         question_id = draft.question_id if plan.target(draft.question_id) else None
         existing = by_text.get((text.lower(), claim_type)) or _restatement_of(
             claims, text, claim_type, question_id, entity_ids

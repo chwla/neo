@@ -41,7 +41,17 @@ def apply_request(root: Path | int, request: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "reason": "invalid_request"}
     if not isinstance(expect_exists, bool):
         return {"ok": False, "reason": "invalid_request"}
-    if permission_mode is not None and permission_mode not in {0o600, 0o644, 0o755}:
+    exact = request.get("exact") is True
+    expected_mode = request.get("expected_mode")
+    temporary = request.get("temporary")
+    if temporary is not None and (not exact or not safe_fs.valid_temporary(temporary)):
+        return {"ok": False, "reason": "invalid_request"}
+    if exact and any(
+        mode is not None and (type(mode) is not int or not 0 <= mode <= 0o777)
+        for mode in (permission_mode, expected_mode)
+    ):
+        return {"ok": False, "reason": "invalid_request"}
+    if not exact and permission_mode is not None and permission_mode not in {0o600, 0o644, 0o755}:
         return {"ok": False, "reason": "invalid_request"}
     if operation == "delete" and permission_mode is not None:
         return {"ok": False, "reason": "invalid_request"}
@@ -67,7 +77,16 @@ def apply_request(root: Path | int, request: dict[str, Any]) -> dict[str, Any]:
 
     try:
         if safe_fs.root_identity(root) != (root_dev, root_ino):
-            return {"ok": False, "reason": "changed"}
+            return {"ok": False, "reason": "untouched" if exact else "changed"}
+    except OSError:
+        return {"ok": False, "reason": "untouched" if exact else "unsafe_path_or_io"}
+    try:
+        if exact:
+            safe_fs.exact_replace(
+                root, relative, data, expected_hash, expected_mode, permission_mode,
+                (root_dev, root_ino), temporary=temporary,
+            )
+            return {"ok": True}
         if expect_exists:
             try:
                 current = safe_fs.read_file(root, relative)
@@ -83,6 +102,12 @@ def apply_request(root: Path | int, request: dict[str, Any]) -> dict[str, Any]:
             safe_fs.write_file(root, relative, data, permission_mode=permission_mode)
         else:
             safe_fs.delete(root, relative)
+    except safe_fs.Untouched as exc:
+        return {"ok": False, "reason": "untouched", "detail": str(exc)}
+    except safe_fs.KeptFile as exc:
+        return {"ok": False, "reason": str(exc)}
+    except FileExistsError:
+        return {"ok": False, "reason": "exists"}
     except OSError:
         return {"ok": False, "reason": "unsafe_path_or_io"}
     return {"ok": True}
@@ -100,7 +125,7 @@ def main() -> int:
         try:
             root_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
-            result = {"ok": False, "reason": "unsafe_path_or_io"}
+            result = {"ok": False, "reason": "untouched"}
         else:
             try:
                 result = apply_request(root_fd, request)

@@ -17,8 +17,8 @@ because the provider returns the user by top-level GET navigation, which
 configured with ``response_mode=form_post``, which would arrive as a POST and
 carry no cookie at all.
 
-**The redirect URI is never taken from the caller.** It comes from settings,
-because it is a string registered with the provider that has to match exactly.
+**The redirect URI is never taken from the caller.** It comes from the settings:
+this computer at Neo's own port, or what was registered with the provider by hand.
 Accepting one from the request would make it attacker-chosen, which is the
 classic way an authorization code gets delivered somewhere else.
 
@@ -36,7 +36,6 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.api.routes.accounts import SESSION_COOKIE, session_for
-from app.core.config import get_settings
 from app.services.integrations import service
 from app.services.integrations.capabilities import UnknownCapabilityError
 from app.services.integrations.http import IntegrationHttpError
@@ -175,7 +174,7 @@ def connections() -> ConnectionsResponse:
 
 @router.post("/oauth/start", response_model=StartResponse)
 def start(payload: StartRequest, request: Request) -> StartResponse:
-    redirect_uri = get_settings().integration_oauth_redirect_uri
+    redirect_uri = service.redirect_uri()
     callback_origin = _callback_origin_if_unreachable(request, redirect_uri)
     if callback_origin:
         raise HTTPException(

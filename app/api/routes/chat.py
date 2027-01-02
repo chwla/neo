@@ -6,23 +6,26 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Iterator
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock, RLock, Thread
 from typing import Annotated, Literal
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import object_session
 
+from app.api.copy_errors import copy_errors, refusal
 from app.api.deps import get_store
-from app.api.routes.accounts import session_for
+from app.api.routes.accounts import session_for, signed_in
 from app.core import shutdown
 from app.core.config import active_profile_storage_dir, get_settings
 from app.db.session import SessionLocal, empty_log
@@ -31,10 +34,12 @@ from app.models.enums import ProjectStatus
 from app.models.memory import MemoryRecord, MemorySource
 from app.repositories.app_store import AppStore
 from app.schemas.chat import ProjectRead
-from app.services import chat_events, chat_prefs, new_version, stay_awake
+from app.services import answer_files, chat_events, chat_prefs, new_version, stay_awake
+from app.services.agent_core import copies as folder_copies
 from app.services.agent_core import events as agent_events
 from app.services.agent_core import store as agent_store
 from app.services.agent_core import worker as agent_worker
+from app.services.agent_core.copy_files import CopyError
 from app.services.agent_core.types import EXTERNAL_EXECUTORS, EngineChoice
 from app.services.chat import NeoChatService
 from app.services.disclosure.chat_rows import derived_metadata, joined_rows
@@ -54,7 +59,11 @@ from app.services.memory.contracts import DetachMemorySourceCommand, TargetRevis
 from app.services.memory.factory import build_memory_runtime, sensitive_reader
 from app.services.memory.policy import turn_may_contain_memory
 from app.services.memory_chat import answer_preferences, build_chat_memory_runtime
-from app.services.profile_accounts import database_identity_for_profile, profile_database
+from app.services.profile_accounts import (
+    active_profile,
+    database_identity_for_profile,
+    profile_database,
+)
 from app.services.provider_runtime import streaming
 from app.services.provider_runtime.errors import (
     ContextTooLargeError,
@@ -62,6 +71,7 @@ from app.services.provider_runtime.errors import (
     classify,
     user_message,
 )
+from app.services.repos import store as repos_store
 from app.services.rules.resolver import RuleResolver
 from app.services.rules.types import RuleResolveRequest
 from app.services.skills import resolver as skills_resolver
@@ -149,6 +159,7 @@ _FAILURE_STATUS = {
     "transient_network": 503,
     "rate_limited": 429,
     "auth_or_config": 502,
+    "model_missing": 502,
     "unsupported_capability": 502,
     "incomplete_response": 502,
 }
@@ -158,6 +169,7 @@ _FAILURE_HEADLINE = {
     "transient_network": "Model unreachable",
     "rate_limited": "Rate limited",
     "auth_or_config": "Model not configured",
+    "model_missing": "Model not downloaded",
     "unsupported_capability": "Model unsupported",
     "incomplete_response": "Reply cut off",
 }
@@ -288,6 +300,10 @@ class ChatMessageRead(BaseModel):
     #: with everything the transcript needs to draw it on first paint rather
     #: than after a second request per turn.
     agent: dict[str, object] | None = None
+    #: On the question a chat ends with, when nothing is answering it: why no answer came.
+    unanswered: str | None = None
+    #: And as much of the answer as had come. It is no message: an AI never reads it again.
+    arrived: str | None = None
     created_at: datetime
 
 
@@ -344,6 +360,8 @@ class ChatCompactResponse(BaseModel):
 
 
 class ChatSendRequest(BaseModel):
+    chat_copy: str | None = None
+    folder_choice: Literal["copy", "same"] | None = None
     prompt: str = Field(min_length=1)
     llm_id: str | None = Field(default=None, max_length=80)
     client_request_id: str | None = Field(default=None, min_length=1, max_length=80)
@@ -351,6 +369,8 @@ class ChatSendRequest(BaseModel):
     locale: str | None = Field(default=None, min_length=2, max_length=40)
     memory_enabled: bool = True
     memory_incognito: bool = False
+    #: With a question asked again: only while nothing newer stands below it.
+    only_last: bool = False
     #: Gallery items shown to the model with this message. Ids rather than bytes:
     #: the image is already stored, and the whole point of the gallery is that it
     #: is not uploaded again on every turn that refers to it.
@@ -608,21 +628,45 @@ def _thread_payload(store: AppStore, chat_id: int) -> ChatThreadRead:
         (run for run in runs.values() if run["session"]["status"] in _ACTIVE_AGENT_STATUSES),
         None,
     )
+    shown = [_chat_message_read(message, runs.get(message.id)) for message in messages]
+    if shown and shown[-1].role == "user":
+        shown[-1].unanswered, shown[-1].arrived = _unanswered(store, shown[-1].id)
     return ChatThreadRead(
         chat=ChatRead.model_validate(chat).model_copy(
             update={"agent_status": active["session"]["status"] if active else None}
         ),
-        messages=[_chat_message_read(message, runs.get(message.id)) for message in messages],
+        messages=shown,
         stream_after=_stream_cursor(store, chat_id, active),
         waiting=_written_ahead(chat_id),
     )
+
+
+def _unanswered(store: AppStore, message_id: int) -> tuple[str | None, str | None]:
+    """Why the last try at this question ended without an answer, and what had come of it."""
+
+    tries = list(store.db.scalars(
+        select(ChatGeneration)
+        .where(ChatGeneration.user_message_id == message_id)
+        .order_by(ChatGeneration.created_at.desc(), ChatGeneration.completed_at.desc())
+    ))
+    # Two tries can begin in the same second, so the one that runs is looked for by its state.
+    if not tries or any(one.status in {"queued", "running"} for one in tries):
+        return None, None
+    last = tries[0]  # it may have been answered before it was edited
+    if last.status not in {"failed", "cancelled"}:
+        return None, None
+    if last.status == "failed":
+        return last.error or "No answer came.", (last.partial_response or "").strip() or None
+    # What a stopped answer had said is saved a moment after it stops.
+    said = _LIVE_REPLIES.original((last.id, "partial_response")) or last.partial_response
+    return None if said else "Stopped before an answer.", None
 
 
 def _written_ahead(chat_id: int) -> dict[str, object] | None:
     from app.api.routes.waiting import _shown
 
     shown = _shown(chat_id)
-    return shown.model_dump() if shown.messages else None
+    return shown.model_dump() if shown.messages or shown.used_up else None
 
 
 _ACTIVE_AGENT_STATUSES = frozenset({"queued", "running", "waiting_approval"})
@@ -661,6 +705,7 @@ def _agent_runs_by_anchor(chat_id: int) -> dict[int, dict[str, object]]:
         runs[int(anchor_id)] = {
             "session": detail["session"],
             "tool_calls": detail["tool_calls"],
+            "order": detail["order"],
             "pending_approval": detail["pending_approval"],
             "grants": detail["grants"],
             "delivery": detail["delivery"],
@@ -857,7 +902,8 @@ def _chat_message_read(
     payload = {
         field: getattr(message, field)
         for field in ChatMessageRead.model_fields
-        if field not in {"metadata", "search_trace", "connector_trace", "agent"}
+        if field not in {"metadata", "search_trace", "connector_trace", "agent",
+                         "unanswered", "arrived"}
     }
     return ChatMessageRead.model_validate(
         {
@@ -1662,7 +1708,9 @@ def _pump_turn_queue(profile: dict, *, patient: bool = True) -> None:
         queued = chat_events.queued_agent_sessions(free)
         executors = agent_store.executors_for([session_id for session_id, _ in queued])
         external_free = _external_free_slots()
-        for session_id, _chat_id in queued:
+        for session_id, chat_id in queued:
+            if (_slot_profile(), chat_id) in _STARTING:
+                continue
             if free <= 0:
                 break
             if executors.get(session_id, "neo") in EXTERNAL_EXECUTORS:
@@ -2043,7 +2091,12 @@ def create_chat(request: ChatCreateRequest, response: Response, store: StoreDepe
         _get_required_project(store, request.project_id)
     with _CHAT_CREATION_LOCK:
         chat = store.find_empty_chat(request.project_id)
-        if chat is not None:
+        from app.services import waiting
+
+        if (
+            chat is not None and not folder_copies.of_chat(chat.id)
+            and not waiting.works_in(chat.id)
+        ):
             store.reset_chat_for_reuse(chat)
             response.status_code = status.HTTP_200_OK
         else:
@@ -2076,12 +2129,33 @@ def _prepare_chat(
     only means the next message reads its prompt itself, as it always did.
     """
 
-    from app.services.chat import chat_preparation_items
     from app.services.provider_runtime import warmup
 
-    settings = get_settings()
-    if not settings.chat_model_warmup:
+    if not get_settings().chat_model_warmup:
         return "disabled"
+    items, route_name = next_prompts(
+        chat_id, effort=effort, timezone=timezone,
+        memory_enabled=memory_enabled, memory_incognito=memory_incognito,
+    )
+    return warmup.submit(items, route_name=route_name)
+
+
+def next_prompts(
+    chat_id: int | None,
+    *,
+    effort: str,
+    timezone: str | None,
+    memory_enabled: bool = True,
+    memory_incognito: bool = False,
+) -> tuple[list, str]:
+    """The starts of the prompts this chat's next message will send, and the route it takes.
+
+    The first is the chat's own: its system prompt and the conversation so far.
+    """
+
+    from app.services.chat import chat_preparation_items
+
+    settings = get_settings()
     db = SessionLocal()
     try:
         chat = db.get(Chat, chat_id) if chat_id is not None else None
@@ -2120,7 +2194,7 @@ def _prepare_chat(
         settings=settings,
         preferences=preferences,
     )
-    return warmup.submit(items, route_name=RuleResolver.route_name(rule_result, "chat", "chat"))
+    return items, RuleResolver.route_name(rule_result, "chat", "chat")
 
 
 @router.post("/chat-model/warm", status_code=status.HTTP_202_ACCEPTED)
@@ -2157,6 +2231,26 @@ def warm_chat_model(payload: ChatWarmRequest | None = None) -> dict[str, str]:
         _CHAT_LOG.debug("chat_model_warmup_plan_failed", exc_info=True)
         return {"status": "failed"}
     return {"status": "started" if queued == "queued" else queued}
+
+
+class ChatFound(BaseModel):
+    chat: ChatRead
+    #: The words around the first place it was found in a message, or None for a title.
+    snippet: str | None = None
+
+
+@router.get("/chats/search", response_model=list[ChatFound])
+def search_chats(
+    store: StoreDependency,
+    q: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=30, ge=1, le=100),
+) -> list[ChatFound]:
+    """Chats whose title or messages hold ``q``, also those the sidebar does not list."""
+
+    return [
+        ChatFound(chat=ChatRead.model_validate(found["chat"]), snippet=found["snippet"])
+        for found in store.search_chats(q, limit)
+    ]
 
 
 @router.get("/chats/{chat_id}", response_model=ChatThreadRead)
@@ -2457,12 +2551,15 @@ def start_chat_generation(
     if not payload.prompt.strip():
         raise HTTPException(status_code=422, detail="Message content is required")
     chat = _get_required_chat(store, chat_id)
+    with copy_errors():
+        folder_copies.check_copy(chat_id, payload.chat_copy)
     _restore_if_archived(store, chat)
     # A message with no stated kind is a reply, never a run -- it must not start
     # something that edits files because an earlier turn in this chat did. The
     # composer always states its kind; this is the answer for everything that
     # does not, including the CLI and older clients.
     if payload.mode == "agent":
+        signed_in(request)
         return _start_agent_turn(store, chat, payload)
     generation = _start_chat_generation(session_for(request), store, chat_id, payload)
     return ChatGenerationStartResponse(generation=_generation_read(generation))
@@ -2482,7 +2579,44 @@ def _apply_agent_settings(store: AppStore, chat: Chat, payload: ChatSendRequest)
     store.db.commit()
 
 
-def _refuse_unusable_executor(chat: Chat, payload: ChatSendRequest) -> None:
+def _check_folder(chat: Chat, repo_id: str | None) -> dict | None:
+    owned = folder_copies.of_chat(chat.id)
+    if owned and owned["folder_repo_id"] != repo_id:
+        raise HTTPException(400, "Leave this copy before choosing another folder.")
+    if not owned and repo_id and not repos_store.get_repo(repo_id):
+        raise HTTPException(400, "That folder is not available.")
+    return owned
+
+
+def _folder_choice(chat: Chat, payload: ChatSendRequest, *, waiting: bool = False) -> str | None:
+    repo_id = chat.repo_id if payload.repo_id is None else payload.repo_id or None
+    if (active_profile() or {}).get("is_guest"):
+        return None
+    with copy_errors():
+        folder_copies.check_copy(chat.id, payload.chat_copy)
+    owned = _check_folder(chat, repo_id)
+    if owned and payload.folder_choice == "same":
+        # Chosen before a message ahead of this one made the copy.
+        raise HTTPException(
+            400, "You chose to work in the folder itself, but this chat now works in a copy. "
+            "Leave the copy first, or send this again to work in the copy."
+        )
+    if owned:
+        return "copy"
+    if not repo_id:
+        return None
+    if payload.folder_choice:
+        return payload.folder_choice
+    if folder_copies.folder_is_busy(repo_id, but_chat=chat.id):
+        if waiting:
+            return "copy"
+        raise refusal(folder_copies.FolderChoice())
+    return None
+
+
+def _refuse_unusable_executor(
+    chat: Chat, payload: ChatSendRequest, *, check_git: bool = True
+) -> None:
     """Refuse an external turn at submit time, while it still costs nothing.
 
     Delegates to the shared preflight so this and the agent-session route cannot
@@ -2501,6 +2635,7 @@ def _refuse_unusable_executor(chat: Chat, payload: ChatSendRequest) -> None:
         preflight(
             payload.executor or chat.executor or "neo",
             handoff=payload.handoff,
+            check_git=check_git,
             repo_id=payload.repo_id if payload.repo_id is not None else chat.repo_id,
             mode=payload.agent_mode or chat.agent_mode or "normal",
         )
@@ -2523,6 +2658,8 @@ def _apps_blocked(chat: Chat) -> str:
 
     from app.services.external_agents import auto
 
+    if folder_copies.of_chat(chat.id):
+        return "Leave the copy before asking Neo to use your apps."
     return auto.apps_blocked(
         chat.executor or auto.NEO, mode=chat.agent_mode or "normal", chat_id=chat.id,
         repo_id=chat.repo_id,
@@ -2541,6 +2678,9 @@ def _hand_to_agent(db, chat: Chat, prompt: str) -> int:
 
     if len(prompt) > MAX_OBJECTIVE:  # before a place is kept for a task that cannot start
         raise ValueError(TOO_LONG_FOR_A_TASK)
+    db.commit()
+    if folder_copies.of_chat(chat.id):
+        raise ValueError("Leave the copy before asking Neo to use your apps.")
     anchor = ChatMessage(
         chat_id=chat.id, role="assistant", content="", response_kind="agent_run"
     )
@@ -2585,6 +2725,8 @@ def _start_agent_turn(
     payload: ChatSendRequest,
     *,
     apps: bool = False,
+    waiting: bool = False,
+    workflow: bool = False,
 ) -> ChatGenerationStartResponse:
     """Run the agent as a turn of this chat. ``apps``: the task is in the person's apps.
 
@@ -2595,6 +2737,7 @@ def _start_agent_turn(
     conversation from the moment it starts rather than appearing at the end.
     """
 
+    from app.services import waiting as waiting_store
     from app.services.agent_core import store as agent_store
     from app.services.agent_core.service import MAX_OBJECTIVE
 
@@ -2611,6 +2754,8 @@ def _start_agent_turn(
         # second pair of rows to the transcript for one send.
         existing = agent_store.get_session_by_request(payload.client_request_id)
         if existing is not None:
+            if existing["chat_id"] != chat.id:
+                raise HTTPException(409, "This message belongs to another chat.")
             return ChatGenerationStartResponse(
                 agent_session_id=str(existing["id"]),
                 anchor_message_id=existing.get("anchor_message_id"),
@@ -2620,12 +2765,34 @@ def _start_agent_turn(
     # a refused turn that had already added the user row and the anchor would
     # leave the transcript holding half a turn that never runs.
     with _only_one_starting(store, chat.id):
-        _refuse_unusable_executor(chat, payload)
-        return _write_agent_turn(store, chat, payload, cleaned_prompt, apps=apps)
+        store.db.commit()
+        choice = None if workflow or apps else _folder_choice(chat, payload, waiting=waiting)
+        repo_id = chat.repo_id if payload.repo_id is None else payload.repo_id or None
+        if (workflow or apps) and folder_copies.of_chat(chat.id):
+            what = "starting a workflow" if workflow else "asking Neo to use your apps"
+            raise HTTPException(400, f"Leave the copy before {what}.")
+        if choice == "copy" and waiting_store.works_in(chat.id):
+            raise HTTPException(400, "A workflow cannot use a chat's copy.")
+        with copy_errors():
+            if choice == "copy" and not folder_copies.of_chat(chat.id):
+                folder_copies.check_copy(chat.id, payload.chat_copy)
+                _apply_agent_settings(store, chat, payload)
+                folder_copies.start(chat.id, repo_id)
+            chat_copy = folder_copies.for_task(chat.id)
+            folder_copies.check_copy(chat.id, payload.chat_copy)
+        effective = payload.model_copy(update={"repo_id": chat_copy or repo_id})
+        _refuse_unusable_executor(chat, effective)
+        return _write_agent_turn(
+            store, chat, payload, cleaned_prompt, apps=apps, chat_copy=chat_copy,
+            ask_if_busy=not (
+                choice or workflow or apps or (active_profile() or {}).get("is_guest")
+            ),
+        )
 
 
 def _write_agent_turn(
-    store: AppStore, chat: Chat, payload: ChatSendRequest, cleaned_prompt: str, *, apps: bool
+    store: AppStore, chat: Chat, payload: ChatSendRequest, cleaned_prompt: str, *,
+    apps: bool, chat_copy: str | None = None, ask_if_busy: bool = False,
 ) -> ChatGenerationStartResponse:
     """The rows of an agent's turn, and its start or its place in the queue."""
 
@@ -2657,7 +2824,8 @@ def _write_agent_turn(
         from app.services.external_agents import auto
 
         executor = auto.first(
-            mode=chat.agent_mode or "normal", chat_id=chat.id, repo_id=chat.repo_id, apps=apps
+            mode=chat.agent_mode or "normal", chat_id=chat.id,
+            repo_id=chat_copy or chat.repo_id, apps=apps
         )
         if executor != auto.NEO:
             handoff = {"auto": True, "apps": apps}
@@ -2676,6 +2844,13 @@ def _write_agent_turn(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
+        session = AgentCoreService().create(
+            _agent_request(
+                chat, objective, anchor.id, executor=executor, handoff=handoff,
+                client_request_id=payload.client_request_id,
+            ),
+            start=False, chat_copy=chat_copy, ask_if_busy=ask_if_busy,
+        )
         # An agent turn is the heaviest kind there is, so a cap that ignored it
         # would not be a cap. Decided under the lock for the same reason a plain
         # turn is: the slot has to still be free when it is taken.
@@ -2688,13 +2863,8 @@ def _write_agent_turn(
                 if _external_free_slots() <= 0:
                     admitted = False
                     queue_reason = "external_cap"
-            session = AgentCoreService().create(
-                _agent_request(
-                    chat, objective, anchor.id, executor=executor, handoff=handoff,
-                    client_request_id=payload.client_request_id,
-                ),
-                start=admitted,
-            )
+            if admitted:
+                agent_worker.start(session.id)
         if not admitted:
             # Through the agent store rather than chat_events directly, so the
             # record lands in both logs and carries the anchor -- which is what
@@ -2712,7 +2882,12 @@ def _write_agent_turn(
                     ),
                 },
             )
-    except AgentCoreValidationError as exc:
+    except (AgentCoreValidationError, CopyError) as exc:
+        if isinstance(exc, CopyError):
+            store.db.delete(anchor)
+            store.db.delete(asked)
+            store.db.commit()
+            raise refusal(exc) from exc
         # The turn never started, so the placeholder would sit empty forever.
         # Saying why in the row itself keeps the refusal in the conversation
         # where it was asked for.
@@ -2921,6 +3096,27 @@ def stream_all_chat_events(request: Request, after: int | None = None) -> Stream
                 chat_events.wait_for_events(seen, CHAT_STREAM_POLL_INTERVAL)
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+
+@router.get("/chats/{chat_id}/messages/{message_id}/file")
+def message_as_file(
+    chat_id: int, message_id: int, store: StoreDependency, kind: Literal["word", "excel"]
+) -> Response:
+    """An answer as a Word document, or its tables as an Excel file."""
+
+    chat = _get_required_chat(store, chat_id)
+    message = store.db.get(ChatMessage, message_id)
+    if message is None or message.chat_id != chat_id:
+        raise HTTPException(status_code=404, detail="Message not found")
+    made = (answer_files.word if kind == "word" else answer_files.excel)(message.content or "")
+    if made is None:
+        raise HTTPException(status_code=422, detail="There is no table in this answer.")
+    name = f"{answer_files.named(chat.title or '')}.{'docx' if kind == 'word' else 'xlsx'}"
+    return Response(
+        made,
+        media_type=answer_files.WORD if kind == "word" else answer_files.EXCEL,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}"},
+    )
 
 
 @router.get("/chats/{chat_id}/messages/{message_id}/memory")
@@ -3174,6 +3370,7 @@ def rerun_edited_chat_message(
     payload: ChatSendRequest,
     request: Request,
     store: StoreDependency,
+    discard: str | None = None,
 ) -> ChatGenerationStartResponse:
     _get_required_chat(store, chat_id)
     ChatGeneration.__table__.create(bind=store.db.get_bind(), checkfirst=True)
@@ -3203,8 +3400,14 @@ def rerun_edited_chat_message(
             )
         )
     )
+    if payload.only_last and messages_after:
+        # Another window went on with this chat, and what it asked there would be deleted.
+        raise HTTPException(status_code=409, detail={
+            "code": "went_on", "message": "This chat went on in another window.",
+        })  # fmt: skip
     affected_message_ids = [message_id, *(item.id for item in messages_after)]
-    _supersede_generations_for_messages(store.db, chat_id, affected_message_ids)
+    with copy_errors():
+        folder_copies.keep_what_hangs_on(chat_id, affected_message_ids, discard)
     settings = _tidying_settings()
     profile = session_for(request)
     memory_active = bool(
@@ -3214,8 +3417,10 @@ def rerun_edited_chat_message(
         and payload.memory_enabled
         and not payload.memory_incognito
     )
-    if memory_active:
-        runtime = _tidying_runtime(profile)
+    # Before anything is written here: the first time, it sets up memory's own tables.
+    runtime = _tidying_runtime(profile) if memory_active else None
+    _supersede_generations_for_messages(store.db, chat_id, affected_message_ids)
+    if runtime is not None:
         for later_message in messages_after:
             if later_message.role == "user":
                 _detach_sources_for_message(runtime, store.db, later_message.id, reason="deletion")
@@ -3234,6 +3439,7 @@ def rerun_edited_chat_message(
         payload,
         user_message_id=message_id,
     )
+    folder_copies.take_back(chat_id, affected_message_ids[1:])
     return ChatGenerationStartResponse(generation=_generation_read(generation))
 
 
@@ -3241,13 +3447,8 @@ def rerun_edited_chat_message(
 def fork_chat(chat_id: int, request: ChatForkRequest, store: StoreDependency) -> ChatRead:
     """Branch a conversation into a new, independent chat.
 
-    Every message up to and including the one forked from is copied verbatim
-    into a new chat carrying the same repo/agent settings. Any agent-run turn
-    among them gets its own cloned agent-core session -- same tool calls, same
-    file snapshots -- so its trace and diff render identically from the new
-    chat, and neither copy's undo can corrupt the other's (see
-    ``AgentCoreService.clone_for_fork`` for why sharing the same repository is
-    safe).
+    The fork keeps the conversation up to the chosen message. A chat working in a
+    copy passes on the choice to work in a copy, without sharing its files or undo.
     """
 
     chat = _get_required_chat(store, chat_id)
@@ -3279,6 +3480,7 @@ def fork_chat(chat_id: int, request: ChatForkRequest, store: StoreDependency) ->
             detail="This run hasn't finished yet, so this conversation can't be forked past it.",
         )
 
+    owned = folder_copies.of_chat(chat_id)
     new_chat = store.add(
         Chat(
             title=(f"{chat.title} (fork)")[:160],
@@ -3289,6 +3491,22 @@ def fork_chat(chat_id: int, request: ChatForkRequest, store: StoreDependency) ->
             disabled_tools=list(chat.disabled_tools or []),
         )
     )
+    if owned:
+        # Record the intent with the fork itself. The first task refills a resting copy.
+        params = {
+            "id": agent_store.new_id(), "chat": new_chat.id, "folder": owned["folder_repo_id"],
+            "path": owned["folder_path"], "now": agent_store.now_iso(),
+        }
+        store.db.execute(text(
+            "INSERT INTO workspace_repos (id, name, original_path, workspace_path, access,"
+            " status, created_at, updated_at) SELECT :id, name, 'copy:' || :id, :work,"
+            " 'copy', 'ready', :now, :now FROM workspace_repos WHERE id = :folder"
+        ), {**params, "work": str(folder_copies._work(params["id"]))})
+        store.db.execute(text(
+            "INSERT INTO workspace_copies (id, chat_id, folder_repo_id, folder_path,"
+            " folder_identity, state, left_out_json, process, created_at)"
+            " VALUES (:id, :chat, :folder, :path, '[]', 'resting', :note, '', :now)"
+        ), {**params, "note": json.dumps({"fork": True})})
     id_map: dict[int, int] = {}
     for message in copied:
         clone = store.add(
@@ -3317,6 +3535,11 @@ def fork_chat(chat_id: int, request: ChatForkRequest, store: StoreDependency) ->
                 created_at=message.created_at,
             )
         )
+        if owned and message.id in sessions_by_anchor:
+            metadata = _json_object(clone.metadata_json)
+            metadata.pop("agent_session_id", None)
+            metadata.pop("thread_id", None)
+            clone.metadata_json = json.dumps(metadata)
         id_map[message.id] = clone.id
     store.db.commit()
     store.db.refresh(new_chat)
@@ -3334,9 +3557,11 @@ def fork_chat(chat_id: int, request: ChatForkRequest, store: StoreDependency) ->
         if new_anchor_id is None:
             continue
         try:
-            service.clone_for_fork(
+            cloned = service.clone_for_fork(
                 str(session_row["id"]), chat_id=new_chat.id, anchor_message_id=new_anchor_id
             )
+            if owned:
+                agent_store.set_anchor_session(new_anchor_id, cloned.id)
         except Exception:
             _CHAT_LOG.exception("Failed to clone agent session %s for fork", session_row["id"])
 
@@ -3506,6 +3731,7 @@ def update_chat(chat_id: int, request: ChatUpdateRequest, store: StoreDependency
     # An empty string clears the workspace, which is a real choice ("stop
     # pointing this conversation at a folder") and distinct from not saying.
     if request.repo_id is not None:
+        _check_folder(chat, request.repo_id or None)
         chat.repo_id = request.repo_id or None
     if request.agent_mode is not None:
         chat.agent_mode = request.agent_mode
@@ -3549,6 +3775,26 @@ def list_chat_tools(chat_id: int, store: StoreDependency) -> ChatToolsRead:
     return ChatToolsRead(tools=catalog)
 
 
+@contextlib.contextmanager
+def _deleting(store: AppStore, ids: list[int], discard: str | None) -> Iterator[int]:
+    keys = {(_slot_profile(), chat_id) for chat_id in ids}
+    with _ADMISSION_LOCK:
+        if keys & _STARTING:
+            raise HTTPException(409, "A task is starting. Try again in a moment.")
+        _STARTING.update(keys)
+    try:
+        store.db.commit()
+        with copy_errors():
+            folder_copies.leave(ids, discard=discard, deleting=True)
+        yield _end_agent_runs(ids)
+        store.db.commit()
+        agent_store.delete_runs_of_gone_chats()
+        empty_log(store.db)
+    finally:
+        with _ADMISSION_LOCK:
+            _STARTING.difference_update(keys)
+
+
 @router.delete("/chats/{chat_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_chat(
     chat_id: int,
@@ -3556,30 +3802,29 @@ def delete_chat(
     store: StoreDependency,
     memory_enabled: bool = True,
     memory_incognito: bool = False,
+    discard: str | None = None,
 ) -> Response:
     _get_required_chat(store, chat_id)
-    settings = _tidying_settings()
     profile = session_for(request)
-    if (
-        profile is not None
-        and settings.memory_enabled
-        and not settings.memory_incognito
-        and memory_enabled
-        and not memory_incognito
-    ):
-        # Collect the work first: building the runtime probes the configured model, so
-        # a chat with no user messages must not pay for a loop body that never runs.
-        user_messages = [
-            message for message in store.list_chat_messages(chat_id) if message.role == "user"
-        ]
-        if user_messages:
-            runtime = _tidying_runtime(profile)
-            for message in user_messages:
-                _detach_sources_for_message(runtime, store.db, message.id, reason="deletion")
-    ended = _end_agent_runs([chat_id])
-    store.delete_chat(chat_id)
-    store.db.commit()
-    empty_log(store.db)
+    with _deleting(store, [chat_id], discard) as ended:
+        settings = _tidying_settings()
+        if (
+            profile is not None
+            and settings.memory_enabled
+            and not settings.memory_incognito
+            and memory_enabled
+            and not memory_incognito
+        ):
+            # Collect the work first: building the runtime probes the configured model, so
+            # a chat with no user messages must not pay for a loop body that never runs.
+            user_messages = [
+                message for message in store.list_chat_messages(chat_id) if message.role == "user"
+            ]
+            if user_messages:
+                runtime = _tidying_runtime(profile)
+                for message in user_messages:
+                    _detach_sources_for_message(runtime, store.db, message.id, reason="deletion")
+        store.delete_chat(chat_id)
     if ended and profile is not None:
         _pump_turn_queue(profile)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -3637,13 +3882,11 @@ def _update_chat_project(
 
 
 def _delete_chat_project(
-    project_id: int, store: StoreDependency, profile: dict | None = None
+    project_id: int, store: StoreDependency, profile: dict | None = None, discard: str | None = None
 ) -> Response:
     project = _get_required_project(store, project_id)
-    ended = _end_agent_runs([chat.id for chat in project.chats])
-    store.delete_project(project_id)
-    store.db.commit()
-    empty_log(store.db)
+    with _deleting(store, [chat.id for chat in project.chats], discard) as ended:
+        store.delete_project(project_id)
     if ended and profile is not None:
         _pump_turn_queue(profile)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -3740,5 +3983,8 @@ def update_chat_project(
 
 
 @router.delete("/chat-projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_chat_project(project_id: int, request: Request, store: StoreDependency) -> Response:
-    return _delete_chat_project(project_id, store, session_for(request))
+def delete_chat_project(
+    project_id: int, request: Request, store: StoreDependency, discard: str | None = None
+) -> Response:
+    signed_in(request)
+    return _delete_chat_project(project_id, store, session_for(request), discard)

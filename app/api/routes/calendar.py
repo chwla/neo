@@ -19,6 +19,7 @@ from app.services.calendar import (
     PendingReminder,
     execute_calendar_proposal,
 )
+from app.services.calendar.sweep import SWEEP_INTERVAL_SECONDS
 from app.services.pending_action import (
     calendar_proposal_status,
     read_calendar_proposal,
@@ -46,6 +47,8 @@ class CalendarEventsListResponse(BaseModel):
 
 class PendingRemindersResponse(BaseModel):
     reminders: list[PendingReminder]
+    #: Seconds until the page should look again.
+    next_in: float
 
 
 class CalendarProposalApproval(BaseModel):
@@ -140,7 +143,12 @@ def delete_event(event_id: str, only: str | None = None):
 
 @router.get("/reminders/pending", response_model=PendingRemindersResponse)
 def pending_reminders():
-    return PendingRemindersResponse(reminders=_service().pending_reminders())
+    service = _service()
+    service.due_reminders()
+    return PendingRemindersResponse(
+        reminders=service.pending_reminders(),
+        next_in=service.seconds_to_next(SWEEP_INTERVAL_SECONDS),
+    )
 
 
 @router.post("/reminders/{delivery_id}/ack")

@@ -209,13 +209,14 @@ Neo's CSP blocks the CDN and inline scripts they need.
 | Area | Route module(s) |
 |---|---|
 | Accounts / session | `accounts` (`/account-profiles`), `security` |
-| Chat | `chat` (chats, generations, events, fork, compact, projects, config) |
+| Chat | `chat` (chats, generations, events, fork, compact, projects, config), `waiting` (messages written ahead), `chat_copies` (a chat's own copy of its folder), `aside` (side questions), `saved_prompts` |
 | Memory | `memory`, `memory_health`, `memory_retrieval`, `context_memory` |
 | Search / research | `search`, `web`, `web_search`, `research` |
 | Agent Mode | `agent_sessions`, `agent_framework`, `external_agents`, `skills`, `rules` |
 | Workspaces & code | `workspaces`, `files`, `repos`, `code_index`, `symbols`, `lsp`, `patches`, `git`, `github`, `test_runner`, `command_sandbox` |
-| Productivity | `notes`, `tasks`, `calendar`, `projects`, `gallery` |
-| Models | `llms`, `llm_registry`, `local_models`, `model_compare`, `provider_runtime`, `evaluation` |
+| Productivity | `notes`, `tasks`, `calendar`, `projects`, `gallery`, `workflows` |
+| The computer | `computer` (using its apps), `desk` (the icon and the small window), `pages` (the page a task built) |
+| Models | `llms`, `llm_registry`, `local_models`, `model_compare`, `provider_runtime`, `evaluation`, `native_runtime` (built-in engine), `performance` |
 | Connectors | `integrations` (connected accounts), `integration` (status) |
 | Preferences | `appearance`, `keybindings`, `sidebar_nav`, `voice` |
 | Portability | `bundles`, `continuity` |
@@ -269,6 +270,9 @@ the message names it in `file_ids`. The text never travels inside the message.
   OpenDocument files from their XML. Pages without text are scans: macOS (Vision) and Windows
   (`Windows.Media.Ocr`) read them through a script in `data/`, other systems with `tesseract` where
   it is installed. Nothing is downloaded and nothing leaves the computer for this.
+- **Text files** (`files/extractors.py`) are read at once. What is inside decides, not the name: UTF-8,
+  UTF-16, rich text (`files/rtf.py`), and the old Windows letters where the name says that it is text.
+  Keys, certificates and `.env` files are never read (`safety.NEVER_READ`).
 - **What the AI gets** (`chat.py`, `passages.py`): documents up to 12,000 characters go whole, once, and
   stay part of their message, so a local model's prompt cache keeps them. Of longer ones only the
   passages that fit the question (BM25, no model call), chosen anew each time. Asked about the whole
@@ -282,6 +286,21 @@ the message names it in `file_ids`. The text never travels inside the message.
 
 Changes must be committed before another connection writes (a sighting of a picture, the text of a
 document): SQLite would keep the second one waiting for its whole busy timeout.
+
+### Beside the conversation
+
+- **A question on the side** (`api/routes/aside.py`, `POST /chats/{id}/aside`): the chat's own AI
+  answers from the same start of the prompt the next message would send (`next_prompts`), so a
+  local model has it read already. Nothing is written, and closing the window stops the AI.
+- **Saved prompts** (`services/saved_prompts.py`, `/prompts`): a table in the profile's database.
+- **Chats from elsewhere** (`services/old_chats.py`, `POST /old-chats`): the export of ChatGPT or
+  Claude, a .zip or its `conversations.json`, read one conversation at a time. `old_chats` remembers
+  their ids, so the same file twice brings nothing twice. Nothing is handed to memory.
+- **Search** (`GET /chats/search`): titles and messages of every chat, also those past the
+  sidebar's `SIDEBAR_CHAT_CEILING`.
+- **A smaller AI** (`local_models/faster.py`, `GET /llms/faster`): the best one on this computer whose files
+  are at most 60 % the size of the active one's. The page offers it after two answers in a row
+  that came slower than people read.
 
 ## Memory
 
@@ -341,6 +360,11 @@ Behaviours worth knowing:
   of accounts and papers, as far as `policy.classify_sensitivity` recognises them (English). An
   AI on this computer gets one that fits (`sensitive_reader`); one elsewhere never does, whatever
   the person allowed (`prompt.py` marks it, `outbound.py` takes it out).
+- **Passwords and keys in what an online AI is sent** (`outbound.py`, `syntax.py`): likely ones are
+  replaced by `[withheld]`. In code, comments and strings are read like any other sentence; a find
+  is let go only when its own spelling proves it harmless (a type, a call, a size, a status code).
+  When in doubt it stays hidden. A model cannot write a file with `[withheld]` in it. What nobody
+  can recognise, such as a password that is an ordinary word with no hint beside it, is sent.
 - **Answer preferences** ("always give distances in km") are the only memories a model is asked
   to follow, and only in chat. They go along with each message (`_saved_preferences` in
   `chat.py`), one that the message asks to do differently is left out (`set_aside`), and
@@ -370,7 +394,12 @@ Files: `services/search/` (current), `services/web_search/` (audit/store/planner
   declaration, an internal command, a live-data request, or needs web research. Routing is
   deliberately conservative.
 - **Live data** (`search/live_data.py`): weather and forecasts via Open-Meteo, currency
-  conversion via Frankfurter, and local date/time, none requiring web search.
+  conversion via Frankfurter, and local date/time, none requiring web search. `search/forecast.py`
+  reads the place, the days and whether rain or the sun is meant from the words of a question.
+- **Facts from the box of an article** (`search/boxed.py`): who holds an office now, who leads a
+  company and on which day a festival falls are read from the page without a model.
+- **Safe search** (`search/safe.py`): strict at every search service, with a filter of Neo's own on
+  top, unless the question itself asks for adult pages.
 - **Providers** (`search/providers.py`): `searxng` (embedded in-process; `searxng_embedded.py`
   imports `searx.webapp` as a WSGI app, nothing binds a port), `external_searxng`, `tavily`,
   `brave`, `serper`, `duckduckgo`, `bing_html`, with an ordered **fallback chain**, per-provider
@@ -438,6 +467,8 @@ An **agent session** is a turn of a chat in which the model uses tools to work o
   tests, checkpoints, delivery, calendar, gallery, knowledge (web, code intelligence, memory),
   skills, and an optional todo list. `registry.py` assembles the per-session set;
   `connectors.py` builds the per-chat toggle-annotated catalog; users can disable tools per chat.
+  Searches pass over packages and caches unless they are named (`NOT_SEARCHED`), build output comes
+  last, and every cut or partial answer tells the model so.
 - **Permissions** (`permissions.py`): one canonical resolver. It runs the existing primitives
   (step allowlist, tool permissions, role clamps, policy) first and only then applies the
   **PLAN / NORMAL / AUTO** overlay. A mode can only narrow what the primitives allow:
@@ -454,10 +485,36 @@ An **agent session** is a turn of a chat in which the model uses tools to work o
 A folder can be attached two ways:
 
 - **Live** (default): Neo indexes the folder in place; the agent edits real files. Allowed only
-  under `NEO_WORKSPACE_LIVE_ROOTS` (in Docker: `/workspace`). All edits are journaled.
+  under `NEO_WORKSPACE_LIVE_ROOTS` (in Docker: `/workspace`). All edits are journaled. The file list
+  and the code index take what fits (500 text files, 25 MB, 1 MB a file); the folder is connected
+  whatever its size, and the tools reach all of it (`scan_repo(whole=False)`).
 - **Managed:** Neo imports supported text files into a private copy (`repos/`), the agent edits
   the copy, and the user applies verified changes themselves (`agent_core/delivery.py`,
   `patch_apply`, `patches`). The user's files are never written directly.
+
+**A chat's own copy** of a live folder (`agent_core/copies.py`, `agent_core/copy_files.py`, routes
+`/chats/{id}/copy/...`) lets several tasks work at once. It is a repository row with access `copy`, so
+tools, sandbox and engines work in it unchanged; only its chat can see it.
+
+- *Folder, copy, base:* the base is what both had in common the last time they met, with the bytes
+  of every file. What changed is always found by comparing contents, never from run records.
+- *Bringing in* is the person's step only. The request carries a digest of the list they saw. All
+  files are compared first, the bytes before and after are stored, a record is written, and then the
+  files are exchanged one by one. A failure or a restart takes everything back from that record.
+- *Reservation:* bringing in and starting a task in the folder exclude each other inside one
+  `BEGIN IMMEDIATE` transaction (`copies.check_free` in `store.insert_session`).
+- *Exact replace* (`safe_fs.exact_replace`): the new file is exchanged with the old one and the bytes that
+  came out are checked, so a save in the last moment is not lost. Windows, and disks without an
+  exchange, use a checked write with a gap of microseconds.
+- *Both sides changed:* nothing is written. `combine` starts again from the folder's version, keeps the
+  copy's version under `.neo-earlier/` and starts a task that joins them.
+- *Nothing is thrown away silently:* deleting a chat, project or profile, leaving the copy, or editing
+  a message before a private task nobody has reviewed answers 409 with what would be lost and a
+  digest that confirms it. A file that was only made runnable counts as changed.
+- *A message keeps its place:* one written for another folder is not put into a running task, and one
+  meant for the folder itself does not go into a copy that was made in the meantime.
+- The folder's path never reaches the AI or an engine. Commands run in a copy only where a sandbox
+  exists (macOS).
 
 Supporting services: `files/` (explicit workspace files and text extraction), `repos/`
 (scanner, importer, size caps, folder-safety rules in `repos/safety.py`), `code_index/` and
@@ -510,6 +567,15 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   reads the words in a picture of that window with macOS's own text recognition. The picture
   stays in memory of that process; this is off until the person allows it, never done for a
   browser, and a press on such words is asked for every time unless they are plainly harmless.
+- **The icon** (`app/desk/`, `services/desk.py`): `python -m app.desk` is what the installed "Neo"
+  starts: an icon (`mac.py`, `windows.py`; none on Linux), a shortcut and the small window, all
+  through ctypes. `keeper.py` runs the server as its child, starts it again after a crash, and
+  writes its log to `data/logs/neo.log`; the two talk in lines of JSON over the child's pipes, and
+  the server ends when they close. The small window shares the session last seen in a browser on
+  this computer: it gets in through an address that works once, for a minute, and for the same
+  user of the computer only. Whose a connection is comes from the system itself (`whose.py`), and
+  only that person's browser may hand its session over, change these settings or quit Neo. `neo` in
+  a terminal starts the server without any of this.
   `lend.py` offers the same tools, under the same rules, to Claude Code and Codex for one run
   through `bridge.py` (MCP over stdio, a secret per run). Antigravity may start no program and
   reach nothing on this computer, so `door.py` listens on a port that serves these tools alone,
@@ -524,9 +590,32 @@ external coding CLIs, plus Neo's own git, command sandbox, test runner and langu
   The list goes on by itself, with no window open, after a turn that ended well; after a stop, a
   failure or a restart it waits for the person. "Send now" is read by Neo's own agent before its
   next step; a plain reply and the other engines are stopped and go on with it.
+- **A plan that ran out** (`waiting._ran_out`, `usage.free_again`): when the last task of a chat
+  failed for that reason and the reset time is known, the list carries `used_up`.
+  `POST /chats/{id}/waiting/carry-on` puts a message in it that goes out at that time (`not_before`;
+  the workflow thread looks every 20 seconds), or right away with another plan. It holds up
+  nobody behind it. A task whose work stands in a private copy of its own is not offered this.
+- **What is running** (`services/running.py`, `GET /running`): answers, tasks, research, workflow runs
+  and timed messages out of their own tables, and longer work that ended in the last day.
 - **Deleting is final** (`db/session.py`): deleted text is overwritten in the file, and after a note,
   memory, chat or project is erased its words are folded out of the write-ahead log too (`empty_log`).
+  The tasks of a deleted chat go with it (`agent_core/store.delete_runs_of_gone_chats`), those after an edited message too, and after an
+  edit a coding app begins a new conversation instead of going on with what was taken back.
   Copies a person made themselves, such as backups, are theirs to delete.
+- **One yes for a task** (`agent_core/permissions.py`): a grant of kind `files` covers
+  `FILE_CHANGES` of one run where each can be undone, in the whole project or under one folder. It
+  answers only the question about private context: modes, paths and all other tools keep their
+  rules. The server writes down which personal sources the run had read; when another one comes
+  in, the next change asks again. A change that cannot be undone, because what the file holds now
+  is kept nowhere (`journal.would_lose`), is asked for every time, in every mode.
+- **Orders in what was read** (`screen.speaks_to_ai`): when a page, message or note seen in an app
+  gives orders to AI assistants, the answer says so, and the run carries its words as `order`
+  apart from the answer, so that they never come back to an AI as Neo's own.
+- **Pages** (`services/pages.py`, `api/routes/pages.py`): `POST /pages` gives a signed-in person an
+  address with a random token for one project folder; it ends after 12 hours, at sign-out and when
+  the folder is another one. `GET /pages/{token}/...` is the only part without a session. It serves a
+  fixed list of file types, never hidden files, links or names that look like keys, and answers
+  with a sandbox policy: an origin of its own, no Neo address, no internet unless asked for.
 - `services/disclosure/` labels data provenance and gates outbound disclosure.
   A private disclosure runs in a separate full copy and its changes need exact-diff review.
 
@@ -598,8 +687,9 @@ only builds the per-chat catalog of built-in tools. External or workspace **writ
 require explicit approval**, and connecting an account requires a signed-in profile; guest
 sessions cannot.
 
-The OAuth redirect URI is a fixed setting (`integration_oauth_redirect_uri`), not derived from the
-request, because providers match it exactly.
+The OAuth redirect URI is this computer at the port Neo runs on, which a Google client of type
+Desktop app accepts without registering it. `integration_oauth_redirect_uri` replaces it for a web
+client or a proxy. It is never derived from the request.
 
 ## Other subsystems
 
@@ -609,9 +699,9 @@ request, because providers match it exactly.
 | `tasks/`, `calendar/` | Tasks and calendar events, proposals and a reminder sweep thread. |
 | `projects/` | Chat projects and their files. |
 | `gallery/` | Image library with thumbnails, vision descriptions and hybrid search. |
-| `voice/` | Speech-to-text via faster-whisper (optional extra); model download and idle unload. |
+| `voice/` | Speech-to-text via faster-whisper. The engine is installed on request into a folder of its own (`install.py`: pinned versions and hashes, ready-made packages only, loaded once in a separate process before it is used); model download and idle unload. |
 | `local_models/` | Hardware-aware local-model recommendations and installs. |
-| `llm_registry/`, `provider_runtime/` | Model registry/routing/health/usage; request audit, retries, rate limits, budgets. |
+| `llm_registry/`, `provider_runtime/` | Model registry/routing/health/usage; request audit, retries, rate limits, budgets. A model elsewhere is sent so much a minute and a day at most (`rate_limits.py`); a chat says when that is reached, a task waits for the next minute. |
 | `model_compare/` | Run one prompt across models. |
 | `evaluation/` | Built-in evaluation suites and baselines. |
 | `documents/` | Text of PDF, Office and scanned files, and what a chat gets of it (see [Chat](#chat)). |

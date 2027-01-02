@@ -16,9 +16,12 @@ import logging
 import os
 import signal
 import subprocess
+import threading
+import time
 from collections.abc import Callable
-from typing import Any
+from typing import IO, Any
 
+from app.core.output import Kept, read_parts
 from app.core.paths import IS_WINDOWS
 
 _LOG = logging.getLogger(__name__)
@@ -105,27 +108,50 @@ def run_bounded(
         errors="replace",
         shell=False,
     )
+    program = tree.process
+    kept = [(program.stdout, Kept()), (program.stderr, Kept())]
+    readers = [
+        threading.Thread(target=_keep, args=one, name="neo-run-out", daemon=True) for one in kept
+    ]
     try:
-        try:
-            stdout, stderr = tree.process.communicate(timeout=timeout)
-            return stdout or "", stderr or "", tree.process.returncode, False
-        except subprocess.TimeoutExpired:
+        for reader in readers:
+            reader.start()
+        # Until the output has ended, not just the program: what it started can go on.
+        until = time.monotonic() + timeout
+        late = not (_ended(readers, until) and _exited(program, until))
+        if late:
             tree.kill()
-        try:
-            stdout, stderr = tree.process.communicate(timeout=5)
-        except subprocess.TimeoutExpired as exc:
-            # Something outside the tree still holds the output; stop waiting for it.
-            _LOG.warning("process_tree_output_still_open pid=%s", tree.process.pid)
-            stdout, stderr = _text(exc.stdout), _text(exc.stderr)
-        return stdout or "", stderr or "", None, True
+            until = time.monotonic() + 5
+            if not (_ended(readers, until) and _exited(program, until)):
+                # Something outside the tree still holds the output; stop waiting for it.
+                _LOG.warning("process_tree_output_still_open pid=%s", program.pid)
+        out, err = (text.text() for _, text in kept)
+        return out, err, None if late else program.returncode, late
     finally:
         tree.close()
 
 
-def _text(value: Any) -> str:
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value or ""
+def _keep(stream: IO, kept: Kept) -> None:
+    try:
+        with stream:
+            for part in read_parts(stream):
+                kept.add(part)
+    except (OSError, ValueError):
+        pass
+
+
+def _ended(threads: list[threading.Thread], until: float) -> bool:
+    for thread in threads:
+        thread.join(max(0.0, until - time.monotonic()))
+    return not any(thread.is_alive() for thread in threads)
+
+
+def _exited(program: subprocess.Popen, until: float) -> bool:
+    try:
+        program.wait(timeout=max(0.1, until - time.monotonic()))
+        return True
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def _kernel32():

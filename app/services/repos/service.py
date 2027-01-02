@@ -42,7 +42,7 @@ class RepoWorkspaceService:
         # Both kinds read the folder, so both are held to the configured roots.
         source = validate_live_root(request.path)
         if store.get_repo_by_original_path(str(source)):
-            raise ValueError("This repository is already registered.")
+            raise ValueError("This folder is already connected.")
         return self._import_root(
             source,
             name=request.name.strip() if request.name else source.name,
@@ -64,13 +64,14 @@ class RepoWorkspaceService:
         original_path: str,
         access: str = store.MANAGED,
         allow_empty: bool = False,
-        empty_message: str = ("No supported text files were found in the selected repository."),
+        empty_message: str = "There are no text files in this folder.",
     ) -> dict:
         scan = scan_repo(
             source,
             max_files=self.settings.workspace_repo_max_files,
             max_total_bytes=self.settings.workspace_repo_max_total_bytes,
             max_file_bytes=self.settings.workspace_repo_max_file_bytes,
+            whole=access != store.LIVE,
         )
         if not scan.files and not allow_empty:
             raise ValueError(empty_message)
@@ -141,6 +142,8 @@ class RepoWorkspaceService:
             "ignored_files": scan.ignored_files,
             "ignored_dirs": scan.ignored_dirs,
             "unsupported_files": scan.unsupported_files,
+            "large_files": scan.large_files,
+            "more": scan.more,
         }
         return (
             store.update_repo(

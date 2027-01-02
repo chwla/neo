@@ -48,7 +48,7 @@ _TRAITS: dict[str, EngineTraits] = {
         local=True, load_per_request=True, primes=True, preemptible=True, needs_base_url=True
     ),
     # Neo's built-in llama.cpp engine. Context and batch are fixed when an instance
-    # starts; closing a request stops it mid-prompt (measured in neo-tests' P0 spike).
+    # starts; closing a request stops it mid-prompt (measured).
     "native": EngineTraits(local=True, managed=True, primes=True, preemptible=True),
     # A hosted or self-run OpenAI-style server. Neo cannot see where it runs, so it is
     # treated as remote even on localhost; research's own host check covers that case.

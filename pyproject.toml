@@ -63,6 +63,7 @@ include = ["app*"]
 "app.services.documents" = ["data/*"]
 "app.services.local_models" = ["data/*.json"]
 "app.services.native_runtime" = ["data/*.json"]
+"app.services.voice" = ["requirements.txt"]
 
 [tool.ruff]
 line-length = 100

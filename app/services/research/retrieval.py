@@ -29,6 +29,7 @@ from typing import Protocol
 from app.services.disclosure import Label, Labeled, from_json, label_of
 from app.services.research.textutil import (
     TITLE_REST,
+    as_typed,
     canonicalize_url,
     host_group,
     host_of,
@@ -63,6 +64,9 @@ from app.services.search.types import FetchedPage, WebSearchResponse
 
 QUERY_DUPLICATE_THRESHOLD = 0.8
 RESULTS_PER_SEARCH = 8
+#: The one search made in the person's own words looks further down: engines that answer a
+#: question by its rarest word put those pages first, and the ones that answer it after them.
+RESULTS_AS_TYPED = 20
 #: The encyclopedia is asked in whole questions at the start of a run: how many, how many
 #: articles are kept of each, and the longest question that is a question and not a brief.
 ENCYCLOPEDIA = "wikipedia"
@@ -304,7 +308,10 @@ class Retriever:
                 queued.append((wanted, vertical))
                 self.searches_used += 1
                 # Nothing unread is left from the same query, so ask it for deeper results.
-                searches.append((action, vertical, RESULTS_PER_SEARCH * (2 if repeat else 1)))
+                depth = RESULTS_PER_SEARCH * (2 if repeat else 1)
+                if action.query == as_typed(self.plan.query):
+                    depth = RESULTS_AS_TYPED
+                searches.append((action, vertical, depth))
 
         lookups = self._lookups([action for action, _vertical, _limit in searches])
         # Searches wait on the network, so they run together; merging stays in action order.
@@ -656,6 +663,16 @@ class Retriever:
         title = stem_set(TITLE_REST.sub("", candidate.title))
         return bool(title) and title <= stem_set(" ".join([self.plan.query, *names]))
 
+    def _names_them_all(self, candidate: Candidate) -> bool:
+        """Whether a result is about everything a question joins. "This Old House" names one
+        half of "a heat pump in an old house", and so does every page on that programme."""
+        if len(candidate.subject_ids) < 2:
+            return False
+        text = f"{candidate.title} {candidate.snippet} {candidate.url}"
+        return all(
+            mentions_any(text, self._subject_forms([subject])) for subject in candidate.subject_ids
+        )
+
     def _score(
         self,
         candidate: Candidate,
@@ -690,6 +707,8 @@ class Retriever:
         forms = self._subject_forms(candidate.subject_ids)
         if forms:
             score += 1.0 if mentions_any(f"{text} {candidate.url}", forms) else -2.0
+            if self._names_them_all(candidate):
+                score += 1.5
         if self._titled_as_asked(candidate):
             score += 3.0  # more than any number of shared words
         score += _PROVENANCE_BONUS.get(host_grade.get(candidate.host_group), 0.0)

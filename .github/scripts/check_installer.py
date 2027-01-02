@@ -4,7 +4,8 @@
 
 Builds the release from the committed files, runs install.sh or install.ps1 against it, and
 checks: the interface is served, a second start finds the first, a port somebody else holds is
-avoided, an update keeps the data, a damaged download changes nothing, and stopping works.
+avoided, an update keeps the data, a damaged download changes nothing, and stopping works. The
+same for the Neo with an icon and no terminal, whose server ends when the icon's program does.
 """
 
 from __future__ import annotations
@@ -71,6 +72,35 @@ class Installed:
             said += line
         return process, said
 
+    def start_with_icon(self) -> subprocess.Popen:
+        """As the entry in the Start menu or among the applications does."""
+
+        command = ([str(self.home / "app" / ".venv" / "Scripts" / "pythonw.exe"), "-m", "app.desk",
+                    "--data", str(self.home / "data")]
+                   if WINDOWS else [str(self.home / "neo"), "app"])
+        return subprocess.Popen([*command, "--no-browser"], env=self.env, stdin=subprocess.DEVNULL,
+                                cwd=self.home / "app" if WINDOWS else None)
+
+
+def check_icon(neo: Installed) -> None:
+    process, note = neo.start_with_icon(), neo.home / "data" / "neo-desk.json"
+    log = neo.home / "data" / "logs" / "neo.log"
+    try:
+        for _ in range(240):
+            if note.exists() or process.poll() is not None:
+                break
+            time.sleep(0.25)
+        assert note.exists() and process.poll() is None, (
+            process.poll(), log.read_text("utf-8", "replace") if log.exists() else "no log")
+        port = json.loads(note.read_text())["port"]
+        assert "<title>Neo" in get(port) and "kept" in get(port, "/api/account-profiles")
+        assert neo.start_with_icon().wait(30) == 0, "a second start did not find the first"
+        assert process.poll() is None
+    finally:
+        process.kill() if WINDOWS else process.terminate()
+        process.wait(60)
+    wait_until_closed(port)
+
 
 def stop(process: subprocess.Popen, port: int) -> None:
     if WINDOWS:
@@ -79,6 +109,10 @@ def stop(process: subprocess.Popen, port: int) -> None:
         process.send_signal(signal.SIGINT)
     process.wait(60)
     # On Windows the process waited for is neo.cmd: the Neo it started ends a moment later.
+    wait_until_closed(port)
+
+
+def wait_until_closed(port: int) -> None:
     for _ in range(40):
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", port)) != 0:
@@ -128,6 +162,7 @@ def main() -> None:
         updated, _ = neo.start()
         assert "kept" in get(PORT, "/api/account-profiles"), "the profile was lost in the update"
         stop(updated, PORT)
+        check_icon(neo)
 
         with socket.socket() as other:
             if not WINDOWS:  # as a server binds: the Neo just stopped leaves the port in TIME_WAIT

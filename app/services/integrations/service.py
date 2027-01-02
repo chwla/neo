@@ -123,9 +123,8 @@ def catalog() -> dict:
                 # the thing they pasted in took effect.
                 "client_mode": "byo" if stored else ("builtin" if client else "none"),
                 "client_id": stored["client_id"] if stored else "",
-                # The redirect URI the user has to register with the provider.
-                # Reported rather than documented: it has to match exactly, and a
-                # value you can copy beats one you retype from a README.
+                # Only where it was set by hand does it have to be registered with the
+                # provider, and then exactly.
                 "redirect_uri": get_settings().integration_oauth_redirect_uri,
                 "capabilities": [
                     _capability_view(capability_id, provider)
@@ -158,6 +157,15 @@ def get_connection_or_raise(connection_id: str) -> dict:
     if row is None:
         raise UnknownConnectionError("No such connected account.")
     return row
+
+
+def redirect_uri() -> str:
+    """Where the provider sends the browser back to: see the setting."""
+
+    settings = get_settings()
+    return settings.integration_oauth_redirect_uri or (
+        f"http://127.0.0.1:{settings.port}/api/integrations/oauth/callback"
+    )
 
 
 def begin_connection(

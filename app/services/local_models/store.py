@@ -409,6 +409,20 @@ def available(entry: dict[str, Any]) -> bool:
     return not home or Path(home).is_dir()
 
 
+def complete(entry: dict[str, Any]) -> bool:
+    """Whether all of its files are there in their size. Their content is checked when it is
+    used (``check_files``): that reads gigabytes."""
+
+    place = entry_folder(entry)
+    try:
+        return available(entry) and all(
+            (place / str(record["name"])).lstat().st_size == record["size"]
+            for record in file_records(entry)
+        )
+    except OSError:
+        return False
+
+
 def sha256_of(
     path: Path, cancel=None, progress: Callable[[int], None] | None = None
 ) -> str:

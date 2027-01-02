@@ -366,7 +366,7 @@ def fallback_provider_query(query: str) -> str:
     cleaned = re.sub(r"^(hi|hello|hey)[:,\s-]*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(
         r"^(can you |could you |please )?"
-        r"(search|search the web|search online|look up|lookup|find|google)"
+        r"(search( (the )?(web|internet|net)| online)?|look up|lookup|find( me)?|google)\b"
         r"( for| about)?[:,\s-]*",
         "",
         cleaned,
@@ -494,6 +494,9 @@ class QueryPlanner:
         if provider_query is None:
             return None
 
+        if not user_text and _left_words_out(provider_query, query):
+            provider_query = fallback_provider_query(query)
+
         raw_terms = payload.get("terms")
         subject_terms: list[str] = []
         if isinstance(raw_terms, list):
@@ -532,6 +535,30 @@ class QueryPlanner:
         self._cache.move_to_end(key)
         while len(self._cache) > _PLAN_CACHE_MAX_ENTRIES:
             self._cache.popitem(last=False)
+
+
+#: A longer message is a story with a question in it, and leaving words out is the point.
+_A_SHORT_QUESTION = 12
+_ASKS = re.compile(
+    r"(?:what|who|whom|whose|when|where|which|why|how|is|are|was|were|do|does|did|can|could|"
+    r"should|will|would|may|must|has|have)\b", re.I,
+)
+
+
+def _left_words_out(planned: str, asked: str) -> bool:
+    """Whether a plan is only a short question with words missing: "rice safety yesterday", for
+    "is it safe to eat rice from yesterday?". Search engines read the whole question better."""
+
+    if not asked.isascii() or len(asked.split()) > _A_SHORT_QUESTION or not _ASKS.match(asked):
+        return False
+
+    def same(one: str, other: str) -> bool:
+        return one == other or (min(len(one), len(other)) >= 4 and one[:4] == other[:4])
+
+    mine = {word for word in content_tokens(asked) if len(word) > 2 and word != "how"}
+    theirs = content_tokens(planned)
+    adds = any(not any(same(word, each) for each in mine) for word in theirs)
+    return not adds and any(not any(same(word, each) for each in theirs) for word in mine)
 
 
 def _validated_query(raw: str, asked: str) -> str | None:

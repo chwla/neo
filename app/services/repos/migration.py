@@ -26,11 +26,15 @@ def _copy_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, symlinks=True, copy_function=shutil.copy2)
 
 
-def _manifest(root: Path) -> dict[str, tuple[int, str]]:
+def _manifest(root: Path, *, strict: bool = False) -> dict[str, tuple[int, str]]:
     """Hash names and bytes, refusing links and special files in a code copy."""
 
+    def onerror(error: OSError) -> None:
+        if strict:
+            raise error
+
     result: dict[str, tuple[int, str]] = {}
-    for current, dirs, files in os.walk(root, followlinks=False):
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
         base = Path(current)
         for name in dirs + files:
             path = base / name

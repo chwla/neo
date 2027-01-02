@@ -9,37 +9,26 @@ already has.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
+from app.services.agent_core import copies
 from app.services.agent_core.tool_protocol import render_tool_docs
 from app.services.agent_core.types import AgentSession
 from app.services.repos import store as repos_store
 from app.services.skills import resolver as skills_resolver
 
-_BASE = """You are Neo's agent. You work autonomously toward the user's objective.
+_HOW = """You are Neo's agent. You work autonomously toward the user's objective.
 
 How you work:
-- Inspect before you act. Read the code, search, and confirm your assumptions.
+- Inspect before you act{code}.
 - Take one step at a time, look at the result, and let it change your plan.
-- Act with tools. Never describe an edit you are about to make and then stop --
-  if you say you will change a file, call the tool that changes it in the same turn.
-- Keep going until the objective is met. Do not stop to ask whether to continue.
+{edits}- Keep going until the objective is met. Do not stop to ask whether to continue.
 - Reply with prose and no tool call ONLY when the work is finished; that ends the run.
-- For a file creation or edit, set complete_task=true on the LAST file tool call
-  when it fulfills the entire request. A successful checked save then ends the run.
-  Leave it false if another requested action, explanation, test, or delivery remains.
-- Keep the final reply brief. Name the saved file and report the result. Do not
-  repeat its contents in chat unless the user asks to see the code or explanation.
+{saves}
 
 Verifying your work:
-- File writes and edits check their saved contents automatically. This verifies
-  the save, not the program's correctness; inspect your code before submitting it.
-- Match verification to the request. For a standalone file/example, do not invent
-  a test project or run unrelated tests. Run relevant existing checks for changes
-  to an existing application, or when the user requests testing or execution.
-- Use only supported commands and actual files. Do not retry an unavailable check
-  with unrelated tools; report the limitation and finish if the requested work is done.
-- Never claim something passed unless a tool result shows that it passed.
+{checks}- Never claim something passed unless a tool result shows that it passed.
 - If you cannot verify, say so plainly in your summary.
 
 Working notes:
@@ -56,6 +45,36 @@ Honesty:
 - Report what actually happened, including failures and anything you skipped.
 - If you are blocked and cannot proceed, say what you need instead of inventing a
   result."""
+
+#: What only a run that can change files needs. Every word here is read before the first step,
+#: which takes a computer without a graphics card many seconds.
+_WITH_FILES = _HOW.format(
+    code=". Read the code, search, and confirm your assumptions",
+    edits="""- Act with tools. Never describe an edit you are about to make and then stop --
+  if you say you will change a file, call the tool that changes it in the same turn.
+""",
+    saves="""- For a file creation or edit, set complete_task=true on the LAST file tool call
+  when it fulfills the entire request. A successful checked save then ends the run.
+  Leave it false if another requested action, explanation, test, or delivery remains.
+- Keep the final reply brief. Name the saved file and report the result. Do not
+  repeat its contents in chat unless the user asks to see the code or explanation.""",
+    checks="""- File writes and edits check their saved contents automatically. This verifies
+  the save, not the program's correctness; inspect your code before submitting it.
+- Match verification to the request. For a standalone file/example, do not invent
+  a test project or run unrelated tests. Run relevant existing checks for changes
+  to an existing application, or when the user requests testing or execution.
+- Use only supported commands and actual files. Do not retry an unavailable check
+  with unrelated tools; report the limitation and finish if the requested work is done.
+""",
+)
+_WITHOUT_FILES = _HOW.format(
+    code="",
+    edits="""- Act with tools. Never say what you are about to do and then stop: call the
+  tool in the same turn.
+""",
+    saves="- Keep the final reply brief.",
+    checks="",
+)
 
 _COMPUTER = """The user's computer:
 - With the computer_ tools you use the apps on this computer the way the user would.
@@ -100,7 +119,9 @@ def build_system_prompt(
     rules_context: str = "",
 ) -> str:
     definition = session.agent_definition_snapshot or {}
-    parts = [_BASE, "", _MODE_NOTES.get(session.mode, _MODE_NOTES["normal"])]
+    files = any(row["function"]["name"] == "write_file" for row in tool_schemas)
+    base = _WITH_FILES if files else _WITHOUT_FILES
+    parts = [base, "", _MODE_NOTES.get(session.mode, _MODE_NOTES["normal"])]
 
     if definition.get("system_prompt"):
         parts += ["", "Agent role:", str(definition["system_prompt"])]
@@ -130,15 +151,22 @@ def build_system_prompt(
         parts += ["", render_tool_docs(tool_schemas)]
 
     parts += ["", f"Objective:\n{session.objective}"]
-    return "\n".join(parts)
+    prompt = "\n".join(parts)
+    if copies.FOR_THE_AI in environment and (copy := copies.of_repo(session.repo_id)):
+        return copies.without_folder(copy, prompt)
+    return prompt
 
 
 def build_environment(session: AgentSession, repo: dict | None, project: dict | None) -> str:
-    lines = []
+    today = datetime.now().astimezone()  # the day where this computer is
+    lines = [f"- Today is {today:%A}, {today.date().isoformat()}."]
     if repo:
         # The model behaves differently depending on whether its edits are real,
         # so say which it is plainly rather than leaving it to infer one.
-        if repo.get("access") == repos_store.LIVE:
+        if repo.get("access") == repos_store.COPY:
+            copy = copies.of_repo(session.repo_id)
+            lines.append(copies.instructions(copy) if copy else copies.FOR_THE_AI)
+        elif repo.get("access") == repos_store.LIVE:
             lines.append(f"- Repository: {repo.get('name')} at {repo.get('original_path')}")
             lines.append(
                 "- Your file tools edit these files directly on the user's machine. "

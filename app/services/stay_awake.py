@@ -128,13 +128,14 @@ def _start() -> None:
 
 
 @contextmanager
-def working() -> Iterator[None]:
-    """Around work the person waits for. Costs nothing when it is short."""
+def working(*, asked: bool = False) -> Iterator[None]:
+    """Around work the person waits for. Costs nothing when it is short. ``asked`` when the
+    caller has looked at the preference, which belongs to a profile."""
 
     global _working
 
     try:
-        on = wanted()
+        on = asked or wanted()
     except Exception:  # noqa: BLE001 - a preference that cannot be read is the default
         on = True
     if not on:

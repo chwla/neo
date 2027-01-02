@@ -9,8 +9,11 @@ import time
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from app.api.copy_errors import refusal
+from app.api.routes.accounts import signed_in
 from app.core import shutdown
 from app.services.agent_core import events as event_types
+from app.services.agent_core.copy_files import CopyError
 from app.services.agent_core.service import (
     AgentCoreConflict,
     AgentCoreService,
@@ -39,6 +42,8 @@ def _service() -> AgentCoreService:
 
 
 def _raise(exc: Exception):
+    if isinstance(exc, CopyError):
+        raise refusal(exc) from exc
     if isinstance(exc, LookupError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, AgentCoreConflict):
@@ -55,7 +60,16 @@ def _raise(exc: Exception):
 
 
 @router.post("", status_code=201)
-def create_session(payload: SessionCreate):
+def create_session(payload: SessionCreate, request: Request) -> dict:
+    signed_in(request)
+    from app.services.agent_core import copies
+    from app.services.repos.store import get_repo
+
+    if copies.of_chat(payload.chat_id):
+        raise HTTPException(400, "Start this task from the chat with the copy.")
+
+    if payload.repo_id and not get_repo(payload.repo_id):
+        raise HTTPException(400, "That folder is not available.")
     # An external run is checked before the row is written, the same way the
     # chat composer's turns are and through the same preflight. Without this a
     # session created here would be admitted, handed a worker, and only then
@@ -179,9 +193,10 @@ def update_session(session_id: str, payload: SessionUpdate):
 
 
 @router.post("/{session_id}/undo")
-def undo(session_id: str):
+def undo(session_id: str, request: Request) -> dict:
     """Put the user's folder back the way this run found it."""
 
+    signed_in(request)
     try:
         return _service().undo(session_id)
     except Exception as exc:
@@ -189,7 +204,8 @@ def undo(session_id: str):
 
 
 @router.post("/{session_id}/deliver")
-def deliver(session_id: str, payload: DeliverRequest):
+def deliver(session_id: str, payload: DeliverRequest, request: Request) -> dict:
+    signed_in(request)
     try:
         return _service().deliver(session_id, payload)
     except Exception as exc:
@@ -218,6 +234,8 @@ def apply_scoped_delivery(session_id: str, review_id: str, request: Request):
     _require_disclosure_csrf(request, profile_id)
     try:
         return scoped_delivery.approve_and_apply(profile_id, session_id, review_id)
+    except CopyError as exc:
+        raise refusal(exc) from exc
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

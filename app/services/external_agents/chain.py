@@ -139,7 +139,10 @@ def run_chain(session_id: str, objective: str, steps: list[HandoffStep]) -> RunO
         label = spec.name if spec else step.executor
         store.update_session(
             session_id,
-            {"handoff": {**(session.get("handoff") or {}), "step": index, "total": len(steps)}},
+            {"handoff": {
+                **(session.get("handoff") or {}), "step": index, "total": len(steps),
+                "executor": step.executor,
+            }},
         )
         store.append_event(
             session_id,

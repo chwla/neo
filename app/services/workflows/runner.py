@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from app.services import chat_events
+from app.services import chat_events, waiting
 from app.services.profile_accounts import database_url_for, every_profile, profile_database
 from app.services.workflows import store
 from app.services.workflows.types import CHAT_DELETED, Run
@@ -107,8 +107,10 @@ def _begin(profile: dict, run: Run) -> str:
     db = SessionLocal()
     try:
         app_store = AppStore(db)
-        # Held until the first message is in, so that "New chat" cannot take this one for
-        # an unused one.
+        from app.services.agent_core import copies
+
+        if run.chat_id is not None and copies.of_chat(run.chat_id):
+            raise HTTPException(400, "A workflow cannot use a chat's copy.")
         with chats._CHAT_CREATION_LOCK:
             if run.chat_id is None:
                 chat = app_store.create_chat(title=run.name)
@@ -116,16 +118,16 @@ def _begin(profile: dict, run: Run) -> str:
                 run.chat_id = chat.id
                 if not store.update_run(run, chat_id=chat.id):
                     raise _Stopped
-            if agent:
-                chat = chats._get_required_chat(app_store, run.chat_id)
-                started = chats._start_agent_turn(
-                    app_store, chat, payload, apps=step.kind == "app"
-                )
-                return f"session:{started.agent_session_id}"
-            generation = chats._start_chat_generation(
-                profile, app_store, run.chat_id, payload, offline=_works_with_what_is_there(run)
+        if agent:
+            chat = chats._get_required_chat(app_store, run.chat_id)
+            started = chats._start_agent_turn(
+                app_store, chat, payload, apps=step.kind == "app", workflow=True
             )
-            return f"generation:{generation.id}"
+            return f"session:{started.agent_session_id}"
+        generation = chats._start_chat_generation(
+            profile, app_store, run.chat_id, payload, offline=_works_with_what_is_there(run)
+        )
+        return f"generation:{generation.id}"
     finally:
         db.close()
 
@@ -402,6 +404,10 @@ def tick() -> bool:
         try:
             with profile_database(profile["id"], guest=guest):
                 now = datetime.now(UTC)
+                if waiting.due(now.timestamp()):  # a task whose plan has room again
+                    from app.api.routes import chat as chats
+
+                    chats._pump_turn_queue(profile)
                 if not store.anything_to_do(now):
                     continue
                 for workflow in store.due_workflows(now):

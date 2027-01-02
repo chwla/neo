@@ -126,6 +126,86 @@ def stem_set(text: str) -> set[str]:
     return {stem(token) for token in tokens(text)}
 
 
+#: "What are the best ways to save electricity at home?", "how do I remove rust from a pan?"
+_ASKS_FOR_WAYS = re.compile(
+    r"^(?:(?:please|hi|hey|ok|neo|so|tell me|give me|find|list|research|show me)\b[\s,:]*)*"
+    r"(?:what(?:['\u2019]?s| is| are)? |some |any |the |which (?:is|are) )*"
+    r"(?:how to |how (?:can|do|could|should|might|would) "
+    r"(?:i|we|you|people|one|somebody|someone) |"
+    r"(?:[a-z]+ ){0,3}?(?:ways?|tips|methods?|steps|tricks|ideas) (?:to|for|on|of) )", re.I,
+)
+_HELD_TOGETHER = re.compile(
+    r"\b(?:vs|versus|than|compar\w+|differ(?:s|ent|ences?)?|between|similar\w*)\b", re.I
+)
+_OF_ANY_WAY = frozenset(
+    stem(word) for word in (
+        "how to can do does could should might would what which who when where why is are was the "
+        "a an and or for of on in at by with from without my your our his her their i we you me us "
+        "it its this that these those best good better easy easiest simple simplest quick quickest "
+        "fast fastest cheap cheapest effective efficient safe safest right proper properly way "
+        "ways tip tips method methods step steps trick tricks idea ideas please some any all more "
+        "most many much give tell find list show get make be have there need want about so if"
+    ).split()
+)
+
+
+def as_typed(question: str) -> str:
+    """A question as a search: the person's own words, without the mark at their end."""
+    return normalize_ws(question).rstrip(" ?.!")
+
+
+def asked_ways(query: str) -> set[str]:
+    """What a question for advice is about, as word stems: save, electricity, home. Empty for
+    every other question.
+
+    Its words are topics and not names: a good tip ("shut the door of a room you cool") names
+    none of them, so it is the page that has to be on the topic. Seen live: every tip was left
+    out as "not about home, electricity", and what a home is was the one confirmed finding.
+    """
+
+    text = normalize_ws(query)
+    if not _ASKS_FOR_WAYS.match(text) or _HELD_TOGETHER.search(text):
+        return set()
+    return stem_set(text) - _OF_ANY_WAY
+
+
+def on_topic(asked: set[str], *texts: str) -> bool:
+    """Whether a page and its passage speak of more than one word of what was asked."""
+
+    return len(asked & stem_set(" ".join(texts))) >= (2 if len(asked) > 2 else 1)
+
+
+_SAYS_WHAT_TO_DO = re.compile(
+    r"^(?:(?:so|then|also|instead|and|or|if you [^,]{1,60}|when you [^,]{1,60}),? )?(?:try|avoid|"
+    r"keep|use|turn|make|set|put|take|get|do|don['\u2019]?t|never|always|switch|shut|close|open|"
+    r"check|buy|install|replace|choose|look|ask|start|stop|clean|wash|add|remove|limit|reduce|"
+    r"consider|plan|go|eat|drink|wear|cover|lower|raise|unplug|insulate|write|read|practi[cs]e|"
+    r"learn|talk|give|leave|let|wait|apply|rinse|soak|mix|run|walk|save|pay|move|bring)\b|"
+    r"\b(?:you (?:can|should|could|must|may|need)|should|try to|avoid|make sure|be sure|instead of|"
+    r"recommend\w*|advise\w*|helps? (?!of\b)(?:to |you |with )?\w+|(?:can|may|will) "
+    r"(?:greatly )?(?:help|reduce|improve|save|cut|lower|prevent|benefit|"
+    r"be (?:reduced|improved|prevented|avoided|"
+    r"saved|optimal|beneficial|helpful|effective|good))|(?:reduces|improves|saves|cuts|lowers|"
+    r"prevents) |(?:is|are) (?:the |a )?(?:key|best|good|great|important|essential|crucial|"
+    r"helpful|effective|better) (?:way )?(?:to|for)\b)", re.I,
+)
+
+
+#: Somebody speaking for a country or an institute: "we must increase it", "we can provide".
+_FOR_EVERYBODY = re.compile(
+    r"\bwe (?:must|can|could|should|need|have to|want|will)\b", re.I
+)
+
+
+def says_what_to_do(text: str) -> bool:
+    """Whether a sentence is a tip and not only a fact: it tells somebody to do something, or
+    what doing it is good for."""
+
+    if text.rstrip().endswith("?") or _FOR_EVERYBODY.search(text):
+        return False
+    return _SAYS_WHAT_TO_DO.search(text.strip()) is not None
+
+
 def jaccard(left: set, right: set) -> float:
     if not left or not right:
         return 0.0

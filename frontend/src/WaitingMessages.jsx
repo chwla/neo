@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
+import { formatMessageTime } from "./chatPresentation.js";
+
 const HELD = {
   stopped: "You stopped Neo, so nothing goes out by itself.",
   failed: "The last answer failed, so nothing goes out by itself.",
@@ -21,6 +23,12 @@ function Act({ kind, label, onClick, disabled }) {
       </svg>
     </button>
   );
+}
+
+/** A moment ahead, in epoch seconds: "7:31 PM" today, with the day later on. */
+function when(at, before = "") {
+  const said = formatMessageTime(new Date(at * 1000).toISOString());
+  return said.includes(",") ? said : `${before}${said}`;
 }
 
 function Editing({ prompt, onSave, onCancel }) {
@@ -64,24 +72,37 @@ function Editing({ prompt, onSave, onCancel }) {
  * in every window, and the next one goes out whether or not any window is open.
  */
 export default function WaitingMessages({
-  messages, held, working, nowMeans, onChange, onRemove, onNow, onFirst, onGo,
+  messages, held, usedUp, working, nowMeans, onChange, onRemove, onNow, onFirst, onGo, onCarryOn,
 }) {
   const [editing, setEditing] = useState(null);
-  if (!messages.length) return null;
+  if (!messages.length && !usedUp) return null;
+  // One that waits for its own time keeps nobody else waiting.
+  const next = messages.filter((message) => !message.after);
   return (
     <section className="ahead" aria-label="Messages waiting to be sent">
-      <div className="ahead-top">
+      {usedUp ? (
+        <div className="ahead-top is-used-up" role="status">
+          <span>{usedUp.name} is used up until {when(usedUp.at)}.</span>
+          <span className="ahead-acts">
+            <button type="button" className="ahead-word is-main" onClick={() => onCarryOn(false)}>Carry on then</button>
+            {usedUp.another ? (
+              <button type="button" className="ahead-word" onClick={() => onCarryOn(true)}>Go on now with another plan</button>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+      {next.length || (messages.length && held) ? <div className="ahead-top">
         <span role="status">
           {held
             ? HELD[held] || HELD.stopped
-            : messages.length > 1 ? `${messages.length} messages go out one after the other` : "Goes out when Neo is done"}
+            : next.length > 1 ? `${next.length} messages go out one after the other` : "Goes out when Neo is done"}
         </span>
         {held ? (
           <button type="button" className="ahead-word is-main" onClick={onGo}>
             {messages.length > 1 ? "Send them" : "Send it"}
           </button>
         ) : null}
-      </div>
+      </div> : null}
       <ol className="ahead-lines">
         {messages.map((message, index) => (
           <li key={message.id} className="ahead-line">
@@ -110,12 +131,13 @@ export default function WaitingMessages({
                 {message.next_step ? (
                   <span className="ahead-note">Neo reads this at its next step</span>
                 ) : null}
+                {message.after ? <span className="ahead-note">Goes out {when(message.after, "at ")}</span> : null}
                 <span className="ahead-acts">
-                  {working && !message.next_step ? (
-                    <button type="button" className="ahead-word" title={nowMeans}
+                  {(working || message.after || message.problem) && !message.next_step ? (
+                    <button type="button" className="ahead-word" title={working ? nowMeans : undefined}
                       disabled={message.sending} onClick={() => onNow(message.id)}>Send now</button>
                   ) : null}
-                  {index > 0 && !message.next_step ? (
+                  {index > 0 && !message.next_step && !message.after ? (
                     <Act kind="first" label="Put first" disabled={message.sending}
                       onClick={() => onFirst(message.id)} />
                   ) : null}

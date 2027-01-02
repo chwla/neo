@@ -8,6 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 
+from app.services import text_task
 from app.services.memory import credentials
 from app.services.memory.contracts import (
     CandidateProposal,
@@ -232,7 +233,14 @@ def turn_may_contain_memory(text: str) -> bool:
     earlier messages as brand new candidates.  See ``may_state_something``.
     """
 
-    return may_state_something(text)
+    # "Correct this: my name are Bob" is a text, and no word about the person. "More polite
+    # please" is about the answer above.
+    return (
+        may_state_something(text)
+        and text_task.split(text) is None
+        and not text_task.another_version(text)
+        and not text_task.from_memory(text)
+    )
 
 
 def classify_sensitivity(text: str) -> Sensitivity:

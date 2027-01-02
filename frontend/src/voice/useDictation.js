@@ -165,6 +165,10 @@ export function useDictation({ onText, onError } = {}) {
     await transcribe(pcm, run);
   }, [meter, releaseMicrophone, setPhase, transcribe]);
 
+  /** The chat is left: what was said so far is written down, and a microphone that is only
+      just opening does not open any more. */
+  const leave = useCallback(() => (stateRef.current === STARTING ? cancel() : stop()), [cancel, stop]);
+
   const start = useCallback(async () => {
     if (!can(stateRef.current, "start")) return;
     setError(null);
@@ -182,7 +186,8 @@ export function useDictation({ onText, onError } = {}) {
     try {
       const session = await startRecording({
         onLevel: ({ rms }) => {
-          if (runRef.current === run) meter.set({ level: rms });
+          if (runRef.current !== run) return;
+          meter.set({ level: rms });
         },
         onError: (caught) => {
           if (runRef.current !== run) return;
@@ -221,6 +226,19 @@ export function useDictation({ onText, onError } = {}) {
     }
   }, [fail, meter, setPhase, stop]);
 
+  /** Gives the open microphone away, for a dictation that becomes a conversation. */
+  const handOver = useCallback(() => {
+    const session = stateRef.current === RECORDING ? sessionRef.current : null;
+    if (!session) return null;
+    sessionRef.current = null;
+    runRef.current += 1;
+    stopClock();
+    setPhase(IDLE);
+    meter.reset();
+    setNearLimit(false);
+    return session;
+  }, [meter, setPhase, stopClock]);
+
   const toggle = useCallback(() => {
     if (stateRef.current === RECORDING) stop();
     else if (can(stateRef.current, "start")) start();
@@ -257,7 +275,9 @@ export function useDictation({ onText, onError } = {}) {
     start,
     stop,
     cancel,
+    leave,
     toggle,
+    handOver,
     dismissError,
-  }), [state, error, meter, nearLimit, start, stop, cancel, toggle, dismissError]);
+  }), [state, error, meter, nearLimit, start, stop, cancel, leave, toggle, handOver, dismissError]);
 }

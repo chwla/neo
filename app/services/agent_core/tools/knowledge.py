@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from app.services.agent_core.approvals import arguments_hash
 from app.services.agent_core.tools.base import AgentTool, ToolContext
+from app.services.computer.screen import from_the_web
 from app.services.disclosure import Labeled
 from app.services.disclosure.gate import ApprovedCall, GrantStore
 
@@ -97,12 +98,12 @@ def web_search(arguments: dict, _context: ToolContext) -> str:
         )
         if grants is not None:
             try:
-                return _approved_search(query, _context.source_label, grants)
+                return from_the_web(_approved_search(query, _context.source_label, grants))
             finally:
                 grants.revoke_all()
     result = WebSearchService().build_context_forced(Labeled(query, _context.source_label))
     if result.context_text:
-        return result.context_text[:_LIMIT]
+        return from_the_web(result.context_text[:_LIMIT])
     warning = result.warning or (result.search.error if result.search else None)
     return f"No usable web evidence was found. {warning or ''}".strip()
 
@@ -128,7 +129,7 @@ def web_fetch(arguments: dict, _context: ToolContext) -> str:
     if page is None or not page.fetched or not page.text:
         reason = getattr(page, "error", None) or "no readable content"
         return f"Could not retrieve {url}: {reason}."
-    return f"{page.title or url}\n\n{page.text[:_LIMIT]}"
+    return from_the_web(f"{page.title or url}\n\n{page.text[:_LIMIT]}")
 
 
 def find_symbol(arguments: dict, context: ToolContext) -> str:
@@ -152,7 +153,16 @@ def find_symbol(arguments: dict, context: ToolContext) -> str:
             location = f"{location}:{item['line_start']}"
         kind = item.get("symbol_type") or item.get("result_type") or "match"
         lines.append(f"{location}: {kind} {item.get('name') or ''}".rstrip())
+    if _only_part(context.repo_id):
+        lines.append("(The index holds only part of this large folder. grep searches all of it.)")
     return "\n".join(lines)
+
+
+def _only_part(repo_id: str) -> bool:
+    from app.services.repos import store
+
+    repo = store.get_repo(repo_id, include_copy=True) or {}
+    return bool((repo.get("metadata") or {}).get("more"))
 
 
 def recall_memory(arguments: dict, context: ToolContext) -> str:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -10,6 +11,7 @@ from app.services.provider_runtime.errors import (
     ProviderFailure,
     user_message,
 )
+from app.services.provider_runtime.rate_limits import seconds_left
 from app.services.provider_runtime.service import ProviderRuntimeService
 from app.services.provider_runtime.streaming import wait_for_update
 
@@ -55,6 +57,11 @@ class ProviderRuntimeClient(BaseLLMClient):
     ) -> None:
         self.route_name, self.num_predict, self.timeout = route_name, num_predict, timeout
         self.disable_thinking = disable_thinking
+        #: How many times in a row a request waits for the next minute when an AI elsewhere was
+        #: asked too much in this one. For tasks, which share that minute with the tasks beside
+        #: them. A chat says so instead: somebody is waiting there.
+        self.waits = 0
+        self.on_wait: Any = None
         # Profile initialization owns schema creation. Model requests must not
         # run SQLite DDL in their hot path.
         self.runtime = ProviderRuntimeService(initialize=False, disable_thinking=disable_thinking)
@@ -146,7 +153,27 @@ class ProviderRuntimeClient(BaseLLMClient):
         except Exception:
             return False
 
-    def chat_with_metadata(
+    def chat_with_metadata(self, *args: Any, **kwargs: Any) -> LLMChatResult:
+        for waited in range(self.waits + 1):
+            try:
+                return self._ask(*args, **kwargs)
+            except ProviderFailure as exc:
+                if exc.category != "rate_limited" or waited == self.waits:
+                    raise
+            if self.on_wait is not None:
+                self.on_wait()
+            self._wait_for_the_next_minute()
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _wait_for_the_next_minute() -> None:
+        scope = streaming.current_scope()
+        until = time.monotonic() + seconds_left() + 1
+        while time.monotonic() < until:
+            _raise_if_stopped(scope)
+            time.sleep(0.5)
+
+    def _ask(
         self,
         messages: list[LLMMessage],
         temperature: float = 0.4,

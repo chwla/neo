@@ -1408,7 +1408,7 @@ def _scan_now() -> Machine:
             "engine_host_unknown",
             "error",
             "Models will run on your computer through the local model engine, which Neo "
-            "cannot see from inside its container -- so it cannot say which models will "
+            "cannot see from inside its container, so it cannot say which models will "
             "fit. Start the engine, or run Neo directly on your computer, and check "
             "again.",
         )
@@ -1417,7 +1417,7 @@ def _scan_now() -> Machine:
             "engine_host_unknown",
             "error",
             f"Models will run on {host_name}, not on this computer, and Neo cannot see "
-            "what that machine has -- so it cannot say which models will fit there.",
+            "what that machine has, so it cannot say which models will fit there.",
         )
     return Machine(
         total_memory_gb=0.0,

@@ -75,6 +75,16 @@ def _tell(session_id: str) -> None:
         _LOG.exception("agent_after_run_failed session=%s", session_id)
 
 
+def _forget_with_its_chat(session_id: str) -> None:
+    """Its chat was deleted while the task was still in the middle of a step. What it was told
+    and read goes now: a guest's database is looked through by nobody later."""
+
+    try:
+        store.delete_runs_of_gone_chats()
+    except Exception:
+        _LOG.warning("agent_run_of_gone_chat_kept session=%s", session_id, exc_info=True)
+
+
 def _profile_key() -> str:
     from app.core.config import active_profile_storage_dir
 
@@ -208,6 +218,7 @@ def _run_guarded(session_id: str, approval_id: str | None, loop_factory) -> None
                 _TELLING.add(session_id)
             try:
                 _let_go(session_id)
+                _forget_with_its_chat(session_id)
                 _tell(session_id)
             finally:
                 with _LOCK:
@@ -287,29 +298,34 @@ def release_slot(session_id: str) -> None:
         stops.stop()
 
 
+#: Minutes in a row a task waits for an AI elsewhere that was asked too much, before it gives up.
+WAITS_FOR_ROOM = 5
+
+
 def default_loop_factory() -> AgentLoop:
     from app.services.agent_core.context import MAX_STEP_OUTPUT
-    from app.services.llm import get_llm_client
+    from app.services.llm import get_llm_client as client_for
+
+    def get_llm_client(**how) -> object:
+        client = client_for(route_name="agent", **how)
+        client.waits = WAITS_FOR_ROOM
+        return client
 
     def llm() -> object:
         # Generous: a single write_file call carries the whole file body as an
         # argument, and a truncated turn costs an extra round trip to recover. A
         # memory-limited engine gets a smaller ceiling per step (AgentLoop._think).
-        return get_llm_client(num_predict=MAX_STEP_OUTPUT, timeout=900, route_name="agent")
+        return get_llm_client(num_predict=MAX_STEP_OUTPUT, timeout=900)
 
     def in_apps() -> object:
         # Reasoning before every small step in a window took 3 to 15 seconds each time with
         # gemma4, and the step itself less than one (``loop._way_is_clear``).
-        return get_llm_client(
-            num_predict=MAX_STEP_OUTPUT, timeout=900, route_name="agent", disable_thinking=True
-        )
+        return get_llm_client(num_predict=MAX_STEP_OUTPUT, timeout=900, disable_thinking=True)
 
     def completion_client() -> object:
         # Without reasoning, like every other short structured call: a model that thinks
         # first used up the limit, and a finished run ended as one Neo could not check.
-        return get_llm_client(
-            num_predict=400, timeout=60, route_name="agent", disable_thinking=True
-        )
+        return get_llm_client(num_predict=400, timeout=60, disable_thinking=True)
 
     window, memory_limited = _context_window()
     return AgentLoop(

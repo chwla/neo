@@ -189,6 +189,7 @@ class _ReadableHTMLParser(HTMLParser):
         self._jsonld_parts: list[str] = []
         self._raw_blocks: list[dict] = []
         self._block_parts: list[str] = []
+        self._cells = self._first_cell = 0
         self._block_kind = "paragraph"
         self._block_level = 0
         self._block_link_chars = 0
@@ -250,7 +251,8 @@ class _ReadableHTMLParser(HTMLParser):
         is_junk = (
             tag in _JUNK_TAGS
             or role in _JUNK_ROLES
-            or _JUNK_CLASSES.search(cls)
+            # "(age 70)" after a date of birth is only left out on paper.
+            or _JUNK_CLASSES.search(cls) and "ForceAgeToShow" not in cls
             or aria_label
             in {"navigation", "site navigation", "main navigation", "footer", "sidebar"}
         )
@@ -280,8 +282,11 @@ class _ReadableHTMLParser(HTMLParser):
             if tag in _BLOCK_BOUNDARY_TAGS:
                 self._flush_block()
                 self._block_kind, self._block_level = _BLOCK_KINDS.get(tag, ("paragraph", 0))
-            elif tag in {"td", "th"} and self._block_parts:
-                self._block_parts.append("|")
+                self._cells = 0
+            elif tag in {"td", "th"}:
+                self._cells += 1
+                if self._block_parts:
+                    self._block_parts.append("|")
             self._note_aside(tag, role, cls)
         if tag in {
             "article",
@@ -382,6 +387,8 @@ class _ReadableHTMLParser(HTMLParser):
         if self._infobox_depth:
             self._infobox_parts.append(cleaned)
         if not return_title_only:
+            if not self._block_parts:
+                self._first_cell = self._cells
             self._block_parts.append(cleaned)
             if self._link_depth:
                 self._block_link_chars += len(cleaned) + 1
@@ -446,6 +453,7 @@ class _ReadableHTMLParser(HTMLParser):
                 "link_chars": min(link_chars, len(text)),
                 "in_content": bool(self._content_depth),
                 "aside": bool(self._aside_tags),
+                "goes_on": kind == "table_row" and self._first_cell > 1,
             }
         )
 
@@ -513,6 +521,7 @@ class _ReadableHTMLParser(HTMLParser):
                 heading_path=block["heading_path"],
                 link_chars=block["link_chars"],
                 aside=block["aside"],
+                goes_on=block["goes_on"],
             )
             for block in chosen
         ]
@@ -924,7 +933,9 @@ class WebPageFetcher:
             },
         }, source)
 
-    def _fetch(self, url: str, source: Label | None = None) -> FetchedPage:
+    def _fetch(
+        self, url: str, source: Label | None = None, *, moved: bool = False
+    ) -> FetchedPage:
         source = label_of(source)
         if not isinstance(url, str):
             return FetchedPage(url="", domain="unknown", error="Invalid URL.")
@@ -1047,6 +1058,8 @@ class WebPageFetcher:
 
         encoding = _body_encoding(response.headers.get("content-type") or "", bytes(body))
         raw = bytes(body).decode(encoding, errors="replace")
+        if not moved and (target := _moved_to(raw)):
+            return self._fetch(urljoin(current, target), source, moved=True)
         if content_type in {"application/json", "text/plain"}:
             text = normalize_text(raw)
             return FetchedPage(
@@ -1086,6 +1099,19 @@ class WebPageFetcher:
         if path.endswith(UNSUPPORTED_EXTENSIONS):
             return None
         return public_http_addresses(url)
+
+
+_MOVED = re.compile(
+    r"<meta\b(?=[^>]*http-equiv=[\"']?refresh)[^>]*content=[\"']\s*[0-3]\s*;\s*url=([^\"'>\s]+)",
+    re.I,
+)
+
+
+def _moved_to(raw: str) -> str | None:
+    """Where a page sends its readers that says nothing but "this page has moved"."""
+
+    found = _MOVED.search(raw[:20_000])
+    return unescape(found[1]) if found and len(raw) < 20_000 else None
 
 
 def _declared_length(response) -> int | None:
@@ -1287,7 +1313,7 @@ def extract_evidence_chunks(
         scored: list[EvidenceChunk] = []
         seen: set[str] = set()
         identity = source_identity(page.url)
-        for passage in _candidate_passages(page):
+        for passage in _candidate_passages(page, profile):
             body = passage.statement
             fingerprint = _normalize_for_relevance(body[:220])
             if fingerprint in seen:
@@ -1420,9 +1446,11 @@ def _candidate_chunks(page: FetchedPage) -> list[str]:
     return [passage.text for passage in _candidate_passages(page)]
 
 
-def _candidate_passages(page: FetchedPage) -> list[_Passage]:
+def _candidate_passages(
+    page: FetchedPage, profile: QueryRelevanceProfile | None = None
+) -> list[_Passage]:
     passages = []
-    for passage in _raw_candidate_chunks(page):
+    for passage in _raw_candidate_chunks(page, profile):
         if isinstance(passage, str):
             passage = _passage(passage)
         text = _strip_reference_marks(passage.text)
@@ -1455,7 +1483,9 @@ def _strip_reference_marks(chunk: str) -> str:
     return _clean_chunk(_CREDIT_LINE.sub("", _REFERENCE_MARK.sub("", chunk)))
 
 
-def _raw_candidate_chunks(page: FetchedPage) -> list[str | _Passage]:
+def _raw_candidate_chunks(
+    page: FetchedPage, profile: QueryRelevanceProfile | None = None
+) -> list[str | _Passage]:
     if "json" in (page.content_type or "") or page.text.lstrip().startswith("{"):
         structured = _json_evidence_chunks(page.text)
         if structured:
@@ -1471,9 +1501,14 @@ def _raw_candidate_chunks(page: FetchedPage) -> list[str | _Passage]:
     # META is already returned as its own chunk. Leaving the same line at the
     # start of the readable body gives a search snippet two chances to outrank
     # the actual article content, especially on overview questions.
-    readable_text = re.sub(r"^META:[^\r\n]*(?:\r?\n|$)", "", page.text)
+    readable_text = _without_footnotes(
+        re.sub(r"^META:[^\r\n]*(?:\r?\n|$)", "", page.text)
+    )
 
-    structural_chunks = _key_fact_chunks(page) + _lead_chunks(page)
+    key_facts = _key_fact_chunks(page, profile)
+    if key_facts:  # the same box, row by row
+        meta_chunks = [chunk for chunk in meta_chunks if not chunk.startswith("Infobox: ")]
+    structural_chunks = key_facts + _lead_chunks(page)
     listing_chunks = _article_pick_chunks(page)
 
     # Page furniture that survived extraction (a run of menu labels, a headline list, a
@@ -1511,38 +1546,118 @@ def _raw_candidate_chunks(page: FetchedPage) -> list[str | _Passage]:
     )
 
 
+#: A footnote as encyclopedias write it: an arrow back to the text, then title, paper and date.
+#: Full of names and dates, these would outrank the sentence that states the fact.
+_FOOTNOTE = re.compile(r"(?:\d(?: \d){0,9} |\u2191 )?\u2191 (?=[^\W\d_a-z]|[\"'\u201c\u2018(\[])")
+
+
+def _without_footnotes(text: str) -> str:
+    marks = [match.start() for match in _FOOTNOTE.finditer(text)]
+    if len(marks) < 5:
+        return text
+    kept, at = [], 0
+    for mark, following in zip(marks, [*marks[1:], len(text)], strict=True):
+        kept.append(text[at:mark])
+        at = following if following - mark <= 600 else mark + 300
+    return "".join([*kept, text[at:]])
+
+
 #: A labelled row: "Release | February 27, 2026".
 _LABELLED_ROW = re.compile(r"^\s*([^|]{2,40}?)\s*\|\s*(.*)$")
 _KEY_FACTS_MAX_CHARS = 500
 _LEAD_CHUNK_CHARS = 600
 
 
-def _key_fact_chunks(page: FetchedPage) -> list[str]:
+_INCUMBENT = re.compile(r"Incumbent:? (?=[^\W\d_])(.+)", re.S)
+_SINCE = re.compile(r"since \w")
+#: What small models get wrong from memory: who it is now, and the day it falls on this time.
+_FIRST_OF_ALL = re.compile(r"Incumbent: |20\d\d date: ")
+#: Notes of the encyclopedia about its own page, which would end the box before it begins.
+_ABOUT_THE_PAGE = re.compile(r"Checked$|This is the latest accepted revision\b")
+
+
+def _fact_rows(page: FetchedPage) -> list[str]:
+    """ "Height, Roof: 739 m" for each row of the box that a page opens with.
+
+    A row that only names what the rows under it are about ("Height") goes before each of them,
+    and the value of a row may stand in lines of its own.
+    """
+
+    title = _content_words(page.title or "")
+    facts: list[tuple[str, list[str]]] = []
+    over = group = ""  # what the rows are about, and the part of it: "Population", "Urban"
+    bullets, lines = False, -1  # lines: how many the last fact has so far, -1 once it is complete
+    for block in page.blocks[:200]:
+        if block.kind == "heading" and block.level >= 2:
+            break
+        text = _strip_reference_marks(block.text)
+        bullet = text.startswith("\u2022")
+        if _ABOUT_THE_PAGE.match(text):
+            continue
+        if not block.aside and len(text) <= 160 and (match := _INCUMBENT.match(text)):
+            facts.append(("Incumbent", [match[1].strip()]))  # who holds the office now
+            over = group = ""
+            bullets, lines = False, -1
+            continue
+        if facts and facts[-1][0] == "Incumbent" and len(text) <= 80 and _SINCE.match(text):
+            facts[-1][1][-1] += f" {text}"
+            continue
+        if block.kind == "table_row" and (match := _LABELLED_ROW.match(text)):
+            label, value = match.group(1).strip("\u2022: "), match.group(2).strip(" |")
+            if group and lines == 1 and not re.search(r"\d", facts[-1][1][0]):
+                over = group = facts.pop()[1][0]  # the line before was a title, not a value
+            elif (lines > 0 or bullets) and not bullet:
+                over = group = ""
+            elif bullet:
+                group = over
+            bullets, lines = bullet, -1 if value else 0
+            facts.append((f"{group}, {label}" if group else label, [value] if value else []))
+        elif block.kind == "table_row":
+            if block.goes_on and facts and len(text) <= 80:
+                facts[-1][1].append(text)
+            elif 0 < len(text) <= 60 and ":" not in text:
+                named = text.lstrip("\u2022 ")
+                if bullet:
+                    group = f"{over}, {named}" if over else named
+                else:
+                    over = group = "" if _content_words(named) <= title else named
+                bullets, lines = bullet, -1
+        elif block.kind == "list_item":
+            if facts and len(text) <= 80 and facts[-1][0] != "Incumbent":
+                facts[-1][1].append(text)
+        elif block.kind == "paragraph" and not block.aside and text:
+            if len(text) >= 60 and _states_something(text[:600]):
+                break
+            if len(text) > 80 or lines < 0 and not group and not (bullet and facts):
+                continue
+            if lines < 0 and group:
+                facts.append((group, []))
+                lines = 0
+            if not facts[-1][1]:
+                facts[-1][1].append(text)
+            elif len(facts[-1][1][-1]) <= 160:
+                facts[-1][1][-1] += f" {text}"
+            lines += 1
+    return [f"{label}: {', '.join(values)}" for label, values in facts if values]
+
+
+def _key_fact_chunks(
+    page: FetchedPage, profile: QueryRelevanceProfile | None = None
+) -> list[str]:
     """The labelled rows a page opens with (an infobox or a specification table), as one
     passage. Only rows before the first paragraph count: a table further down is part of
     the article, and its rows already reach the evidence as text."""
 
-    facts: list[tuple[str, list[str]]] = []
-    for block in page.blocks[:80]:
-        if block.kind == "paragraph" and len(block.text) >= 60:
-            break
-        if block.kind == "heading" and block.level >= 2:
-            break
-        if block.kind == "table_row":
-            match = _LABELLED_ROW.match(block.text)
-            if match:
-                value = match.group(2).strip(" |")
-                facts.append((match.group(1).strip(), [value] if value else []))
-        elif block.kind == "list_item" and facts and len(block.text) <= 80:
-            facts[-1][1].append(block.text)
-    rows = [f"{label}: {', '.join(values)}" for label, values in facts if values]
+    rows = _fact_rows(page)
     if len(rows) < 3:
         return []
-    # When the rows do not all fit, those carrying a date, a figure or a version come first:
-    # they are the facts a question about the subject most often needs, where a long list
-    # of names can wait. Within each group the page's own order is kept.
-    ordered = [row for row in rows if _EVIDENCE_SHAPE.search(row)]
-    ordered += [row for row in rows if row not in ordered]
+    # When the rows do not all fit, those the question is about come first, then those with a
+    # date, a figure or a version: the facts about a subject that are needed most often, where a
+    # long list of names can wait. Within each group the page's own order is kept.
+    ordered = sorted(rows, key=lambda row: (
+        _FIRST_OF_ALL.match(row) is None,
+        -(_term_hit_count(profile, row) if profile else 0), not _EVIDENCE_SHAPE.search(row),
+    ))  # fmt: skip
     kept: list[str] = []
     used = 0
     for row in ordered:

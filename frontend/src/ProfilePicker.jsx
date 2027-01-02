@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { api } from "./api.js";
+import { WorkLeft } from "./FolderCopy.jsx";
 import ChatBackground from "./ChatBackground.jsx";
 import { DEFAULT_BACKGROUND_ID, DEFAULT_INTENSITY_ID } from "./backgrounds/index.js";
 import NeoLogo from "./NeoLogo.jsx";
@@ -25,6 +26,7 @@ export default function ProfilePicker({ onSignedIn }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const passwordInput = useRef(null);
+  const [work, setWork] = useState(null);
 
   async function loadProfiles() {
     setLoadingProfiles(true);
@@ -65,14 +67,19 @@ export default function ProfilePicker({ onSignedIn }) {
     if (!selected) return;
     setBusy(true); setError("");
     try {
-      await api.deleteAccountProfile(selected.id, password);
+      await api.deleteAccountProfile(selected.id, password, work?.digest);
+      setWork(null);
       // The unsaved note text this browser kept for it goes too.
       import("./notes/recoveryJournal.js").then(({ deleteJournal }) => deleteJournal(selected.id)).catch(() => {});
       setPassword(""); setSelected(null); setMode("choose");
       await loadProfiles();
     } catch (requestError) {
-      setPassword("");
-      setError(requestError.message || "Could not delete this profile.");
+      if (requestError.detail?.code === "copy_work") {
+        setWork(requestError.detail);
+      } else {
+        setPassword("");
+        setError(requestError.message || "Could not delete this profile.");
+      }
     } finally { setBusy(false); }
   }
 
@@ -94,13 +101,13 @@ export default function ProfilePicker({ onSignedIn }) {
       <div className="profile-brand" aria-label="Neo"><NeoLogo /><span>neo</span></div>
 
       {mode !== "choose" && <button type="button" className="profile-back" onClick={() => {
-        setPassword(""); setError(""); setMode(mode === "delete" ? "unlock" : "choose");
-      }}><span aria-hidden="true">←</span>{mode === "delete" ? "Keep profile" : "All profiles"}</button>}
+        setWork(null); setPassword(""); setError(""); setMode(mode === "delete" ? "unlock" : "choose");
+      }}><span aria-hidden="true">←</span>{work ? "Keep" : mode === "delete" ? "Keep profile" : "All profiles"}</button>}
 
       {mode === "choose" && <>
         <header className="profile-intro">
           <h1>Choose a profile</h1>
-          <p>Select a local workspace to continue.</p>
+          <p>Everyone who uses this computer can have their own.</p>
         </header>
         {error && <p className="profile-picker-error" role="alert">{error}</p>}
         {loadingProfiles ? <p className="profile-empty" role="status">Loading profiles…</p> : profiles.length > 0 ? <div className="profile-grid">
@@ -147,16 +154,17 @@ export default function ProfilePicker({ onSignedIn }) {
           <p>This permanently removes its chats, memories, files, settings, and local credentials from this device.</p>
         </div>
         {error && <p className="profile-picker-error" role="alert">{error}</p>}
+        <WorkLeft work={work} />
         <form className="profile-form" onSubmit={deleteAccount}>
           <PasswordField label="Enter password to confirm" inputRef={passwordInput} value={password} onChange={setPassword} autoComplete="current-password" required />
-          <button className="profile-submit profile-danger-button" type="submit" disabled={busy}>{busy ? "Deleting…" : "Delete profile permanently"}</button>
+          <button className="profile-submit profile-danger-button" type="submit" disabled={busy}>{busy ? "Deleting…" : work ? "Delete anyway" : "Delete profile permanently"}</button>
         </form>
       </>}
 
       {mode === "create" && <>
         <header className="profile-intro profile-form-intro">
           <h1>Create a profile</h1>
-          <p>Your private workspace stays on this device.</p>
+          <p>Your chats, notes and files stay on this computer.</p>
         </header>
         {error && <p className="profile-picker-error" role="alert">{error}</p>}
         <form className="profile-form" onSubmit={create}>
@@ -167,6 +175,7 @@ export default function ProfilePicker({ onSignedIn }) {
           </label>
           <label>Username<input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" maxLength={48} required /></label>
           <PasswordField label="Password" value={password} onChange={setPassword} autoComplete="new-password" required />
+          <p className="profile-form-note">Keep it somewhere safe. Neo cannot show it again or reset it.</p>
           <button className="profile-submit" type="submit" disabled={busy}>{busy ? "Creating…" : "Create profile"}<span aria-hidden="true">→</span></button>
         </form>
       </>}

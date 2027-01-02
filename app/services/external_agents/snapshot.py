@@ -34,6 +34,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.core.child_env import NO_GIT
 from app.services.agent_core import store
 from app.services.external_agents.types import ExternalAgentError
 from app.services.git.executor import GitResult, git_available, run_git
@@ -74,9 +75,7 @@ def ensure_git_worktree(root: Path) -> None:
     """
 
     if not git_available():
-        raise ExternalAgentError(
-            "Git is not installed, and external agents need it to track what a run changed."
-        )
+        raise ExternalAgentError(NO_GIT)
     result = run_git(root, ["rev-parse", "HEAD"], check=False)
     if result.returncode != 0:
         raise ExternalAgentError(

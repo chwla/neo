@@ -195,10 +195,18 @@ export function formatClock(date) {
 }
 let timeFormat = null;
 
-/** Wall-clock time on the bubble, in the viewer's zone, the way a messaging app stamps one. */
-export function formatMessageTime(value) {
+let dayFormats = null;
+
+/** Wall-clock time on the bubble, in the viewer's zone, the way a messaging app stamps one: with
+ *  the day once that is not today, and the year once it is not this one. */
+export function formatMessageTime(value, now = new Date()) {
   const parsed = parseNeoTimestamp(value);
-  return Number.isNaN(parsed) ? null : formatClock(new Date(parsed));
+  if (Number.isNaN(parsed)) return null;
+  const date = new Date(parsed);
+  if (date.toDateString() === now.toDateString()) return formatClock(date);
+  dayFormats ??= [{ day: "numeric", month: "short" }, { day: "numeric", month: "short", year: "numeric" }]
+    .map((options) => new Intl.DateTimeFormat([], options));
+  return `${dayFormats[date.getFullYear() === now.getFullYear() ? 0 : 1].format(date)}, ${formatClock(date)}`;
 }
 
 /** "gemma4:latest" as a person would say it, "Gemma 4". The version stays when it says something. */
@@ -217,6 +225,7 @@ export function formatResponseKind(message) {
     direct_memory: "Memory",
     internal_action: "Neo",
     local_datetime: "This computer's clock",
+    exact: "Calculated",
     structured_currency: "Currency",
     structured_weather: "Weather",
     web_search: "Web search",
@@ -233,6 +242,7 @@ export function formatResponseKind(message) {
   if (message.model_name) {
     return modelTitle(message.model_name);
   }
+  if (message.response_kind === "agent_run") return "Task";
   return message.response_kind ? message.response_kind.replaceAll("_", " ") : null;
 }
 

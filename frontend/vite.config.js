@@ -22,6 +22,11 @@ export default defineConfig({
         // changeOrigin rewrites Host only; see devProxy.js for why Origin follows.
         configure(proxy) {
           proxy.on("proxyReq", (proxyReq, req) => {
+            // A preview's policy names the host the browser uses for its own files.
+            if (["GET", "HEAD"].includes(req.method) && req.url.startsWith("/api/pages/")) {
+              proxyReq.setHeader("host", req.headers.host);
+              return;
+            }
             const origin = req.headers.origin;
             const next = rewriteDevOrigin(origin, req.headers.host, apiProxyTarget);
             if (origin && next !== origin) proxyReq.setHeader("origin", next);

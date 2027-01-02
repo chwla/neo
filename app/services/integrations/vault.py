@@ -299,7 +299,7 @@ def _missing_key(path: Path) -> bytes:
         "records on this install). Restore the file from a backup and restart. Only "
         "if no backup exists: start over by setting "
         f"{RESET_VARIABLE}={expected} for one restart. That permanently destroys those "
-        "records -- every account must be reconnected and every secret re-entered -- and "
+        "records (every account must be reconnected and every secret re-entered) and "
         "touches nothing else (passwords, chats, notes, memories and files are unaffected)."
     )
 

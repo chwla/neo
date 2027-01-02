@@ -20,7 +20,7 @@ from typing import Any
 
 from app.core.config import get_settings
 from app.services.voice import audio as audio_io
-from app.services.voice import hallucinations, models, postprocess
+from app.services.voice import hallucinations, install, models, postprocess
 from app.services.voice.provider import TranscriptionProvider, build
 from app.services.voice.types import AvailabilityReport, TranscribeOptions, Transcript
 from app.services.voice.worker import Busy, worker
@@ -100,6 +100,7 @@ class VoiceService:
             "reason": reason,
             "message": message,
             "remedy": remedy,
+            "engine": install.status(),
             "model": {
                 **(entry.as_dict() if entry else {"id": model_id, "label": model_id}),
                 "installed": self.model_root_has(model_id),

@@ -7,6 +7,7 @@ import {
   renderStreamingHtml,
 } from "./chatPresentation.js";
 import { COPY_FAILED_MESSAGE, copyText } from "./clipboard.js";
+import DiffView from "./DiffView.jsx";
 import { MessageActionsMenu } from "./MessageActionsMenu.jsx";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
@@ -223,6 +224,32 @@ function AgentWorkingBubble({ sender = "Neo", statusText }) {
   );
 }
 
+/** What a file step would write, as lines; anything it does not know is shown as it came. */
+function Given({ name, args, summary, className }) {
+  const { path, content, old_string: before, new_string: after, replace_all: all, complete_task: _, ...rest } = args || {};
+  const edits = name === "edit_file" && typeof before === "string" && typeof after === "string";
+  const writes = name === "write_file" && typeof content === "string";
+  if (!path || Object.keys(rest).length || !(edits || writes) || (writes && (before ?? after ?? all) !== undefined) || (edits && content !== undefined)) {
+    return <pre className={className}>{JSON.stringify(args, null, 2)}</pre>;
+  }
+  const lines = [...(edits ? before.split("\n").map((text) => ["removed", text]) : []), ...(edits ? after : content).split("\n").map((text) => ["added", text])];
+  return (
+    <>
+      {(summary || "").includes(path) ? null : <p className="agent-approval-note">{path}</p>}
+      <div className={`${className} given-lines`}>
+        {lines.map(([kind, text], index) => (
+          <div key={index} className={`diff-line is-${kind}`}>
+            <span className="diff-mark">{kind === "added" ? "+" : "\u2212"}</span>
+            <code>{text || " "}</code>
+          </div>
+        ))}
+      </div>
+      {all ? <p className="agent-approval-note">Everywhere in the file.</p> : null}
+      {writes ? <p className="agent-approval-note">This becomes the whole file.</p> : null}
+    </>
+  );
+}
+
 function ToolCard({ event }) {
   const [open, setOpen] = useState(false);
   const failed = event.status === "error" || event.status === "denied";
@@ -239,7 +266,7 @@ function ToolCard({ event }) {
       </button>
       {open ? (
         <div className="agent-tool-body">
-          {event.arguments ? <pre className="agent-tool-args">{JSON.stringify(event.arguments, null, 2)}</pre> : null}
+          {event.arguments ? <Given name={event.name} args={event.arguments} summary={stepSubject(event)} className="agent-tool-args" /> : null}
           {event.content ? <pre className="agent-tool-output">{event.content}</pre> : null}
           {event.error ? <div className="agent-tool-error">{event.error}</div> : null}
         </div>
@@ -303,27 +330,13 @@ function ApprovalCard(props) {
     : <ToolApproval {...props} />;
 }
 
-function ToolApproval({ approval, busy, onDecide }) {
-  const [scope, setScope] = useState("");
-  const pathArgument = approval.arguments?.path;
-  const suggestion = useMemo(() => {
-    if (typeof pathArgument !== "string" || !pathArgument.includes("/")) return "";
-    return `${pathArgument.slice(0, pathArgument.lastIndexOf("/") + 1)}`;
-  }, [pathArgument]);
-  // A file at the repository root has no enclosing folder to prefix-match, and
-  // an empty prefix matches nothing -- which is why granting one used to be
-  // refused outright. Its folder *is* the repository, so say that and grant it
-  // as such rather than offering a scope that cannot work.
-  const atRepoRoot = typeof pathArgument === "string" && !pathArgument.includes("/");
-  const typedScope = scope.trim();
-  const grantScope = typedScope || suggestion;
-  const grantsWholeRepo = atRepoRoot && !typedScope;
+/** The steps one yes can cover for a whole task (``FILE_CHANGES`` in permissions.py). */
+const FILE_CHANGES = new Set(["write_file", "edit_file", "delete_file", "create_directory"]);
 
-  function grantPredicate() {
-    return grantsWholeRepo
-      ? { kind: "any" }
-      : { kind: "path_prefix", argument: "path", value: grantScope };
-  }
+function ToolApproval({ approval, busy, onDecide }) {
+  const [folder, setFolder] = useState("");
+  const only = folder.trim();
+  const perTask = approval.grantable && FILE_CHANGES.has(approval.tool_name || approval.name);
 
   return (
     <div className="agent-approval" role="alertdialog" aria-label="Neo asks first">
@@ -332,43 +345,31 @@ function ToolApproval({ approval, busy, onDecide }) {
       </div>
       <div className="agent-approval-summary">{approval.summary || toolLabel(approval.tool_name)}</div>
       <p className="agent-approval-reason">{approval.reason}</p>
-      {saidAlready(approval) ? null : <pre className="agent-approval-args">{JSON.stringify(approval.arguments, null, 2)}</pre>}
-      {approval.grantable ? (
-        <label className="agent-approval-scope">
-          <span>
-            {grantsWholeRepo
-              ? `${pathArgument} is at the repository root. Narrow the scope, or leave this empty`
-              : "Allow always for paths starting with"}
-          </span>
-          <input
-            value={scope}
-            placeholder={suggestion || "leave empty for the whole repository"}
-            onChange={(event) => setScope(event.target.value)}
-            aria-label="Grant path prefix"
-          />
-        </label>
-      ) : null}
+      {saidAlready(approval) ? null : <Given name={approval.tool_name || approval.name} args={approval.arguments} summary={approval.summary} className="agent-approval-args" />}
       <div className="agent-approval-actions">
         <button type="button" className="neo-button primary" disabled={busy} onClick={() => onDecide("allow_once")}>
           Allow once
         </button>
-        {approval.grantable ? (
-          <button
-            type="button"
-            className="neo-button"
-            disabled={busy}
-            onClick={() => onDecide("allow_always", grantPredicate())}
-          >
-            {grantsWholeRepo
-              ? `Allow always in this repository`
-              : `Allow always in ${grantScope}`}
+        {perTask ? (
+          <button type="button" className="neo-button" disabled={busy} onClick={() => onDecide("allow_always", { kind: "files", value: only })}>
+            Allow all file changes in this task
           </button>
         ) : null}
         <button type="button" className="neo-button" disabled={busy} onClick={() => onDecide("reject")}>
           No
         </button>
       </div>
-      {approval.grantable ? null : (
+      {perTask ? (
+        <>
+          <p className="agent-approval-note">
+            All file changes means changing, creating and deleting files in {only || "this project"} until the task ends, and nothing else.
+          </p>
+          <label className="agent-approval-scope">
+            <span>Only in this folder, if you like</span>
+            <input value={folder} placeholder="the whole project" onChange={(event) => setFolder(event.target.value)} />
+          </label>
+        </>
+      ) : (
         <p className="agent-approval-note">
           Neo asks about this one every time.
         </p>
@@ -468,19 +469,6 @@ function StepDivider({ event }) {
   );
 }
 
-function DiffView({ patch, onClose }) {
-  if (!patch) return null;
-  return (
-    <section className="agent-diff">
-      <div className="agent-diff-head">
-        <span>Changes</span>
-        <button type="button" onClick={onClose} aria-label="Close the changes">×</button>
-      </div>
-      <pre className="agent-diff-body">{patch}</pre>
-    </section>
-  );
-}
-
 /**
  * What the agent did, drawn inside the conversation that asked for it.
  *
@@ -493,7 +481,8 @@ function DiffView({ patch, onClose }) {
  * collapses, because by then the steps are how the answer was reached rather
  * than what the reader came for.
  */
-export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, patch, onClosePatch }) {
+/** `reply` is what the message under it says: a reason that stands there is not said twice. */
+export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, patch, onClosePatch, onUseComments, reply }) {
   const session = run?.session;
   if (!session) return null;
   const active = !TERMINAL.has(session.status);
@@ -555,10 +544,16 @@ export default function AgentTurn({ run, entries, traceOpen, busy, onDecide, pat
       {outcome ? (
         <div className="agent-run-outcome" role="status">
           <strong>{ENDINGS[session.stop_reason]}</strong>
-          {session.summary ? <p>{session.summary}</p> : null}
+          {session.summary && session.summary.trim() !== (reply || "").trim() ? <p>{session.summary}</p> : null}
         </div>
       ) : null}
-      <DiffView patch={patch} onClose={onClosePatch} />
+      {!active && run.order ? (
+        <details className="agent-order">
+          <summary>See what it said to AI assistants</summary>
+          <blockquote>{run.order}</blockquote>
+        </details>
+      ) : null}
+      {patch ? <DiffView key={session.id} runId={session.id} patch={patch} onClose={onClosePatch} onUseComments={onUseComments} /> : null}
       <TodoPanel items={session.todo} />
     </div>
   );
@@ -569,7 +564,6 @@ export {
   ApprovalCard,
   formatCost,
   StepDivider,
-  DiffView,
   ToolCard,
   TodoPanel,
   entryFromEvent,

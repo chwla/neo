@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.core.child_env import NO_GIT, find_git
 from app.core.config import active_profile_storage_dir
 from app.core.paths import remove_tree
 from app.services import isolation
@@ -214,19 +214,21 @@ class GitResult:
 
 
 def git_available() -> bool:
-    return shutil.which("git") is not None
+    return find_git() is not None
 
 
 def run_git(
     cwd: Path, args: list[str], *, timeout: int = 30, check: bool = True,
-    raw_stdout: bool = False,
+    raw_stdout: bool = False, bind_worktree: bool = False,
 ) -> GitResult:
     validate_git_args(args)
-    executable = shutil.which("git")
+    executable = find_git()
     if not executable:
-        raise RuntimeError("Git is not installed in this runtime.")
+        raise RuntimeError(NO_GIT)
     home = tempfile.mkdtemp(prefix="neo-git-home-")
     environment = hardened_environment(home, Path(cwd).parent)
+    if bind_worktree:
+        environment.update(GIT_DIR=str(cwd / ".git"), GIT_WORK_TREE=str(cwd))
     try:
         completed = _execute(
             executable,

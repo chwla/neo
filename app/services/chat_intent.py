@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from app.services import text_task
+
 InternalFeature = Literal["recovery", "coding", "git", "tests", "tasks"]
 InternalAction = Literal["lookup", "operation"]
 
@@ -90,7 +92,7 @@ def resolve_internal_chat_intent(prompt: str) -> InternalChatIntent | None:
     """
 
     text = re.sub(r"\s+", " ", (prompt or "").strip())
-    if not text or _EXPLANATORY_REQUEST.search(text):
+    if not text or _EXPLANATORY_REQUEST.search(text) or text_task.split(prompt):
         return None
     command = _COMMAND_PREFIX.match(text)
     if command is None:

@@ -11,9 +11,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.services import waiting
-from app.services.agent_core import delivery, journal, store, worker
-from app.services.agent_core.permissions import grant_matches
+from app.services import pages, waiting
+from app.services.agent_core import copies, delivery, journal, store, worker
+from app.services.agent_core.permissions import EGRESS_TOOLS, grant_matches, personal
 from app.services.agent_core.types import (
     TERMINAL_STATUSES,
     AgentSession,
@@ -25,7 +25,7 @@ from app.services.agent_core.types import (
 )
 from app.services.computer.service import COMPUTER
 from app.services.disclosure import Label, public, to_json
-from app.services.isolation import safe_fs
+from app.services.isolation import launch, safe_fs
 from app.services.repos import store as repos_store
 
 MAX_OBJECTIVE = 20_000
@@ -154,6 +154,17 @@ def _own_loop_budgets() -> Budgets:
     return Budgets(max_seconds=int(seconds))
 
 
+def _order(session: AgentSession, calls: list[dict]) -> str:
+    """What an app said to AI assistants in this run, for the person to read."""
+
+    if session.completed_at is None or not any(
+        call["tool_name"].startswith("computer_") for call in calls
+    ):
+        return ""
+    said = store.list_events(session.id, limit=5000)
+    return next((str(event["order"]) for event in reversed(said) if event.get("order")), "")
+
+
 def _title(objective: str) -> str:
     first = objective.strip().splitlines()[0].strip()
     return (first[:117] + "...") if len(first) > 120 else first or "Agent session"
@@ -229,7 +240,10 @@ def _egress_tags_for(label: Label) -> list[str]:
 
 
 class AgentCoreService:
-    def create(self, payload: SessionCreate, *, start: bool = True) -> AgentSession:
+    def create(
+        self, payload: SessionCreate, *, start: bool = True, chat_copy: str | None = None,
+        ask_if_busy: bool = False,
+    ) -> AgentSession:
         """Create a run, and by default hand it a worker.
 
         ``start=False`` writes the session and leaves it ``queued`` for the
@@ -238,6 +252,20 @@ class AgentCoreService:
         the same pump that starts a waiting plain turn starts this one.
         """
 
+        # Only the chat turn starter can supply chat_copy. A request can name even
+        # the owning chat, so chat_id alone is not authority to use its copy.
+        owned = copies.of_chat(payload.chat_id)
+        if chat_copy and (owned or {}).get("id") != chat_copy:
+            raise copies.CopyError(copies.COPY_CHANGED, code="changed")
+        if chat_copy or owned:
+            if (
+                not owned or not payload.anchor_message_id
+                or owned["id"] != chat_copy or owned["state"] != "ready"
+                or owned["folder_repo_id"] != payload.repo_id
+            ):
+                raise AgentCoreValidationError("Start this task from the chat with the copy.")
+        if not chat_copy and payload.repo_id and not repos_store.get_repo(payload.repo_id):
+            raise AgentCoreValidationError("That folder is not available.")
         objective_label: Label | None = None
         if payload.use_task_objective:
             objective, objective_label = _task_objective(payload.task_id or "")
@@ -270,6 +298,10 @@ class AgentCoreService:
             # Idempotent submit: a retried POST must not start a second run.
             existing = store.get_session_by_request(payload.client_request_id)
             if existing:
+                if existing["chat_id"] != payload.chat_id and (
+                    payload.chat_id or copies.of_repo(existing["repo_id"])
+                ):
+                    raise AgentCoreValidationError("This message belongs to another chat.")
                 return _session(existing)
 
         snapshot = None
@@ -304,6 +336,13 @@ class AgentCoreService:
         session_id = store.new_id()
         if anchor_message_id and not payload.anchor_message_id:
             store.set_anchor_session(anchor_message_id, session_id)
+        disabled = list(payload.disabled_tools)
+        if chat_copy:
+            from app.services.agent_core.tools.registry import TOOL_GROUPS
+
+            disabled.extend(["deliver_changes", "create_checkpoint", *TOOL_GROUPS["computer"]])
+            if not launch.sandbox_available():
+                disabled.extend(TOOL_GROUPS["shell"])
         row = store.insert_session(
             {
                 "id": session_id,
@@ -312,13 +351,15 @@ class AgentCoreService:
                 "status": "queued",
                 "mode": payload.mode,
                 "project_id": payload.project_id,
-                "repo_id": payload.repo_id,
+                "repo_id": chat_copy or payload.repo_id,
+                "chat_copy": chat_copy,
+                "ask_if_busy": ask_if_busy,
                 "task_id": payload.task_id,
                 "chat_id": chat_id,
                 "anchor_message_id": anchor_message_id,
                 "agent_definition_id": payload.agent_definition_id,
                 "agent_definition_snapshot": snapshot,
-                "disabled_tools": payload.disabled_tools,
+                "disabled_tools": disabled,
                 "skills": skills,
                 "executor": payload.executor,
                 "external_models": payload.external_models,
@@ -354,6 +395,10 @@ class AgentCoreService:
         approval = store.pending_approval(session_id)
         if approval is not None:
             approval = {**approval, "summary": self._describe(approval)}
+        calls = store.list_tool_calls(session_id)
+        summary = self._delivery_summary(session)
+        if summary is not None:
+            summary["pages"] = pages.choices(session, summary, calls)
         return {
             "session": session.model_dump(),
             "messages": [
@@ -361,10 +406,11 @@ class AgentCoreService:
                 for message in store.list_messages(session_id)
                 if message["role"] != "system"
             ],
-            "tool_calls": store.list_tool_calls(session_id),
+            "tool_calls": calls,
+            "order": _order(session, calls),
             "pending_approval": approval,
             "grants": store.list_grants(session_id),
-            "delivery": self._delivery_summary(session),
+            "delivery": summary,
         }
 
     @staticmethod
@@ -394,12 +440,14 @@ class AgentCoreService:
                 "blocked": [
                     {
                         "path": "*",
-                        "reason": "This run received private context. Its separate copy needs "
-                        "an explicit reviewed delivery before changes enter the original folder.",
+                        "reason": "Review the changes from this private task before using them.",
                     }
                 ],
             }
         try:
+            if copies.of_repo(session.repo_id):
+                # Its changes are the whole copy's and looked at there. Only its pages are its own.
+                return {"mode": repos_store.COPY, "deliverable": [], "blocked": []}
             repo = repos_store.get_repo(session.repo_id)
             if repo is None:
                 return None
@@ -490,9 +538,14 @@ class AgentCoreService:
             )
         said = payload.content.strip()
         if session.chat_id is not None:
-            waiting.hand_to(
-                waiting.add(session.chat_id, {"prompt": said, "mode": "agent"}), session_id
-            )
+            message = {"prompt": said, "mode": "agent"}
+            if session.repo_id:
+                repo = repos_store.get_repo(
+                    session.repo_id, include_deleted=True, include_copy=True,
+                )
+                if repo and repo["access"] == repos_store.COPY:
+                    message["chat_copy"] = session.repo_id
+            waiting.hand_to(waiting.add(session.chat_id, message), session_id)
         else:
             store.append_message(session_id, {
                 "role": "user", "content": said,
@@ -573,6 +626,13 @@ class AgentCoreService:
         chosen = predicate or {"kind": "exact_arguments", "value": approval["arguments"]}
         if tool.place is not None:
             chosen = {"kind": "place", "value": tool.place(approval["arguments"])}
+        elif chosen.get("kind") == "files":
+            # What the run had read when the person said yes is Neo's to say, not the caller's. It
+            # counts only if that question was about it: the one for a new folder is not.
+            told = approval["tool_name"] in EGRESS_TOOLS
+            read = (store.get_session(session_id) or {}).get("egress_tags") or [] if told else []
+            value = str(chosen.get("value") or "")
+            chosen = {"kind": "files", "value": value, "seen": personal(read)}
         grant = Grant(
             id=store.new_id(),
             session_id=session_id,
@@ -593,6 +653,8 @@ class AgentCoreService:
 
     def deliver(self, session_id: str, payload: DeliverRequest) -> dict:
         session = self.get(session_id)
+        if copies.of_repo(session.repo_id):
+            raise AgentCoreValidationError(copies.PERSON_ONLY)
         if ((session.external_meta or {}).get(session.executor) or {}).get("scoped_workspace"):
             raise AgentCoreValidationError(
                 "This run received private context. Automatic delivery is unavailable "
@@ -657,6 +719,8 @@ class AgentCoreService:
         """Reverse what this run wrote into the user's folder."""
 
         session = self.get(session_id)
+        if copies.of_repo(session.repo_id):
+            raise AgentCoreValidationError(copies.PERSON_ONLY)
         if ((session.external_meta or {}).get(session.executor) or {}).get("scoped_workspace"):
             raise AgentCoreValidationError(
                 "This run used a separate private copy; the original folder was not changed."
@@ -670,21 +734,17 @@ class AgentCoreService:
             )
         if not journal.undo_available():
             raise AgentCoreValidationError(safe_fs.PLATFORM_UNSUPPORTED_MESSAGE)
-        return journal.undo(session_id, session.repo_id)
+        with copies.folder_held(session.repo_id):
+            return journal.undo(session_id, session.repo_id)
 
     def clone_for_fork(
         self, session_id: str, *, chat_id: int, anchor_message_id: int
     ) -> AgentSession:
         """Copy a finished run into a new chat's transcript.
 
-        Forking a conversation needs the run to look and behave exactly like the
-        original from its own new home, not merely describe it -- so this clones
-        the session row, its tool calls and its file snapshots (the diff and
-        undo journal) rather than referencing the original. Cloning the
-        snapshots is safe even though both copies now point at the same
-        repository: ``journal.undo`` drift-checks a file's content against
-        ``after_sha256`` before touching it, so whichever copy undoes first wins
-        and the other's later attempt is skipped rather than double-applied.
+        Ordinary runs retain their snapshots for the drift-checked undo. A fork
+        with a separate copy keeps the trace but cannot use the old workspace,
+        engine thread or undo journal.
 
         Events, approvals and grants are deliberately left behind -- a finished
         session no worker will ever resume again has no use for them, and the
@@ -693,6 +753,7 @@ class AgentCoreService:
         """
 
         original = self.get(session_id)
+        isolated = copies.of_chat(chat_id) or copies.of_repo(original.repo_id)
         new_id = store.new_id()
         store.insert_session(
             {
@@ -701,7 +762,8 @@ class AgentCoreService:
                 "title": original.title,
                 "mode": original.mode,
                 "project_id": original.project_id,
-                "repo_id": original.repo_id,
+                "repo_id": None if isolated else original.repo_id,
+                "status": original.status,
                 "task_id": original.task_id,
                 "agent_definition_id": original.agent_definition_id,
                 "agent_definition_snapshot": original.agent_definition_snapshot,
@@ -710,8 +772,8 @@ class AgentCoreService:
                 "executor": original.executor,
                 "external_models": original.external_models,
                 "external_efforts": original.external_efforts,
-                "external_session_id": original.external_session_id,
-                "external_meta": original.external_meta,
+                "external_session_id": None if isolated else original.external_session_id,
+                "external_meta": {} if isolated else original.external_meta,
                 "handoff": original.handoff,
                 "chat_id": chat_id,
                 "anchor_message_id": anchor_message_id,
@@ -723,10 +785,7 @@ class AgentCoreService:
                 "updated_at": original.created_at,
             }
         )
-        # insert_session's column list has no room for a run's outcome -- it is
-        # shaped for a session that is only just starting. Backfilling these
-        # separately is what makes the clone read as already finished rather
-        # than as a fresh run silently stuck at "queued".
+        # These details of a finished run have no columns in the insert.
         store.update_session(
             new_id,
             {
@@ -755,6 +814,8 @@ class AgentCoreService:
                     "duration_ms": row["duration_ms"],
                 },
             )
+        if isolated:
+            return self.get(new_id)
         for row in store.list_file_snapshots(session_id):
             store.insert_file_snapshot(
                 {

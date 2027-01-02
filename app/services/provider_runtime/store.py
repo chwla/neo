@@ -235,6 +235,7 @@ def record_rate(
 ) -> None:
     from app.services.provider_runtime.rate_limits import window_key
 
+    sent = int(not blocked)  # one that had to wait never reached the provider
     conn = _connect()
     try:
         for seconds in (60, 86400):
@@ -245,8 +246,8 @@ def record_rate(
             ).fetchone()
             if row:
                 conn.execute(
-                    "UPDATE workspace_provider_rate_limits SET request_count=request_count+1,token_count=token_count+?,blocked_count=blocked_count+? WHERE id=?",
-                    (tokens, int(blocked), row["id"]),
+                    "UPDATE workspace_provider_rate_limits SET request_count=request_count+?,token_count=token_count+?,blocked_count=blocked_count+? WHERE id=?",
+                    (sent, tokens, int(blocked), row["id"]),
                 )
             else:
                 conn.execute(
@@ -258,7 +259,7 @@ def record_rate(
                         model,
                         start,
                         seconds,
-                        1,
+                        sent,
                         tokens,
                         int(blocked),
                         "{}",

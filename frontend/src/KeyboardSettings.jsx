@@ -203,7 +203,7 @@ export default function KeyboardSettings({ onConfigChange, platform = "other" })
       .catch(() => {
         if (!cancelled) {
           setError("Could not reach the server, so these are the shipped defaults."
-            + " They are still live -- but changes cannot be saved until it is back.");
+            + " They still work, but changes cannot be saved until it is back.");
         }
       });
     return () => { cancelled = true; };

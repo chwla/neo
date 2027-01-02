@@ -41,6 +41,7 @@ def preflight(
     handoff: str | None = None,
     repo_id: str | None = None,
     mode: str = "normal",
+    check_git: bool = True,
 ) -> None:
     """Raise :class:`ExternalAgentError` if this run cannot legitimately start.
 
@@ -58,13 +59,13 @@ def preflight(
         # default: the refusal has to hold for the right reason even if a guest
         # profile somehow carried the preference.
         raise ExternalAgentError(
-            "External engines need a profile of your own. Create one to run them."
+            "Coding apps need a profile of your own. Create one to use them."
         )
 
     if not chat_prefs.external_agents_enabled():
         raise ExternalAgentError(
-            "External engines are off for this profile. Turn them on from the engine "
-            "picker in Agent mode."
+            "Coding apps are switched off for this profile. Turn them on in Settings, under "
+            "Coding apps."
         )
 
     from app.services.external_agents import chain as external_chain
@@ -92,13 +93,14 @@ def preflight(
         if not handoff and lend.possible(executor, mode):
             return  # it works in the person's apps, from an empty folder of its own
         raise ExternalAgentError(
-            "Attach a folder to this chat first -- an external agent works in a repository."
+            "Attach a folder to this chat first. A coding app works in a folder."
         )
 
     from app.services.agent_core.workspace import repo_root
     from app.services.external_agents.snapshot import ensure_git_worktree
 
-    ensure_git_worktree(repo_root(repo_id))
+    if check_git:
+        ensure_git_worktree(repo_root(repo_id))
 
 
 __all__ = ["preflight"]

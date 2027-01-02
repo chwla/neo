@@ -12,13 +12,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app.services.agent_core import store
+from app.services.agent_core import copies, store
 from app.services.agent_core.approvals import arguments_hash
 from app.services.agent_core.loop import AgentLoop, resume_after_approval
 from app.services.agent_core.tool_protocol import ModelTurn
 from app.services.agent_core.tools import files
 from app.services.agent_core.types import Evidence, StopVerdict, ToolCall
 from app.services.disclosure import public
+from app.services.files.store import initialize_workspace_file_tables
 
 
 class CompletionChecks(unittest.TestCase):
@@ -38,6 +39,9 @@ class CompletionChecks(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         store.initialize_agent_core_tables()
+        copies.initialize_tables()
+        with patch("app.services.files.store._db_path", store._db_path):
+            initialize_workspace_file_tables()
         self.sid = store.new_id()
         now = store.now_iso()
         store.insert_session({

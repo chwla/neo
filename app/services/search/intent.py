@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import logging
 import re
-from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING
+from difflib import get_close_matches
+from typing import TYPE_CHECKING, Literal
 
-from app.services.current_time import today_for_prompt
+from app.services import text_task
+from app.services.current_time import now_here, today_for_prompt, today_here
 from app.services.disclosure import Label, join, label_of, public, to_json
 from app.services.llm import GenerationCancelled, LLMMessage
 from app.services.provider_runtime.scheduler import Preempted
+from app.services.search import exact, forecast, money, places
 from app.services.search.long_input import decision_text, request_text
 from app.services.search.query_guard import QueryGuard
 from app.services.search.types import ResolvedSearchIntent, SearchIntentKind
@@ -129,7 +131,10 @@ _CURRENT_STATUS = re.compile(
 )
 #: The user speaking about themselves: "a friend I haven't seen recently", "the latest time
 #: I can drink coffee", "why hasn't my starter risen yet" are not about the world now.
-_FIRST_PERSON = re.compile(r"\b(?:i|i'm|im|i've|ive|i'd|my|me|mine|we|our|us)\b", re.IGNORECASE)
+#: "The US" is a country.
+_FIRST_PERSON = re.compile(
+    r"\b(?:i|i'm|im|i've|ive|i'd|my|me|mine|we|our|(?<!the )(?-i:us))\b", re.IGNORECASE
+)
 _CLAUSE_EDGE = re.compile(r"[.?!;,]")
 
 
@@ -150,6 +155,47 @@ def current_status_cue(text: str) -> str | None:
     return None
 
 
+_MAY_I_ASK = (
+    r"^(?:(?:hey|hi|hello|ok|so|and|neo|please|tell me|do you know|can you tell me)\b[\s,]*)*"
+)
+_HOLDS_OFFICE = re.compile(
+    rf"{_MAY_I_ASK}who(?:['\u2019]?s| is| are) [^?.!\n]{{0,80}}?\b(president|prime minister|pm|"
+    r"minister|chancellor|mayor|governor|senator|king|queen|emperor|pope|ceo|"
+    r"chair(?:man|woman|person)|head of \w+|chief \w+|speaker|ambassador|captain|coach|"
+    r"champions?)\b(?! in \d)", re.I,
+)
+_FALLS_ON = re.compile(
+    rf"{_MAY_I_ASK}(when is|when['\u2019]s|(?:what|which) (?:date|day) is|how many days to|"
+    r"how (?:many days|long) (?:is it |are there |left )?(?:until|till)) (?:the next )?"
+    r"(?!.*\b(?:time|best|it|that|this|he|she|they|safe|better|ready|there)\b)(?!an? )"
+    r"[^\W\d_][\w'\u2019-]*(?: [\w'\u2019-]+){0,3}[\s?.!]*$", re.I,
+)
+
+
+_JUST_NOW = r"(?:yesterday|today|tonight|last night|this morning|last week|last weekend)"
+_JUST_HAPPENED = re.compile(
+    rf"{_MAY_I_ASK}(?:"
+    rf"who (won|is winning|beat|lost|scored|is playing|plays|played|got elected)\b[^.?!\n]{{0,80}}"
+    rf"\b{_JUST_NOW}\b[^.?!\n]{{0,60}}|"
+    rf"(?:what|how)(?:['\u2019]?s| is| are| was| were| did) [^.?!\n]{{0,60}}?"
+    r"\b(scores?|results?|headlines)\b[^.?!\n]{0,40}?"
+    rf"\b(?:{_JUST_NOW}|match|game|race|election|final|cup|league)\b[^.?!\n]{{0,60}}|"
+    r"what happened (?:in|to|at|with) [^.?!\n]{1,60} "
+    rf"({_JUST_NOW}))[\s?!.]*$", re.I,
+)
+
+
+def changes_with_time(text: str) -> str | None:
+    """Who holds an office, on which day a festival falls, and who won yesterday: a model has
+    learned it once, and it was different by then."""
+
+    happened = _JUST_HAPPENED.match(text)
+    if happened is not None and not _FIRST_PERSON.search(text):
+        return next(word for word in happened.groups() if word)
+    found = _HOLDS_OFFICE.match(text) or _FALLS_ON.match(text)
+    return found[1] if found is not None and not _FIRST_PERSON.search(text) else None
+
+
 def is_bare_search_command(query: str) -> bool:
     """Whether ``query`` only asks to search, without saying for what."""
 
@@ -165,11 +211,35 @@ _CURRENT_WEB_SIGNAL = re.compile(
 _LOCAL_DATETIME = re.compile(
     r"(?:"
     r"\b(?:what(?:'s| is)|tell me|show me)\s+(?:the\s+)?"
-    r"(?:current\s+)?(?:date|time|day)(?:\s+(?:today|now))?\b|"
-    r"\bwhat\s+date\s+is\s+it\b|"
-    r"\bwhat\s+time\s+is\s+it\b|"
+    r"(?:current\s+|exact\s+|local\s+)?(?:date|time|day)(?:\s+(?:today|now))?\b|"
+    r"\bwhat\s+(?:date|time)\s+(?:is\s+it|it\s+is)\b|"
+    r"\bwhat\s+the\s+(?:date|time)\s+is\b|"
+    r"\bwhat\s+day\s+(?:of\s+the\s+week\s+)?is\s+(?:it|today)\b|"
     r"\btoday(?:'s| is the)?\s+date\b"
     r")",
+    re.IGNORECASE,
+)
+#: What may stand around that question without asking for anything more.
+_BESIDE = (
+    r"(?:right now|now|today|currently|at the moment|at present|please|here|exactly|for me|is it|"
+    r"it is|hi|hello|hey|neo|ok|okay|so|also|thanks|thank you|can you|could you|do you know|"
+    r"tell me|what is|what's|(?:and|or)(?: the)? (?:date|time|day)|\W)"
+)
+_BEFORE_CLOCK = re.compile(rf"^(?:{_BESIDE}|and\b|\s)*$", re.IGNORECASE)
+_AFTER_CLOCK = re.compile(
+    rf"^(?:{_BESIDE}|\s)*?(?:\b(?:in|at|over in|for)\s+(?P<place>[^\d?!;:]{{2,80}}?))?"
+    rf"(?:{_BESIDE}|\s)*$",
+    re.IGNORECASE,
+)
+#: The same said shorter: "time in Tokyo", "current time in Berlin".
+_CLOCK_THERE = re.compile(
+    r"^(?:the\s+)?(?P<sure>(?:current|exact|local)\s+)?(?:date\s+and\s+time|time|date)\s+"
+    r"(?:right\s+now\s+|now\s+)?in\s+(?P<place>[^\d?!;:]{2,80}?)(?:\s+(?:right\s+)?now)?[\s?!.]*$",
+    re.IGNORECASE,
+)
+#: After an answer about one place: "and in Mumbai?", "what about London?"
+_CLOCK_NEXT = re.compile(
+    r"^(?:(?:and|or|what about|how about)\s+)+(?P<sure>in\s+)?(?P<place>[^\d?!;:]{2,80}?)[\s?!.]*$",
     re.IGNORECASE,
 )
 _WEATHER_SIGNAL = re.compile(
@@ -266,24 +336,6 @@ _QUICK_LOCAL_TASK = re.compile(
     re.IGNORECASE,
 )
 
-_CURRENCY_CODES = {
-    "dollar": "USD",
-    "dollars": "USD",
-    "usd": "USD",
-    "rupee": "INR",
-    "rupees": "INR",
-    "inr": "INR",
-    "euro": "EUR",
-    "euros": "EUR",
-    "eur": "EUR",
-    "pound": "GBP",
-    "pounds": "GBP",
-    "gbp": "GBP",
-    "yen": "JPY",
-    "jpy": "JPY",
-}
-_CURRENCY_TOKEN = r"(?:USD|INR|EUR|GBP|JPY|dollars?|rupees?|euros?|pounds?|yen)"
-
 #: The capabilities the router may choose between, each with the one line the
 #: router is told about it. A route whose capability is disabled is left out of
 #: the prompt entirely, so the router can only choose what can actually run.
@@ -363,45 +415,31 @@ def route_decision_prompt(
     enabled = [route for route in ROUTER_ROUTES if route in set(routes) or route == "direct"]
     choices = "|".join(enabled)
     return (
-        "You are Neo's request router. Choose the capability that should handle the "
-        "user's latest message. You get the message and, when present, a short excerpt of "
-        "the conversation before it.\n"
+        "You are Neo's request router. Choose what should handle the user's latest message. "
+        "A short excerpt of the conversation before it may come with it.\n"
         f"Today's date is {today or today_for_prompt()}. Interpret years relative to this date.\n\n"
         "Return exactly one JSON object and nothing else:\n"
-        f'{{"route": "{choices}", "query": "<standalone web search query, only when route '
-        'is web, otherwise empty>", "place": "<the place named for weather, only when route '
-        'is weather, otherwise empty>"}\n\n'
+        f'{{"route": "{choices}", "query": "<web search query, only for web, otherwise '
+        'empty>", "place": "<the place named, only for weather, otherwise empty>"}\n\n'
         "Routes:\n" + "\n".join(_ROUTE_LINES[route] for route in enabled) + "\n\n"
         "Decide from what an accurate answer requires:\n"
-        "- If it depends on information that is live, current, local, niche, or likely to "
-        "have changed since you were trained, choose the capability that provides it.\n"
-        "- If sources would materially improve factual correctness, choose web.\n"
-        "- If the user says they keep seeing or hearing about something, or calls it new, "
-        "trending, viral or recent, they want current information about a specific thing: "
-        "choose web.\n"
-        "- A name or phrase you do not recognise, or one that could be a recent product, "
-        "tool, project, title or event, needs web.\n"
-        "- Asking what is up, going on, new or happening with something asks for its latest "
-        "news, releases and plans, not its background or history: choose web.\n"
-        "- Asking whether something the user saw or heard about is real, current or common "
-        "needs web.\n"
-        "- If any part of the message needs current information (whether something exists "
-        "or is in use yet, its latest status, recent approvals or releases), choose web, even "
-        "when the rest asks for an explanation.\n"
-        "- If it can be answered reliably from general knowledge or the conversation, "
-        "choose direct. Explaining a well-established concept stays direct.\n"
-        "- Whether the request is an action or a question matters: actions on the user's "
-        "own schedule are calendar.\n"
-        "- Your own uncertainty is not a reason to choose or to avoid any route.\n"
-        "- Never choose a route because of a single topic word.\n\n"
-        'Use the excerpt to resolve references such as "it", "that one", "what '
-        'about ..." and short agreements; agreeing to an offer to search means web, about '
-        "the earlier question. A follow-up continues the earlier request: after a question "
-        'about the latest releases, news or developments of one thing, "what about" '
-        "another thing asks the same about it. For web, write a query that stands alone. "
-        "Keep the exact name or phrase the user uses for the thing they ask about, even when "
-        "it looks like ordinary words, fixing only obvious typos; keep numbers exactly; and "
-        "include no personal details unless the user asked to search for them.\n\n"
+        "- web if any part of it is live, current, local, niche or likely to have changed "
+        "since you were trained, or would be more correct with sources, even when the rest "
+        "asks for an explanation.\n"
+        "- web if the user asks what is new or going on with something, keeps seeing or "
+        "hearing about it, or asks whether it is real, in use or current.\n"
+        "- web for a name or phrase you do not recognise, or that could be a recent product, "
+        "tool, project, title or event.\n"
+        "- calendar for anything in the user's own schedule, also when they only state it.\n"
+        "- direct if general knowledge or the conversation answers it reliably. Explaining a "
+        "well-established concept stays direct.\n"
+        "- Never choose a route because of a single topic word, or because you are unsure.\n\n"
+        'Use the excerpt to resolve "it", "that one", "what about ..." and short agreements: '
+        "a follow-up continues the earlier request, and agreeing to an offer to search means "
+        "web, about the earlier question. A web query stands alone, keeps the exact name or "
+        "phrase the user uses, even when it looks like ordinary words, fixing only obvious "
+        "typos, keeps numbers exactly, and has no personal details unless the user asked to "
+        "search for them.\n\n"
         "Examples (placeholders stand for whatever the user actually says):\n"
         + "\n".join(_ROUTE_EXAMPLES[route] for route in enabled if route in _ROUTE_EXAMPLES)
         + "\n"
@@ -472,10 +510,312 @@ JSON: {"location": "<the place name, capitalised>"}
 _WEATHER_LOCATION_JSON = re.compile(r"\{\s*\"location\".*?\}", re.DOTALL)
 
 
+#: The time is asked, and something after it: "What time is it, and is that late for coffee?"
+_CLOCK_AND_MORE = re.compile(
+    r"\b(?:what\s+time\s+(?:is\s+it|it\s+is)|what(?:'s|\s+is)\s+the\s+time)(?:\s+(?:right\s+)?now)?"
+    r"\s*(?:[,.?!;]|\band\b|\bor\b)\s*\w",
+    re.IGNORECASE,
+)
+#: "and the weather there?", "how is the weather there tomorrow?", "and tomorrow?"
+_WEATHER_NEXT = re.compile(
+    r"^(?:and|or|so|what about|how about|what(?:'s| is| will)|how(?:'s| is| will)|\s)*"
+    r"(?:(?:the\s+)?(?:weather|forecast|temperature)(?:\s+(?:be|like))*"
+    r"(?:\s+(?P<there>(?:over\s+)?there)|\s+(?:today|tomorrow|now))*|(?P<day>today|tomorrow))[\s?!.]*$",
+    re.IGNORECASE,
+)
+_AGREES = re.compile(
+    r"^(?:yes|yeah|yep|yup|sure|ok|okay|correct|right|exactly|please|there|i do|of course)\b"
+    r"(?:[\s,.!]*(?:please|there|thanks?|i do|that one))*[\s.!]*$",
+    re.I,
+)
+#: What a small model takes for a place. There is a town that is called There.
+_NO_PLACE = re.compile(r"\s*(?:over |out |up |down )?(?:t?here|home|outside|it|that)\b", re.I)
+#: An answer to "Which place should I check the weather for?"
+_ONLY_A_PLACE = re.compile(
+    r"^(?!.*\b(?:no|not|never|nothing|none|forget|stop|cancel|thanks?|ok|okay|yes|sure|what|why|how|"
+    r"who|where|when|i|my|me|you|it|that|this)\b)[^\d?!:;/\\]{2,60}$",
+    re.IGNORECASE,
+)
+
+
+#: What no name of a place has in it. "Our Wi-Fi password is BlueMaple" and "tell me a joke" change
+#: the subject, and must not reach a map on the web as the name of a town.
+_NO_NAME = re.compile(
+    r"\b(?:is|are|was|were|be|been|has|have|had|do|does|did|can|could|would|should|must|our|ours|"
+    r"your|his|her|their|we|he|she|they|them|us|an|or|but|with|about|for|from|please|passwords?|"
+    r"passcode|pin|tell|give|show|write|translate|make|find|search|explain|summari[sz]e|help|play|"
+    r"calculate|remind|send|call|create|draw|let|let's|use|check|set|start|add)\b",
+    re.I,
+)
+_SMALL_IN_NAMES = frozenset(
+    "a al am an auf bei d da de del della den der des di do du e el en et im in la las le les los "
+    "ob of on san sur the unter upon van vor y".split()
+)
+
+
+def _may_be_a_place(said: str) -> bool:
+    """Whether a bare reply can be the name of a place at all. It is asked of a service on the
+    web, so what is plainly something else stays here."""
+
+    name = said.strip(" .,?!")
+    if places.known(name) is not None:
+        return True
+    words = name.replace(",", " ").split()
+    if not 0 < len(words) <= 5 or _NO_NAME.search(name) or QueryGuard().refuses(name):
+        return False
+    return len(words) <= 4 or all(
+        word[:1].isupper() or word.casefold() in _SMALL_IN_NAMES for word in words
+    )
+
+
+def _named_in(query: str, place: str) -> bool:
+    """Whether the message names this place, be it with a slip of the pen: a small router also
+    gives places nobody spoke of."""
+
+    said, name = places.key(query).split(), places.key(place)
+    return name in said or any(
+        len(word) > 2 and get_close_matches(word, said, 1, 0.7) for word in name.split()
+    )
+
+
+#: The weather in Hindi written in Latin letters, German, Spanish, French, Italian, Portuguese,
+#: Dutch. "Clima" alone is the climate.
+_WEATHER_ELSEWHERE = re.compile(
+    r"\b(?:mausam|barish|wetter(?:bericht|vorhersage)?|"
+    r"(?:qu[e\u00e9] )?tiempo (?:hace|har[a\u00e1])|m[e\u00e9]t[e\u00e9]o|"
+    r"temps (?:fait|fera)[- ]t?-?il|(?:che )?tempo (?:fa|far[a\u00e0])|previs[a\u00e3]o do tempo|"
+    r"weerbericht|clima (?:de )?(?:hoy|ma[n\u00f1]ana|hoje|oggi))\b",
+    re.I,
+)
+_TOMORROW_ELSEWHERE = re.compile(
+    r"\b(?:kal|morgen|ma[n\u00f1]ana|demain|domani|amanh[a\u00e3])\b", re.I
+)
+_TODAY_ELSEWHERE = re.compile(
+    r"\b(?:aaj|abhi|heute|jetzt|hoy|ahora|aujourd['\u2019]hui|oggi|hoje|agora|vandaag)\b", re.I
+)
+#: Another day than today or tomorrow, which the weather service is not asked for.
+_ANOTHER_DAY = re.compile(
+    r"\b(?:parso\w*|hafte|tha|thi|war|woche\w*|(?:mon|diens|donners|frei|sams|sonn)tag|mittwoch|"
+    r"gestern|ayer|hier|ieri|ontem|semana|semaine|settimana|week(?:end)?|wochenende)\b", re.I,
+)
+#: "Mumbai mein", "in Berlin" with a small letter: a place all the same.
+_PLACE_ELSEWHERE = re.compile(
+    r"\b(?!yahan?\b|wahan?\b|ghar\b|kaisa\b|din\b)([^\W\d_]{3,}) (?:mein|me|main|ka|ke|ki)\b|"
+    r"\b(?:in|en|\u00e0|a|em|f\u00fcr) ([^\W\d_]{3,}(?: [^\W\d_]{3,})?)\W*$", re.I,
+)
+
+
+def _weather_elsewhere(query: str) -> tuple[str, str] | None:
+    """The place and the day of "kal mausam kaisa rahega Mumbai mein?"."""
+
+    if len(query) > 120 or not _WEATHER_ELSEWHERE.search(query) or _ANOTHER_DAY.search(query):
+        return None
+    day = "tomorrow" if _TOMORROW_ELSEWHERE.search(query) else "today"
+    rest = query
+    for said in (_WEATHER_ELSEWHERE, _TOMORROW_ELSEWHERE, _TODAY_ELSEWHERE):
+        rest = said.sub(" ", rest)
+    rest = _SPACE.sub(" ", rest).strip()
+    if rest.startswith(query[:3]):
+        rest = rest[:1].lower() + rest[1:]  # the capital that every sentence begins with
+    found = re.findall(r"(?<![\w-])[A-Z\u00c0-\u00de][\w'-]+(?: [A-Z\u00c0-\u00de][\w'-]+)*", rest)
+    if not found:
+        found = [first or last for first, last in _PLACE_ELSEWHERE.findall(rest)]
+    return (found[0], day) if len(found) == 1 else None
+
+
+def _clock_question(query: str, previous: ResolvedSearchIntent | None) -> str | None:
+    """Where the clock is that is asked about: "" for the person's own, ``None`` for another
+    question. "What time is it, and is that late for coffee?" is one for the chat model."""
+
+    asked = _LOCAL_DATETIME.search(query)
+    if asked is not None and _RELEASE_SIGNAL.search(query) is None:
+        rest = query[asked.end() :]
+        if re.fullmatch(r"\s+there(?:\s+(?:right\s+)?now)?[\s?!.]*", rest, re.IGNORECASE):
+            return (previous.location or None) if previous is not None else None
+        after = _AFTER_CLOCK.match(rest)
+        if after is None or _BEFORE_CLOCK.match(query[: asked.start()]) is None:
+            return None
+        return (after.group("place") or "").strip(" .,")
+    there, next_one = _CLOCK_THERE.match(query), False
+    if there is None and previous is not None and previous.kind is SearchIntentKind.LOCAL_DATETIME:
+        there = _CLOCK_NEXT.match(query)
+        next_one = there is not None
+        wide = places.known(previous.location or "")
+        if there is None and wide is not None and len(wide.zones) > 1 and places.known(query):
+            return query.strip(" .,?!")  # the city, after "which city do you mean?"
+    if there is None:
+        return None
+    place = there.group("place").strip(" .,")
+    capitals = next_one and place[:1].isupper()
+    if there.group("sure") or capitals or all(
+        places.known(name) for name in places.several(place)
+    ):
+        return place
+    return None
+
+
+#: "What am I allergic to?", "When is my wedding?", "Do I like coffee?": only the person knows.
+#: "Do I need a visa?" and "what do I do about ants?" ask about the world.
+_ABOUT_ME = re.compile(
+    r"^(?:(?:hi|hey|ok|so|neo|and|but|please)\b[\s,]*)*(?:"
+    r"(?:what|which|who|where|when|how)\b(?:\s+[\w'-]+){0,3}?\s+(?:am|was|do|did|have|had)\s+i\b|"
+    r"(?:am|was|do|did|have|had)\s+i\b|"
+    r"(?:what|who|where|when|which|how\s+\w+)(?:'s|\s+(?:is|are|was|were))\s+(?:my|mine)\b"
+    r")(?!\s+(?:need|have\s+to|do|get|make|use|say|fix|find|qualify|owe|pay|supposed|allowed|"
+    r"eligible|entitled|apply|know\s+(?:if|that|whether))\b)",
+    re.I,
+)
+
+
+_TELLS_OF_ME = re.compile(
+    r"^(?:(?:hi|hey|hello|ok|so|neo|and|but|please|help)\b[\s,!.]*)*"
+    r"(?:i|i'm|im|i've|my|we|our)\b",
+    re.I,
+)
+_WANTS_TO_KNOW = re.compile(
+    r"[?\d]|\b(?:need|want|wanna|look(?:ing)?|search|find|wonder(?:ing)?|know|would|should|could|"
+    r"how|what|when|where|which|who|whose|why|whether|if|heard|read|saw|news|buy|book|recommend\w*|"
+    r"tell|show|compare|error|version|update\w*)\b",
+    re.I,
+)
+
+
+def only_tells_of_me(query: str) -> bool:
+    """"I have chest pain and my left arm hurts": told to somebody, and asked of no website."""
+
+    said = request_text(query).replace("\u2019", "'")
+    return bool(
+        len(said) <= 300 and _TELLS_OF_ME.match(said) and not _WANTS_TO_KNOW.search(said)
+        and not _CURRENT_WEB_SIGNAL.search(said) and current_status_cue(said) is None
+    )
+
+
+def asks_about_me(query: str) -> bool:
+    """Whether this asks for a fact about the person, and not for how things stand now."""
+
+    asked = request_text(query).replace("\u2019", "'")
+    return bool(
+        len(asked) <= 200 and _ABOUT_ME.match(asked)
+        and not _CURRENT_WEB_SIGNAL.search(asked) and current_status_cue(asked) is None
+    )
+
+
+_KIND_WORDS = (
+    r"(?:e-?mail|letter|message|text|note|card|invitation|poem|haiku|limerick|song|lyrics|story|"
+    r"fairy ?tale|speech|toast|wish|greeting|caption|tweet|post|bio|apology|reply|excuse|joke|"
+    r"riddle|pun|dialogue|rhyme|slogan|compliment|thank[- ]you)"
+)
+#: Made up, not looked up: "write a short email to my landlord", "three names for a cat".
+_MADE_UP = re.compile(
+    r"^(?:(?:please|hey|hi|ok|neo|can you|could you|would you|i need|i want|help me|give me|"
+    r"suggest|think of|find|find me|come up with|make up|invent|tell me|tell|write|write me|draft|"
+    r"compose|create|make|make me|show me|what(?:['\u2019]s| is| are))\b[\s,]*)+"
+    r"(?:(?:to|an?|the|some|any|few|another|more|other|one|two|three|four|five|six|seven|eight|"
+    rf"nine|ten|\d{{1,2}}|(?!of\b)[a-z-]+)\s+){{0,4}}?"
+    rf"(?:{_KIND_WORDS}s?\b(?! (?:of|from|by|board)\b)|"
+    r"(?:nick)?names? for\b|titles? for\b|ideas? for an?\b)",
+    re.I,
+)
+_LOOKED_UP = re.compile(
+    r"\b(?:search|google|online|web(?:site)?|internet|sources?|according|look up|famous|real|"
+    r"official|20[2-9]\d)\b|https?:",
+    re.I,
+)
+
+
+def made_up(query: str) -> bool:
+    """Whether words alone answer this, so that no page on the web has to be read for it."""
+
+    asked = request_text(query)
+    found = _MADE_UP.match(asked)
+    if found is not None and re.search(r"\b(?:write|draft|compose)\b", found[0], re.I):
+        # "Write a message to my boss that I am sick today" tells when, and asks for no news.
+        asked = re.sub(
+            r"\b(?:today|yesterday|tomorrow|tonight|this week|right now|currently|current|"
+            r"available|availability|schedule)\b(?!['\u2019]s)", " ", asked, flags=re.I,
+        )  # fmt: skip
+    return bool(
+        found is not None and not _LOOKED_UP.search(asked)
+        and not _CURRENT_WEB_SIGNAL.search(asked) and current_status_cue(asked) is None
+    )  # fmt: skip
+
+
 def asks_for_a_text(query: str) -> bool:
     """"Write a poem about music", "Translate this": done with words alone."""
 
-    return bool(_QUICK_LOCAL_TASK.search(request_text(query)))
+    return bool(_QUICK_LOCAL_TASK.search(request_text(query)) or text_task.split(query))
+
+
+#: What a file of words or a table is called. Pictures, slides and sound are others.
+_FILE = (
+    r"(?:pdfs?|excel|xlsx?|spreadsheets?|csv|docx?|word(?=\s+(?:doc\w*|files?))|"
+    r"word(?=\s*(?:[.,!?:;]|please\b|format\b|$)))\b"
+    r"(?!\s+(?:formula\w*|macros?|functions?|scripts?|parser|reader|viewer|commands?|code|editor|"
+    r"converter|app|apps|program\w*|course|class|tutorial|skills?))"
+)
+_MAKES = (
+    r"^(?:(?:hi|hey|ok|so|neo|and|now|then|please|can|could|would|will|you|i|i'd|like|need|want|to|"
+    r"have)\b[\s,]*)*"
+)
+_ASKS_FOR_A_FILE = re.compile(
+    _MAKES + r"(?:(?:create|make|generate|give|write|prepare|build|do|get)\s+(?:(?:me|us)\s+)?)?"
+    rf"(?:an?|the|one|another)\s+(?:[\w-]+\s+){{0,3}}?{_FILE}|"
+    r"^(?:an?\s+)?(?:pdf|excel\s+(?:sheet|file|table)|spreadsheet|word\s+(?:doc\w*|file))\s+"
+    r"(?:for|of|with|about)\s|"
+    + _MAKES + r"(?:create|make|generate|give|export|save|write|turn|convert|put|prepare|list|send|"
+    r"download|show)\b(?:(?!\b(?:how|script|program|code|function|formula|app|python|sure)\b)"
+    rf"[^\n?]){{0,200}}?\s(?:as|in|into|to)\s+(?:an?\s+|the\s+)?(?:\w+\s+)?{_FILE}",
+    re.I,
+)  # fmt: skip
+_IS_A_TABLE = re.compile(r"\b(?:excel|xlsx?|spreadsheets?|csv)\b", re.I)
+
+
+def asks_for_a_file(query: str) -> Literal["", "pdf", "word", "excel"]:
+    """"Make me an Excel sheet of my expenses": which kind of file somebody wants, if any."""
+
+    found = _ASKS_FOR_A_FILE.match(request_text(query).replace("\u2019", "'"))
+    if found is None:
+        return ""
+    if _IS_A_TABLE.search(found[0]):
+        return "excel"
+    return "pdf" if re.search(r"\bpdfs?\b", found[0], re.I) else "word"
+
+
+_TRANSLATES = re.compile(
+    r"translat|\b(?:\u00fcbersetz|tradu|vertaal|przet\u0142umacz|anuvad)|перев|अनुवाद|翻[译譯訳]|번역",
+    re.I,
+)
+#: Words of nearly every English sentence that hardly any other language has.
+_ENGLISH = re.compile(
+    r"\b(?:the|what|how|why|when|where|who|which|are|does|did|could|you|my|it|of|to|for|and|with|"
+    r"this|that|please|should|would|have|has|not|from|your|be|give|tell|make|write|explain|show|"
+    r"help|best|i'm|it's)\b",
+    re.I,
+)
+
+
+def in_another_language(query: str) -> bool:
+    """Whether this is written in another language than English, as far as its words tell."""
+
+    said = request_text(query).replace("\u2019", "'")
+    words = re.findall(r"[^\W\d_]{2,}", said)
+    return bool(
+        len(said) <= 600 and (len(words) >= 3 or any(ord(letter) > 0x36F for letter in said))
+        and not _ENGLISH.search(said) and not _TRANSLATES.search(said)
+    )
+
+
+_NEWS = re.compile(
+    r"\b(?:news|headlines?|nachrichten|noticias|not\u00edcias|nouvelles|actualit\u00e9s|notizie|nieuws|"
+    r"khabar(?:e|en)?|samachar)\b|समाचार|ख़?बर|新闻|ニュース|뉴스|новости",
+    re.I,
+)
+
+
+def asks_for_news(query: str) -> bool:
+    """Whether only what is written today can answer this."""
+
+    return bool(_NEWS.search(request_text(query)) and not asks_for_a_text(query))
 
 
 class SearchIntentResolver:
@@ -513,6 +853,12 @@ class SearchIntentResolver:
                 decision_source="structured",
             )
 
+        if text_task.split(original) is not None:
+            return self._result(
+                SearchIntentKind.NONE, original, cleaned,
+                "Works on a text that stands in the message.", 0.99, route="direct",
+                timezone=timezone, locale=locale, decision_source="structured",
+            )  # fmt: skip
         if _EXPLICIT_REMEMBER_COMMAND.search(cleaned):
             return self._result(
                 SearchIntentKind.NONE,
@@ -570,13 +916,15 @@ class SearchIntentResolver:
                 decision_source="structured",
             )
 
-        if _LOCAL_DATETIME.search(cleaned) and not _RELEASE_SIGNAL.search(cleaned):
+        clock = _clock_question(cleaned, previous)
+        if clock is not None:
             return self._result(
                 SearchIntentKind.LOCAL_DATETIME,
                 original,
                 cleaned,
                 "Current date/time can be resolved from a validated local timezone.",
                 0.99,
+                location=clock or None,
                 timezone=timezone,
                 locale=locale,
                 decision_source="structured",
@@ -685,15 +1033,86 @@ class SearchIntentResolver:
                 route="connector",
                 **context,
             )
-        if _LOCAL_DATETIME.search(cleaned) and not _RELEASE_SIGNAL.search(cleaned):
+        between = places.between(cleaned) or places.apart(cleaned)
+        clock = between.there if between is not None else _clock_question(cleaned, previous)
+        if clock is not None:
             return self._result(
                 SearchIntentKind.LOCAL_DATETIME,
                 query,
                 cleaned,
                 "Current date/time can be resolved from a validated local timezone.",
                 0.99,
+                location=clock or None,
                 decision_source="structured",
                 route="time",
+                **context,
+            )
+        if (there := _weather_elsewhere(cleaned)) is not None:
+            return self._result(
+                SearchIntentKind.WEATHER,
+                query,
+                f"Weather in {there[0]} {there[1]}",
+                "Asks for the weather at a place, in another language.",
+                0.97,
+                location=there[0],
+                date=there[1],
+                decision_source="structured",
+                route="weather",
+                **context,
+            )
+        if forecast.about_the_thing(cleaned):
+            return self._result(
+                SearchIntentKind.NONE,
+                query,
+                cleaned,
+                "Asks what the word means, which every chat model knows.",
+                0.95,
+                decision_source="structured",
+                route="direct",
+                **context,
+            )
+        weather = forecast.asked(cleaned, today_here(timezone))
+        place = weather.place if weather is not None else ""
+        if weather is not None and not place and previous is not None and previous.location:
+            if previous.kind is not SearchIntentKind.WEATHER:
+                weather = None  # "and the weather?", after the time in Tokyo
+            else:
+                place = previous.location
+        if weather is not None:
+            return self._result(
+                SearchIntentKind.WEATHER,
+                query,
+                forecast.query(weather.about, place, weather.days) if place else cleaned,
+                "Asks for the weather, and for nothing else.",
+                0.97,
+                location=place or None,
+                date=weather.days,
+                decision_source="structured",
+                route="weather",
+                **context,
+            )
+        if exact.answer(cleaned, now_here(timezone)) is not None:
+            return self._result(
+                SearchIntentKind.EXACT,
+                query,
+                cleaned,
+                "Arithmetic or a date, which is calculated.",
+                0.99,
+                decision_source="structured",
+                route="exact",
+                **context,
+            )
+        if _CLOCK_AND_MORE.search(cleaned) and not (
+            _WEATHER_SIGNAL.search(cleaned) or _QUICK_CAPABILITY_CUE.search(cleaned)
+        ):
+            return self._result(
+                SearchIntentKind.NONE,
+                query,
+                cleaned,
+                "Asks the time and more; the chat model is told what the clock shows.",
+                0.95,
+                decision_source="structured",
+                route="direct",
                 **context,
             )
         currency = self._currency_intent(cleaned, previous)
@@ -727,6 +1146,101 @@ class SearchIntentResolver:
                 route="web",
                 **context,
             )
+        return None
+
+    def resolve_follow_up(
+        self,
+        query: str,
+        previous: ResolvedSearchIntent | None,
+        *,
+        timezone: str | None = None,
+        locale: str | None = None,
+        said_before: str = "",
+    ) -> ResolvedSearchIntent | None:
+        """A short question that goes on from the clock, the weather or the exchange asked about
+        just before: "and in Mumbai?", "and tomorrow?", "and in euros?", or only the place, after
+        Neo asked for it. ``None`` for every other message. No model is called here."""
+
+        if said_before and (
+            whole := exact.goes_on(query, said_before, now_here(timezone))
+        ) is not None:
+            return self._result(
+                SearchIntentKind.EXACT, query, whole,
+                "Goes on from what was calculated before.", 0.97, route="exact",
+                timezone=timezone, locale=locale, decision_source="structured",
+            )  # fmt: skip
+        if previous is not None and previous.kind is SearchIntentKind.EXACT and (
+            whole := exact.asked_again(query, previous.resolved_query, now_here(timezone))
+        ) is not None:
+            return self._result(
+                SearchIntentKind.EXACT, query, whole,
+                "Asks what was calculated before with one thing changed.", 0.97, route="exact",
+                timezone=timezone, locale=locale, decision_source="structured",
+            )  # fmt: skip
+        if previous is None or not _is_single_request(query) or previous.kind not in {
+            SearchIntentKind.LOCAL_DATETIME, SearchIntentKind.WEATHER, SearchIntentKind.CURRENCY
+        }:  # fmt: skip
+            return None
+        cleaned = _SPACE.sub(" ", query).strip()
+        common = {"timezone": timezone, "locale": locale, "decision_source": "structured"}
+        if previous.kind is SearchIntentKind.CURRENCY:
+            exchange = self._currency_intent(cleaned, previous)
+            return exchange and exchange.model_copy(update={"route": "currency", **common})
+
+        before = forecast.about(previous.resolved_query) or "weather"
+
+        def weather(place: str, day: str, about: str = before) -> ResolvedSearchIntent:
+            return self._result(
+                SearchIntentKind.WEATHER, query, forecast.query(about, place, day),
+                "Goes on from the weather or the place asked about before.", 0.97,
+                location=place, date=day, route="weather", **common,
+            )  # fmt: skip
+
+        if previous.entity and not previous.location:  # Neo asked "do you mean ...?"
+            other = re.sub(r"^no\b[\s,.]*(?:i meant?\s+)?(?:in\s+)?", "", cleaned, flags=re.I)
+            place = previous.entity if _AGREES.match(cleaned) else (
+                other.strip(" .,?!") if _ONLY_A_PLACE.match(other) else ""
+            )
+            place = place if _may_be_a_place(place) else ""
+            if place and previous.kind is SearchIntentKind.WEATHER:
+                return weather(place, previous.date or "today")
+            if place:
+                return self._result(
+                    SearchIntentKind.LOCAL_DATETIME, query, cleaned,
+                    "Goes on from the clock or the place asked about before.", 0.97,
+                    location=place, route="time", **common,
+                )  # fmt: skip
+        said = _WEATHER_NEXT.match(cleaned)
+        if said is not None and previous.location and (
+            previous.kind is SearchIntentKind.WEATHER or said.group("there")
+        ):
+            day = "tomorrow" if "tomorrow" in cleaned.casefold() else "today"
+            return weather(previous.location, day, forecast.about(cleaned) or before)
+        there = forecast.asked_there(cleaned, today_here(timezone)) if previous.location else None
+        if there is not None:
+            return weather(previous.location, there.days, there.about)
+        if previous.kind is SearchIntentKind.WEATHER and previous.location:
+            days = forecast.more_days(cleaned, today_here(timezone))
+            if days is not None:
+                return weather(previous.location, days)
+        if previous.kind is SearchIntentKind.WEATHER:
+            there = _CLOCK_NEXT.match(cleaned)
+            place = there.group("place").strip(" .,") if there is not None else ""
+            if there is not None and not (
+                there.group("sure") or place[:1].isupper() or places.known(place)
+            ):
+                place = ""
+            if not previous.location and not place and _ONLY_A_PLACE.match(cleaned):
+                place = re.sub(r"^in\s+", "", cleaned, flags=re.IGNORECASE).strip(" .,?!")
+            if place and _WEATHER_SIGNAL.search(place) is None and _may_be_a_place(place):
+                return weather(place, previous.date or "today")
+        clock = _clock_question(cleaned, previous)
+        if clock:
+            return self._result(
+                SearchIntentKind.LOCAL_DATETIME, query, cleaned,
+                "Goes on from the clock or the place asked about before.", 0.97,
+                location=clock, route="time", **common,
+            )  # fmt: skip
         return None
 
     def resolve_without_model(
@@ -885,9 +1399,36 @@ class SearchIntentResolver:
                 _MODEL_CONFIDENCE,
                 **common,
             )
+        if route == "weather" and forecast.only_tells(cleaned):
+            return self._result(
+                SearchIntentKind.NONE,
+                query,
+                cleaned,
+                "Router: weather, but the message asks for nothing.",
+                _MODEL_CONFIDENCE,
+                **{**common, "route": "direct"},
+            )
+        if route == "weather" and forecast.of_another_time(cleaned):
+            return self._result(
+                SearchIntentKind.GENERAL_WEB,
+                query,
+                cleaned,
+                "Router: weather, but of a time that no forecast reaches.",
+                _MODEL_CONFIDENCE,
+                **{**common, "route": "web"},
+            )
         if route == "weather":
             weather = self._weather_intent(
-                cleaned, previous, llm, confirmed=True, place=place or None, original=query
+                cleaned,
+                previous,
+                llm,
+                confirmed=True,
+                place=(
+                    place
+                    if place and _named_in(query, place) and not _NO_PLACE.match(place)
+                    else None
+                ),
+                original=query,
             )
             if weather is not None:
                 return weather.model_copy(
@@ -904,7 +1445,7 @@ class SearchIntentResolver:
         # Only a message that is one short request: pasted code or a document may use the
         # same words ("currently", "latest") without asking about the world.
         if route == "direct" and _is_single_request(query):
-            cue = current_status_cue(cleaned)
+            cue = current_status_cue(cleaned) or changes_with_time(cleaned)
             if cue is not None:
                 # A message that also asks how things stand now ("... and whether any cars
                 # use them yet") cannot be answered from training data, however much of it
@@ -1005,70 +1546,24 @@ class SearchIntentResolver:
     def _currency_intent(
         self, query: str, previous: ResolvedSearchIntent | None
     ) -> ResolvedSearchIntent | None:
-        tokens = list(re.finditer(_CURRENCY_TOKEN, query, re.IGNORECASE))
-        prior_is_currency = previous is not None and previous.kind == SearchIntentKind.CURRENCY
-        if (
-            prior_is_currency
-            and not tokens
-            and not re.search(
-                r"\b(?:again|convert|conversion|currency|exchange|rate|same|"
-                r"what about|\d+(?:\.\d+)?)\b",
-                query,
-                re.IGNORECASE,
+        asked = money.asked(query)
+        if asked is None and previous is not None and previous.kind is SearchIntentKind.CURRENCY:
+            if previous.amount is None or not previous.from_currency or not previous.to_currency:
+                return None
+            asked = money.goes_on(
+                query, previous.amount, previous.from_currency, previous.to_currency
             )
-        ):
+        if asked is None:
             return None
-        has_currency_language = bool(
-            re.search(
-                r"\b(?:convert|conversion|exchange rate|worth|how much|currency)\b",
-                query,
-                re.IGNORECASE,
-            )
-        )
-        if len(tokens) < 2 and not prior_is_currency:
-            return None
-        if not has_currency_language and not prior_is_currency:
-            return None
-
-        amount_match = re.search(
-            rf"(?P<amount>\d+(?:\.\d+)?)\s*(?P<currency>{_CURRENCY_TOKEN})\b",
-            query,
-            re.IGNORECASE,
-        )
-        amount = (
-            self._decimal(amount_match.group("amount"))
-            if amount_match
-            else (
-                previous.amount
-                if prior_is_currency and previous is not None and previous.amount is not None
-                else Decimal("1")
-            )
-        )
-
-        currencies = [self._currency_code(match.group(0)) for match in tokens]
-        from_currency = currencies[0] if currencies else None
-        to_currency = currencies[1] if len(currencies) > 1 else None
-        if prior_is_currency:
-            from_currency = from_currency or previous.from_currency
-            to_currency = to_currency or previous.to_currency
-            if len(currencies) == 1 and currencies[0] == previous.from_currency:
-                to_currency = previous.to_currency
-            elif len(currencies) == 1 and currencies[0] == previous.to_currency:
-                from_currency = previous.from_currency
-                to_currency = currencies[0]
-
-        if from_currency is None or to_currency is None or from_currency == to_currency:
-            return None
-        resolved = f"Convert {amount} {from_currency} to {to_currency}"
         return self._result(
             SearchIntentKind.CURRENCY,
             query,
-            resolved,
+            f"Convert {asked.amount} {asked.first} to {asked.second}",
             "Explicit currency conversion or contextual conversion follow-up.",
             0.98,
-            amount=amount,
-            from_currency=from_currency,
-            to_currency=to_currency,
+            amount=asked.amount,
+            from_currency=asked.first,
+            to_currency=asked.second,
         )
 
     def _weather_intent(
@@ -1094,7 +1589,14 @@ class SearchIntentResolver:
         explicit = confirmed or _WEATHER_SIGNAL.search(query) is not None
         if not explicit and not prior_is_weather:
             return None
+        if not confirmed and forecast.only_tells(query):
+            return None
 
+        whole, today = query, today_here()
+        days = forecast.days_in(query, today)
+        if days is not None:
+            query = forecast.without_days(query)  # "Goa next week" is no place
+            place = forecast.without_days(place) if place else None
         location: str | None = place.strip(" .,?!") if place and place.strip() else None
         matched_pattern_index: int | None = None
         for index, pattern in enumerate(
@@ -1175,11 +1677,14 @@ class SearchIntentResolver:
         if not location and not explicit:
             return None
 
-        date = "tomorrow" if re.search(r"\btomorrow\b", query, re.IGNORECASE) else "today"
-        resolved = f"Weather in {location} {date}" if location else query
+        date = days or ("tomorrow" if re.search(r"\btomorrow\b", whole, re.I) else "today")
+        about = forecast.about(whole)
+        if about is None and previous is not None and prior_is_weather:
+            about = forecast.about(previous.resolved_query)
+        resolved = forecast.query(about, location, date) if location else whole
         return self._result(
             SearchIntentKind.WEATHER,
-            query,
+            whole,
             resolved,
             "Explicit weather request or contextual weather follow-up.",
             0.97,
@@ -1256,17 +1761,6 @@ class SearchIntentResolver:
         if re.match(r"^(?:what|who|how|why|which)\b", cleaned, flags=re.IGNORECASE):
             return None
         return cleaned or None
-
-    @staticmethod
-    def _currency_code(value: str) -> str:
-        return _CURRENCY_CODES[value.lower()]
-
-    @staticmethod
-    def _decimal(value: str) -> Decimal:
-        try:
-            return Decimal(value)
-        except InvalidOperation:
-            return Decimal("1")
 
     @staticmethod
     def _result(

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 
+from app.services.search import places
 from app.services.search.types import FetchedPage, QueryRelevanceProfile, SearchResult
 
 #: Words that never say what a page is about. Function words matter most: term
@@ -95,6 +97,7 @@ QUERY_STOPWORDS = {
     "those",
     "to",
     "today",
+    "tomorrow",
     "top",
     "up",
     "updates",
@@ -113,6 +116,7 @@ QUERY_STOPWORDS = {
     "will",
     "with",
     "would",
+    "yesterday",
     "you",
 }
 
@@ -247,9 +251,9 @@ MIN_READABLE_TEXT_CHARS = 80
 
 
 def compact(value: str) -> str:
-    """Lowercase letters and digits only: one form for every spelling of a name."""
+    """Lowercase letters and digits only: one form for every spelling of a name ("Nestlé")."""
 
-    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", value or "").lower())
 
 
 def host_group(host: str) -> str:
@@ -432,6 +436,84 @@ def _entity_terms(query: str) -> list[str]:
     return names
 
 
+def _full_names(text: str) -> list[list[str]]:
+    """Names of two or more words: "Tom Hanks", "New York"."""
+
+    names = []
+    for found in re.finditer(r"(?<![\w.])[A-Z][\w'-]+(?: [A-Z0-9][\w'-]*)+", text or ""):
+        words = [compact(word) for word in found[0].split()]
+        if not found.start() and words[0] in _SENTENCE_OPENERS:
+            del words[0]
+        if len(words) > 1:
+            names.append(words)
+    return names
+
+
+def _holds_the_names(names: list[list[str]], text: str) -> bool:
+    """A page about "Talking Tom" has the first word of "Tom Hanks" and nothing to do with him."""
+
+    squashed = compact(text)
+    return all(any(word in squashed for word in name[1:] if word) for name in names)
+
+
+#: "Nestle CEO" and "Brazil GDP" are about Nestle and Brazil.
+_BEFORE_LETTERS = re.compile(r"\b([A-Z][\w'-]*[a-z](?: [A-Z][\w'-]*[a-z])*) [A-Z]{2,5}\b")
+
+
+def is_the_subject(profile: QueryRelevanceProfile, title: str) -> bool:
+    """Whether an article is about the very person, place or thing that the question names."""
+
+    names = {"".join(name) for name in _full_names(profile.query)}
+    names |= {"".join(name) for name in _full_names(profile.provider_query)}
+    names |= {compact(name) for name in _BEFORE_LETTERS.findall(profile.provider_query)}
+    return compact(title.removesuffix(" - Wikipedia")) in (
+        names or set(profile.entity_terms)
+    ) and not _only_the_country(profile, title)
+
+
+def _only_the_country(profile: QueryRelevanceProfile, title: str) -> bool:
+    """The article "India" says nothing about returning shoes. It was found because Neo added
+    the person's country to the question. And "Visa requirements for Thai citizens" is not for
+    somebody from India who wants to go there."""
+
+    if profile.home is None:
+        return False
+    title, home = title.removesuffix(" - Wikipedia"), profile.home.removeprefix("the ")
+    whose = re.match(r"Visa requirements for ([\w -]{3,40}) citizens", title, re.I)
+    if whose is not None:
+        return compact(whose[1])[:3] != compact(home)[:3]
+    return compact(title) == compact(home)
+
+
+def holds_a_name(profile: QueryRelevanceProfile, *texts: str) -> bool:
+    """Whether a text names what the question names: a wage in the Netherlands is no answer for
+    India. True for every text when the question names nothing.
+    """
+
+    asked = profile.query
+    full = _full_names(asked)
+    names = [name[-1] for name in full]
+    # The opening word has a capital in any case. In small letters only a country is a name:
+    # "nice" and "reading" are cities too.
+    names += [compact(word) for word in re.findall(r"(?<=\s)[A-Z][^\W\d_]{3,}", asked)]
+    names += [
+        compact(word) for word in re.findall(r"[^\W\d_]{4,}", asked) if places.known_country(word)
+    ]
+    # "Goa" stands in "goal" too, so a short one is looked for as a word.
+    short = [
+        word for word in re.findall(r"(?<=\s)[A-Z][a-z]{1,2}\b", asked)
+        if word.lower() not in NON_DISCRIMINATIVE_TERMS | QUERY_STOPWORDS
+        and not any(word.lower() in name for name in full)
+    ]  # fmt: skip
+    if not names and not short:
+        return True
+    text = " ".join(texts)
+    squashed = compact(text)
+    return any(name in squashed for name in names) or any(
+        re.search(rf"(?<!\w){word}(?!\w)", text, re.I) for word in short
+    )
+
+
 def minimum_term_hits_for(profile: QueryRelevanceProfile) -> int:
     """How many query terms a result must contain to be considered on topic.
 
@@ -455,17 +537,22 @@ def minimum_term_hits_for(profile: QueryRelevanceProfile) -> int:
     return 2 if len(counted) + len(names) >= 3 else 1
 
 
+_ENOUGH_NAMED = 3
+
+
 def rank_results(profile: QueryRelevanceProfile, results: list[SearchResult]) -> list[SearchResult]:
     scored = _with_identity_preference(
         profile, _with_phrase_bonus(profile, [score_result(profile, result) for result in results])
     )
     minimum_term_hits = minimum_term_hits_for(profile)
+    names = [*_full_names(profile.query), *_full_names(profile.provider_query)]
     relevant = [
         result
         for result in scored
         if result.relevance_score >= MIN_FETCH_RELEVANCE_SCORE
         and has_alias_hit(profile, f"{result.title} {result.url} {result.snippet or ''}")
         and mentions_subject(profile, f"{result.title} {result.url} {result.snippet or ''}")
+        and _holds_the_names(names, f"{result.title} {result.url} {result.snippet or ''}")
         and (
             term_hit_count(profile, f"{result.title} {result.url} {result.snippet or ''}")
             >= minimum_term_hits
@@ -474,6 +561,7 @@ def rank_results(profile: QueryRelevanceProfile, results: list[SearchResult]) ->
             or _DISTINCTIVE in result.relevance_reasons
         )
         and not is_low_quality_result(result, profile)
+        and not _only_the_country(profile, result.title)
         and not (is_video_or_social_result(result) and not _asks_for_video(profile.query))
         and (
             not profile.requires_freshness
@@ -483,6 +571,14 @@ def rank_results(profile: QueryRelevanceProfile, results: list[SearchResult]) ->
             or bool(result.published_date)
         )
     ]
+    # "Opening hours" of anything else are no help with those of the Louvre. Only where enough is
+    # left: another language may write the name another way.
+    named = [
+        result for result in relevant
+        if holds_a_name(profile, result.title, result.url, result.snippet or "")
+    ]  # fmt: skip
+    if len(named) >= _ENOUGH_NAMED:
+        relevant = named
     return sorted(relevant, key=lambda result: (-result.relevance_score, result.rank))
 
 
@@ -819,6 +915,29 @@ def page_usability(profile: QueryRelevanceProfile, result: SearchResult, page: F
     if score < MIN_CONTEXT_RELEVANCE_SCORE:
         return "off_topic"
     return "usable"
+
+
+#: So many terms, and a site that lists every page with some of them, find a cricketer and a
+#: bank robbery for "chest pain, left arm hurts".
+_MANY_TERMS = 3
+_MOST_OF_THEM = 0.75
+
+
+def about_the_question(profile: QueryRelevanceProfile, result: SearchResult, text: str) -> bool:
+    """Whether a page of a site that only matches words is about what was asked.
+
+    Its title names some of it, or one paragraph names most of it. The words scattered over a
+    long article say nothing.
+    """
+
+    terms = _topic_terms(
+        profile.subject_terms
+        or [term for term in profile.terms if term not in NON_DISCRIMINATIVE_TERMS]
+    )
+    if len(terms) < _MANY_TERMS or _coverage(profile, result.title) > 0:
+        return True
+    parts = [result.snippet or "", *re.split(r"\n+", text[:200_000])]
+    return any(_coverage(profile, part[:3_000]) >= _MOST_OF_THEM for part in parts)
 
 
 def relevant_fetched_page(

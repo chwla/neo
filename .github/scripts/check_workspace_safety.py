@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from app.core import textio
 from app.core.fs_errors import permission_message
+from app.services.agent_core import copies
 from app.services.agent_core.tools.base import ToolContext
 from app.services.agent_core.tools.registry import ToolRegistry
 from app.services.agent_core.types import ToolCall
@@ -54,6 +55,12 @@ class Workspace(unittest.TestCase):
         self.outside.mkdir()
         (self.outside / "secret.txt").write_text("SECRET-OUTSIDE", encoding="utf-8")
         self.registry = ToolRegistry()
+        database = patch(
+            "app.services.agent_core.store._db_path", return_value=str(self.base / "neo.db")
+        )
+        database.start()
+        self.addCleanup(database.stop)
+        copies.initialize_tables()
         for target, value in (("repo_root", self.root), ("is_live", False)):
             patcher = patch(f"app.services.agent_core.tools.files.{target}", return_value=value)
             patcher.start()

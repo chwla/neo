@@ -18,16 +18,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from contextlib import suppress
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
+from app.services.voice import install as voice_engine
 from app.services.voice import models as voice_models
 from app.services.voice.audio import InvalidAudio, duration_seconds
 from app.services.voice.service import VoiceService
-from app.services.voice.worker import Busy
+from app.services.voice.worker import Busy, worker
 
 router = APIRouter(prefix="/voice", tags=["voice"])
 
@@ -45,6 +47,22 @@ def status() -> dict:
     """
 
     return _service().status()
+
+
+@router.post("/engine/install")
+def install_engine() -> StreamingResponse:
+    """Install the speech engine; newline-delimited JSON, as for the models below."""
+
+    def events() -> Iterator[bytes]:
+        for event in voice_engine.install():
+            yield (json.dumps(event) + "\n").encode()
+
+    return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+@router.post("/engine/install/cancel")
+def cancel_engine_install() -> dict:
+    return {"cancelled": voice_engine.cancel()}
 
 
 class InstallRequest(BaseModel):
@@ -126,6 +144,19 @@ async def _read_audio(request: Request) -> bytes:
             detail=f"That recording is longer than the {limit} second limit.",
         )
     return payload
+
+
+@router.post("/warm")
+def warm() -> dict:
+    """Load the speech model while somebody is still speaking, so their first words do not wait
+    for it. Answers at once; what goes wrong is said when there is something to write down."""
+
+    service = _service()
+    ready = service.availability().available
+    if ready and not worker().depth:  # at work already, so it is loaded or being loaded
+        with suppress(Busy):
+            worker().submit(service.warm)
+    return {"warming": ready}
 
 
 @router.post("/transcribe")

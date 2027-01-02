@@ -553,6 +553,8 @@ export function createNotesController(profileId, { guest = false } = {}) {
 
   function onBeforeUnload(event) {
     if (saver?.hasUnsaved()) {
+      // By `pagehide` it is too late for the journal to finish.
+      saver.persistAll();
       event.preventDefault();
       event.returnValue = "";
     }

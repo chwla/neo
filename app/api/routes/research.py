@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.api.routes.accounts import session_for
 from app.core import shutdown
 from app.core.config import get_settings
+from app.services import home_country
 from app.services.disclosure import Labeled, content_hash, public
 from app.services.notes import Note, NotesService
 from app.services.notes.service import NotesValidationError
@@ -31,8 +32,8 @@ from app.services.research import (
     list_jobs,
     start_job,
 )
-from app.services.research.engine import plan_preview, time_estimates
-from app.services.research.llm_json import ResearchModelUnavailable
+from app.services.research.engine import at_home, plan_preview, time_estimates
+from app.services.research.llm_json import ResearchModelUnavailable, no_answer
 from app.services.research.planner import PlanningFailed, plan_from_edit
 from app.services.research.types import DepthMode
 
@@ -43,6 +44,7 @@ router = APIRouter(prefix="/research", tags=["research"])
 class PlanPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     depth: DepthMode = DepthMode.STANDARD
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 #: The longest a plan preview may take before the request gives up; the run itself plans
@@ -90,10 +92,12 @@ def research_plan_preview(payload: PlanPreviewRequest):
     """
     stop = _open_preview()
     result: dict = {}
+    asked = Labeled(payload.question, public("user_input:" + content_hash(payload.question)))
 
     def plan() -> None:
         try:
-            result["plan"] = plan_preview(payload.question, payload.depth, cancelled=stop.is_set)
+            question = at_home(asked, home_country.of(payload.timezone)).value
+            result["plan"] = plan_preview(question, payload.depth, cancelled=stop.is_set)
         except Exception as exc:  # reported below, in the request's own thread
             result["error"] = exc
 
@@ -123,7 +127,7 @@ def research_plan_preview(payload: PlanPreviewRequest):
         raise HTTPException(409, "The plan preview was stopped.")
     error = result.get("error")
     if isinstance(error, ResearchModelUnavailable):
-        raise HTTPException(503, f"The research model is unavailable ({error}).") from error
+        raise HTTPException(503, no_answer(error)) from error
     if isinstance(error, PlanningFailed):
         raise HTTPException(422, str(error)) from error
     if error is not None:
@@ -240,6 +244,7 @@ def start_research(req: StartResearchRequest, request: Request):
         memory_enabled=use_memory,
         incognito=req.incognito,
         plan=plan,
+        home=home_country.of(req.timezone),
     )
     # A run supersedes any preview still planning: both would wait on the same model.
     _cancel_previews()

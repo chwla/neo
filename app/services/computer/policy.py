@@ -115,6 +115,13 @@ _SENDS = re.compile(
     r"\b(send|post|publish|submit|tweet|senden|ver[öo]ffentlichen|envoyer|publier|enviar|"
     r"publicar|invia|inviare|pubblica)\b", re.I,
 )
+#: These hand in a form. What it says matters as much as the words of a message.
+_HANDS_IN = re.compile(
+    r"\b(book|reserve|order|buy|purchase|pay|checkout|check out|subscribe|register|sign up|apply|"
+    r"donate|confirm|continue|buchen|reservieren|bestellen|kaufen|bezahlen|best[äa]tigen|weiter|"
+    r"r[ée]server|commander|acheter|payer|confirmer|continuer|reservar|pedir|comprar|pagar|"
+    r"confirmar|continuar|prenota|ordina|acquista|compra|paga|conferma|continua)\b", re.I,
+)
 #: Fields that belong to the app or the browser, not to what is sent.
 _NOT_SENT = re.compile(
     r"search|address bar|location bar|\bsuch|adressleiste|recherch|buscar|pesquisar|\bcerca", re.I
@@ -316,6 +323,57 @@ def sends(name: str) -> bool:
     return bool(_SENDS.search(_last(name)))
 
 
+def hands_in(name: str) -> bool:
+    """The same for a form: "Book", "Order", "Send"."""
+
+    return sends(name) or bool(_HANDS_IN.search(_last(name)))
+
+
+def not_chosen(screen: Screen, did: list[str]) -> list[str]:
+    """The lists to choose from on a page that Neo left as the page had them."""
+
+    done = " ".join(did)
+    return [
+        f"{item['name']}: {item['value']}" for item in screen.controls.values()
+        if screen.address and item["role"] == "menu button" and item["name"] and item.get("value")
+        and f"“{item['name']}”" not in done
+    ]
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.casefold())
+
+
+def _same(one: str, other: str) -> bool:
+    """Also "guest" and "guests"."""
+
+    short, long = sorted((one, other), key=len)
+    return one == other or (
+        len(short) > 3 and long.startswith(short) and len(long) < len(short) + 3
+    )
+
+
+def not_as_asked(left: list[str], request: str) -> list[tuple[str, str]]:
+    """Of those lists the ones that the request speaks of, where nothing it says stands in them.
+
+    With the words of the request that are meant: ("People: 1", "a table for 4 people on Friday").
+    """
+
+    said, found = list(re.finditer(r"\w+", request)), []
+    asked = [word.group().casefold() for word in said]
+    for one in left:
+        name, _, value = one.partition(": ")
+        names = [word for word in _words(name) if len(word) > 2]
+        values = [word for word in _words(value) if not any(_same(word, own) for own in names)]
+        meant = (n for n, word in enumerate(asked) if any(_same(word, own) for own in names))
+        at = next(meant, None)
+        if at is None or not values or any(word in asked for word in values):
+            continue
+        first, last = said[max(0, at - 4)], said[min(len(said) - 1, at + 3)]
+        found.append((one, " ".join(request[first.start():last.end()].split())))
+    return found
+
+
 def nothing_to_send(screen: Screen) -> str:
     """The field for the text, if the window has one and it is still empty."""
 
@@ -332,7 +390,12 @@ def what_goes(screen: Screen) -> str:
     for item in screen.controls.values():
         said = " ".join(str(item.get("value") or "").split())
         written = item["role"] == "text area"
-        if item["role"] not in {"text field", "text area"} or not (said or written):
+        # The tabs of a browser are options too, and the one in use is marked as chosen.
+        choice = screen.address and not item.get("selected") and (
+            item["role"] == "menu button"
+            or (item["role"] in {"checkbox", "option", "switch"} and said == "on")
+        )
+        if not (item["role"] in {"text field", "text area"} or choice) or not (said or written):
             continue
         if _NOT_SENT.search(item["name"]):
             continue
@@ -341,7 +404,7 @@ def what_goes(screen: Screen) -> str:
         if _PRIVATE_FIELD.search(item["name"]) or _is_card(said):
             short = "filled in"  # the question is kept, so it repeats no such number
         lines.append(f"{name}: {short or 'nothing, it is empty'}")
-    return "\n".join(lines[:8])
+    return "\n".join(lines[:12])
 
 
 def type_text(

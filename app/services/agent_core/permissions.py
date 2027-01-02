@@ -105,6 +105,12 @@ UNRECOVERABLE_WRITE = (
     "Undo is not available for this folder on this computer, so this edit would be permanent."
 )
 
+#: For one file, in a folder where the rest can be undone (``journal.would_lose``).
+LOST_FOR_GOOD = (
+    "Undo could not bring this file back, because it is very large or not plain text, so this "
+    "would be permanent."
+)
+
 # A session-level grant is only ever offered for edits inside the managed copy.
 # Commands, external writes and delivery stay per-call: their arguments carry too
 # much variation for any predicate a user could meaningfully agree to up front.
@@ -163,6 +169,19 @@ _SOURCE_NAMES = {
 #: Tools that only change the workspace: nothing leaves the machine when they run.
 _WORKSPACE_ONLY_EGRESS = frozenset({"write_file", "edit_file", "delete_file"})
 
+#: What one yes for a task covers: the changes to files in its folder, and nothing else.
+FILE_CHANGES = _WORKSPACE_ONLY_EGRESS | {"create_directory"}
+
+#: Private things a run reads by itself. The yes was given knowing what had been read by
+#: then, so when one of these comes in later, the next change asks once more.
+_PERSONAL = frozenset({"memory", "gallery", "calendar", "screen", "notes"})
+
+
+def personal(sources) -> list[str]:
+    """Those of ``sources`` a yes for the task has to have known about."""
+
+    return sorted(_PERSONAL & set(sources))
+
 
 def _join_words(items: list[str]) -> str:
     if len(items) <= 1:
@@ -203,6 +222,8 @@ class EgressContext:
     """
 
     label: Label = field(default_factory=lambda: Label.unknown("no_egress_context"))
+    #: Everything the run took in, also where the label can only say "unknown".
+    sources: frozenset[str] = frozenset()
 
     @property
     def restricted(self) -> bool:
@@ -237,6 +258,32 @@ class PermissionDecision:
         return self.outcome == "allow"
 
 
+def _is_under(value: Any, prefix: str) -> bool:
+    """By whole path segments, compared the way the filesystem reads them. A string prefix
+    made a grant for ``src`` also cover ``src_private`` and ``src/../secrets``."""
+
+    if not isinstance(value, str):
+        return False
+    scope = _normal_relative(prefix)
+    target = _normal_relative(value)
+    if scope is None or target is None:
+        return False
+    return target[: len(scope)] == scope
+
+
+def _agreed_for_the_task(
+    grants: list[Grant] | None, tool: AgentTool, arguments: dict[str, Any], egress: EgressContext
+) -> bool:
+    """Whether the person said yes to this task's file changes, knowing what it had read."""
+
+    return any(
+        (grant.predicate or {}).get("kind") == "files"
+        and set(personal(egress.sources)) <= set((grant.predicate or {}).get("seen") or [])
+        and grant_matches(grant, tool, arguments)
+        for grant in grants or []
+    )
+
+
 def grant_matches(grant: Grant, tool: AgentTool, arguments: dict[str, Any]) -> bool:
     """Re-evaluate a grant's predicate against the arguments actually being run.
 
@@ -253,6 +300,11 @@ def grant_matches(grant: Grant, tool: AgentTool, arguments: dict[str, Any]) -> b
             return False
         value = str(predicate.get("value") or "")
         return bool(value) and tool.place(arguments) == value
+    if kind == "files":
+        if tool.name not in FILE_CHANGES or tool.risk != "workspace_write":
+            return False
+        prefix = str(predicate.get("value") or "")
+        return not prefix or _is_under(arguments.get("path"), prefix)
     if tool.rule is not None or grant.tool_name != tool.name:
         return False
     if kind == "any":
@@ -260,17 +312,7 @@ def grant_matches(grant: Grant, tool: AgentTool, arguments: dict[str, Any]) -> b
     if kind == "path_prefix":
         argument = str(predicate.get("argument") or "path")
         prefix = str(predicate.get("value") or "")
-        value = arguments.get(argument)
-        if not isinstance(value, str):
-            return False
-        # By whole path segments, compared the way the filesystem reads them. A
-        # string prefix made a grant for ``src`` also cover ``src_private`` and
-        # ``src/../secrets``.
-        scope = _normal_relative(prefix)
-        target = _normal_relative(value)
-        if scope is None or target is None:
-            return False
-        return target[: len(scope)] == scope
+        return _is_under(arguments.get(argument), prefix)
     if kind == "exact_arguments":
         return dict(predicate.get("value") or {}) == dict(arguments)
     # An unrecognised predicate grants nothing.
@@ -291,6 +333,7 @@ class PermissionResolver:
         egress: EgressContext | None = None,
         isolated: bool = True,
         undo_available: bool = True,
+        loses: bool = False,
         viewer: str = "",
     ) -> PermissionDecision:
         """``viewer`` is who gets to see what an app shows, if the model is not here."""
@@ -349,19 +392,29 @@ class PermissionResolver:
         carried = ""
         if egress is not None and egress.restricted and tool.sends_to and risk != "read":
             carried = tool.sends_to(arguments, frozenset(egress.label.tags))
+        #    One yes may cover the file changes of a whole task (``FILE_CHANGES``), where
+        #    each of them can be undone. It only answers this question: the mode and the
+        #    rules below still have their say.
+        per_task = (
+            tool.name in _WORKSPACE_ONLY_EGRESS and undo_available and tool.supports_undo
+            and not loses
+            and resolve_outcome(risk, mode) in {"allow", "ask"}
+        )
         if egress is not None and egress.restricted and not legacy_workspace_write and (
             tool.name in EGRESS_TOOLS or tool.source == "connector" or carried
-        ):
+        ) and not (per_task and _agreed_for_the_task(grants, tool, arguments, egress)):
             destination = carried or EGRESS_TOOLS.get(tool.name, "a connected service")
             reason = (
                 f"Neo has read {egress.describe()} for this task, and this sends something "
                 f"to {destination}. That is why it asks first."
             )
+            if loses:
+                reason = f"{reason} {LOST_FOR_GOOD}"
             if tool.risk == "command" and not isolated:
                 # The same card is the person's only chance to hear that the command
                 # has no sandbox; without that text the launch layer will refuse it.
                 reason = f"{reason} {UNSANDBOXED_EXPOSURE}"
-            return PermissionDecision("ask", reason, grantable=False)
+            return PermissionDecision("ask", reason, grantable=per_task)
 
         # 6. Only now does the mode have a say, and only to narrow.
         outcome = resolve_outcome(risk, mode)
@@ -387,17 +440,22 @@ class PermissionResolver:
         #    restore) is not done unprompted. Unlike a command it may be granted for
         #    the session, because the predicate a person agrees to is a path.
         unrecoverable_write = tool.risk == "workspace_write" and (
-            not undo_available or not tool.supports_undo
+            not undo_available or not tool.supports_undo or loses
         )
         if unrecoverable_write and outcome == "allow":
             outcome = "ask"
 
         grantable = outcome == "ask" and risk in _GRANTABLE_RISKS
+        if loses:
+            grantable = False  # Neither is it a yes to the next one.
         if grantable and tool.place is not None:
             grantable = bool(tool.place(arguments))
 
         if outcome == "ask":
             for grant in grants or []:
+                kind = (grant.predicate or {}).get("kind")
+                if loses or kind == "files" and tool.name == "delete_file" and unrecoverable_write:
+                    continue  # What cannot be brought back is asked about each time.
                 if grant_matches(grant, tool, arguments):
                     return PermissionDecision(
                         "allow", f"Covered by a session grant for {tool.name}.", via_grant=True
@@ -410,7 +468,8 @@ class PermissionResolver:
         reasons = {
             "allow": f"{risk} is permitted in {mode} mode.",
             "ask": (
-                UNRECOVERABLE_WRITE
+                LOST_FOR_GOOD if loses
+                else UNRECOVERABLE_WRITE
                 if unrecoverable_write
                 else _ASKS_BECAUSE.get(risk, "Neo asks before it does this.")
             ),

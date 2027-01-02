@@ -46,18 +46,31 @@ KIND = "own_lists"
 #: everyday word of anybody who writes code, so it counts where one is to be made or removed.
 _CUE = re.compile(
     r"\b(?:tasks?|to-?dos?|to do list|shopping list|notes?|"
-    r"aufgaben?|aufgabenliste|einkaufsliste|notiz(?:en)?|tareas?|notas?|t[âa]ches?|"
+    r"aufgaben?|aufgabenliste|einkaufsliste|notiz(?:en)?|tareas?|notas?|tâches?|"
+    r"(?:mes|liste\s+des?)\s+taches?|"  # without its accent "tache" is a stain
     r"tarefas?|compit[oi]|(?:create|start|make|add|set up|new|delete|remove|rename)\b.{0,30}"
     # "a project called Garden", not "a project plan"
     r"\bprojects?(?=\W*$|\s*[.:,!\"'\u201c]|\s+(?:called|named|for|about|in|on|to)\b|\s+(?-i:[A-Z]))|"
     r"projekt\b.{0,40}\b(?:an|erstellen|anlegen)|(?:crea|cr[ée]e[rz]?|cria|criar)\b.{0,30}\bpro\w+t)",
     re.I,
 )
+#: "How do I change a task?" asks how, and is told so; nothing was to be changed.
+_ASKS_HOW = re.compile(
+    r"^\W*(?:how|why|what|when|where|which|who|comment|pourquoi|quand|o[uù]|wie|warum|wann|wo|"
+    r"c[oó]mo|por\s?qu[eé]|cu[aá]ndo|d[oó]nde|qu[eé]|come|perch[eé]|kaise|kya|hoe|waarom)\b",
+    re.I,
+)
 #: "Write a to-do list for moving house", "Make notes from this": to be written, not to be kept.
+#: "Make a shopping list", after a party was planned, as well: it says nothing to put on one.
 _TO_BE_WRITTEN = re.compile(
     r"^\W*(?:(?:please|can you|could you)\s+)*(?:write|make|create|draft|generate|suggest|give me|"
     r"prepare)\s+(?:me\s+)?(?:(?:a|an|some|my)\s+)?(?:[\w-]+\s+){0,2}?"
-    r"(?:lists?\s+(?:for|of|about|to)|notes\s+(?:from|on|about|of|for))\b", re.I,
+    r"(?:lists?(?:\s+(?:for|of|about|to)\b|(?:\s+(?:please|now|for me|then))*\W*$)|"
+    r"notes\s+(?:from|on|about|of|for)\b|"
+    # Sent to somebody: "a thank you note", "a note to my teacher", but not "a note to call her".
+    r"(?:thank[\s-]?you|thanks|apology|sorry|love|farewell|good\s?bye|welcome|condolence|sympathy|"
+    r"sick|birthday|greeting|cover|get[\s-]well|congratulat\w+)\s+notes?\b|"
+    r"note\s+to\s+(?:my|our|his|her|their|the|an?)\s+\w)", re.I,
 )  # fmt: skip
 #: "In the Notes app": that one, and not what Neo keeps itself.
 _AN_APP = re.compile(
@@ -425,7 +438,7 @@ def handle(
             return _add_project(items[0].rstrip(" .") if items else "")
     except (TasksValidationError, NotesValidationError, ProjectsValidationError) as exc:
         return _reply(f"Nothing was saved: {exc}")
-    if wish.do in {"change", "delete"}:
+    if wish.do in {"change", "delete"} and not _ASKS_HOW.match(prompt):
         return _reply(
             "Nothing was changed or deleted. From a chat I can add tasks, notes and projects, "
             "tick tasks off and find your notes. Open the one you mean to change or delete it."

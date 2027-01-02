@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 
 _AGENT_RUN_REQUEST = re.compile(
-    r"(?:\b(?:run|start|use|launch)\b.{0,40}\bagent\b|\bagent\s+runner\b|"
+    r"(?:\b(?:run|start|use|launch)\s+(?:(?:an?|the|your|my|this|another)\s+)?"
+    r"(?:(?:ai|neo(?:'s)?|coding|local)\s+)?agent\b(?!\s+(?:fee|commission))|\bagent\s+runner\b|"
     r"\bstart\s+working\s+on\s+(?:the|this)?\s*task\b)",
     re.IGNORECASE,
 )
@@ -35,20 +36,16 @@ def agent_run_guidance(prompt: str) -> str | None:
         return None
     if _PATCH_APPLY_REQUEST.search(cleaned):
         return (
-            "Open Files or the linked Task, open the patch proposal artifact, and click "
-            "Validate Patch. Apply Patch becomes available only after validation passes and "
-            "you confirm the workspace-copy change. Neither a reply nor an agent turn "
-            "applies patches automatically."
+            "Open the file or the task the suggestion belongs to, under Settings, Advanced. Choose "
+            "the suggestion there and press Check it. If it still fits the files, press Make the "
+            "change. Neither an answer nor a task makes it by itself."
         )
     if not _AGENT_RUN_REQUEST.search(cleaned):
         return None
     return (
-        "Turn on Agent in the composer and send that again, and it runs here in this "
-        "chat. Neo inspects the code, calls tools, and verifies its own work, showing "
-        "each step as a turn in the conversation. The permission chip decides how far "
-        "it goes on its own: Plan proposes without changing anything, Normal asks "
-        "before each change, and Auto edits on its own. Open a folder and Neo works in "
-        "it directly, the way a coding CLI does -- every run is journalled, so you can "
-        "undo it. You can steer or stop it at any point. A message never starts a run "
-        "on its own; the toggle is what asks for one."
+        "Press Task below the message box and send that again. Then Neo does the work here in this "
+        "chat and shows every step. Under + you choose the folder it works in and, under "
+        "Permission, whether it only makes a plan, asks first or works without asking. You can "
+        "stop it at any time and undo what it changed. In a chat Neo only answers, it starts "
+        "no work by itself."
     )

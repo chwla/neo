@@ -1051,6 +1051,7 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
     from app.services.agent_core import store as agent_store
     from app.services.agent_core import worker as agent_worker
     from app.services.gallery import describe as gallery_describe
+    from app.services.local_models import installer as model_installer
     from app.services.provider_runtime import store as provider_store
     from app.services.provider_runtime import streaming as provider_streaming
     from app.services.research import jobs as research_jobs
@@ -1062,6 +1063,7 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
     requests: set[str] = set()
     with profile_database(profile_id, guest=guest):
         gallery_describe.stop_work()
+        model_installer.stop()
         try:
             # First, so that no run starts its next step while the current one is stopped.
             workflow_store.stop_all()
@@ -1095,6 +1097,14 @@ def _stop_profile_work(profile_id: str, *, guest: bool = False) -> None:
         time.sleep(0.05)
 
 
+def _leave_copies(profile_id: str, discard: str | None) -> None:
+    from app.services.agent_core import copies
+
+    if (_profile_directory(profile_id) / "neo.db").is_file():
+        with profile_database(profile_id):
+            copies.leave_profile(discard)
+
+
 def delete_guest(profile_id: str) -> None:
     if profile_id.startswith("guest-"):
         directory = _profile_directory(profile_id, guest=True)
@@ -1108,14 +1118,14 @@ def delete_guest(profile_id: str) -> None:
             _logger.warning("Could not remove a guest profile's workspace copies")
 
 
-def delete_profile(profile_id: str, password: str) -> dict:
+def delete_profile(profile_id: str, password: str, *, discard: str | None = None) -> dict:
     """Permanently remove one password-confirmed local account and its private data."""
     initialize_profile_registry()
     with _password_check_lock(profile_id):
-        return _delete_profile_checked(profile_id, password)
+        return _delete_profile_checked(profile_id, password, discard)
 
 
-def _delete_profile_checked(profile_id: str, password: str) -> dict:
+def _delete_profile_checked(profile_id: str, password: str, discard: str | None) -> dict:
     # Throttled on the same counter as unlock: this endpoint takes the same password
     # and so is the same guessing oracle, with destruction rather than a session at
     # the end of it.
@@ -1141,6 +1151,7 @@ def _delete_profile_checked(profile_id: str, password: str) -> dict:
         _mark_profile_deleted(str(row["id"]))
         removed = False
         try:
+            _leave_copies(str(row["id"]), discard)
             _stop_profile_work(str(row["id"]))
             if directory.exists():
                 release_database(_database_url(directory))
@@ -1249,11 +1260,13 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
         from app.services.lsp import initialize_lsp_tables
         from app.services.memory_retrieval import initialize_memory_retrieval_tables
         from app.services.notes.store import initialize_notes_tables
+        from app.services.old_chats import initialize_old_chat_tables
         from app.services.projects.store import initialize_project_tables
         from app.services.provider_runtime import initialize_provider_runtime_tables
         from app.services.research.jobs import recover_interrupted_jobs
         from app.services.research.store import initialize_research_tables
         from app.services.rules.store import initialize_rule_tables
+        from app.services.saved_prompts import initialize_saved_prompt_tables
         from app.services.sidebar_nav import initialize_sidebar_nav_tables
         from app.services.skills.store import initialize_skill_tables
         from app.services.tasks.store import initialize_task_tables
@@ -1290,6 +1303,8 @@ def _initialize_profile_storage(profile_id: str, *, guest: bool = False) -> None
             initialize_gallery_tables,
             initialize_chat_preference_tables,
             initialize_waiting_tables,
+            initialize_saved_prompt_tables,
+            initialize_old_chat_tables,
             initialize_keybinding_tables,
             initialize_appearance_tables,
             initialize_sidebar_nav_tables,

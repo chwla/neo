@@ -23,6 +23,7 @@ from datetime import UTC, date, datetime
 from pydantic import BaseModel
 
 from app.core.config import get_settings
+from app.services import home_country
 from app.services.disclosure import Destination, Label, Labeled, join, label_of, require, to_json
 from app.services.llm_registry.engines import engine_traits
 from app.services.provider_runtime import pace as model_pace
@@ -56,6 +57,7 @@ from app.services.research.llm_json import (
     ResearchModelUnavailable,
     StageProfile,
     call_json,
+    no_answer,
 )
 from app.services.research.planner import (
     PlanningFailed,
@@ -140,6 +142,11 @@ _STAGE_NAMES = {
     "verifying": "verification",
     "reporting": "report",
 }
+
+#: What the person reads when no search engine answers. Which said what is in the run's trace.
+_WEB_NOT_REACHED = (
+    "Neo could not reach any search engine. Check your internet connection, then ask again."
+)
 
 
 class _Ping(BaseModel):
@@ -367,6 +374,21 @@ class _Semantic:
         if key not in self.vectors:
             self.vectors[key] = self.embed(text)  # type: ignore[misc]
         return self.vectors[key]
+
+
+def at_home(query: Labeled, home: str | None, deps: EngineDependencies | None = None) -> Labeled:
+    """The question with the person's country, where its answer depends on one it does not name."""
+    land = home_country.name(home)
+    if land is None or query.label.state != "public":
+        return query
+    deps = deps or default_dependencies()
+    try:
+        llm = deps.llm_factory(200)
+    except Exception:  # noqa: BLE001 - the run itself says what is wrong with its model
+        return query
+    if not home_country.needed(query.value, llm=llm, label=query.label, land=land):
+        return query
+    return Labeled(home_country.asked_at(query.value, land), query.label)
 
 
 def plan_preview(
@@ -601,15 +623,19 @@ class _Run:
                 self.plan = self.given_plan
             if not self.deps.providers:
                 # Nothing to search with: say so now, before any model time is spent.
-                self.loop_end, self.stop_detail = "blocked", "no web search provider is enabled"
+                self.loop_end = "blocked"
+                self.stop_detail = (
+                    "Web search is switched off, and research needs it. Switch it on in "
+                    "Settings, under General, then ask again."
+                )
                 return self._blocked()
             failure = self._preflight_model()
             if failure:
                 return self._failure(failure)
             unavailable = self._probe_search()
             if unavailable:
-                self.loop_end = "blocked"
-                self.stop_detail = f"web search is unavailable ({unavailable})"
+                self.loop_end, self.stop_detail = "blocked", _WEB_NOT_REACHED
+                self.trace.errors.append(f"no search provider answered: {unavailable}")
                 return self._blocked()
             if self.given_plan is not None:
                 self._emit("planning", 4, "Using your plan", "Researching the plan you reviewed")
@@ -627,9 +653,7 @@ class _Run:
                 if issue.code == "fallback_plan":
                     self.fallbacks.append({"stage": "planning", "reason": issue.detail})
             if self.llm_budget.model_down:
-                return self._failure(
-                    f"The research model is unavailable ({self.llm_budget.down_reason})."
-                )
+                return self._failure(no_answer(self.llm_budget.down_reason))
             self.trace.plan_issues = self.plan.issues
             self.emap = EvidenceMap(self.plan, self.policy)
             top = self.plan.top_targets()
@@ -660,7 +684,7 @@ class _Run:
         except ResearchCancelled:
             return self._outcome(CompletionStatus.CANCELLED, "cancelled by user", report_text="")
         except ResearchModelUnavailable as exc:
-            return self._failure(self._unavailable_message(exc))
+            return self._failure(no_answer(exc))
         except PlanningFailed as exc:
             self.trace.plan_issues = exc.issues
             return self._failure(str(exc))
@@ -669,16 +693,6 @@ class _Run:
             return self._failure(f"Research failed unexpectedly ({exc.__class__.__name__}).")
 
     # --- preflight ---------------------------------------------------------------------
-
-    def _unavailable_message(self, exc: Exception) -> str:
-        provider = self.capability.provider or "the model provider"
-        hint = (
-            f" Check that {provider} is running and that {self.capability.model or 'the model'}"
-            " is installed, then try again."
-            if getattr(exc, "unreachable", False)
-            else ""
-        )
-        return f"The research model is unavailable ({exc}).{hint}"
 
     def _preflight_model(self) -> str:
         """Wake a local model before planning; report an unreachable one now, not in an hour.
@@ -706,7 +720,7 @@ class _Run:
             )
         except ResearchModelUnavailable as exc:
             if exc.unreachable:
-                return self._unavailable_message(exc)
+                return no_answer(exc)
             self.trace.errors.append(f"the model was slow to answer its first call ({exc})")
         except STAGE_FAILURES:
             pass
@@ -821,7 +835,7 @@ class _Run:
                 and self.retriever.search_unavailable
                 and not any(s.reviewed for s in self.sources)
             ):
-                self.loop_end, self.stop_detail = "blocked", "every search provider call failed"
+                self.loop_end, self.stop_detail = "blocked", _WEB_NOT_REACHED
                 break
         stopping.settle_targets(self.emap, self.policy, self.leads, self.groups)
 
@@ -1045,9 +1059,7 @@ class _Run:
         if self.llm_budget.model_down and not any(
             item.status == "accepted" for item in self.evidence
         ):
-            return self._failure(
-                f"The research model is unavailable ({self.llm_budget.down_reason})."
-            )
+            return self._failure(no_answer(self.llm_budget.down_reason))
         self._secure_finishing()
         self._finishing_from = self.llm_budget.used
         self._emit("synthesizing", 76, "Building claims", "Turning evidence into claims")

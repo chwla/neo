@@ -519,17 +519,12 @@ class Settings(BaseSettings):
     #: already points NEO_CONNECTOR_MASTER_KEY_FILE at /app/data so the key survives
     #: a container rebuild; losing it means every account has to be reconnected.
     connector_master_key_file: str = Field(default="")
-    #: Where a provider sends the user back after they approve or refuse. A
-    #: registered constant rather than something derived from the incoming
-    #: request: providers match this string exactly against the value registered
-    #: with them, so deriving it from a Host header would break the moment Neo
-    #: sat behind a proxy, ran on another port, or was reached by a different
-    #: spelling of loopback. Plain HTTP is correct here -- the request never
-    #: leaves the machine, which is why it is the redirect Google recommends for
-    #: desktop clients.
-    integration_oauth_redirect_uri: str = Field(
-        default="http://127.0.0.1:8000/api/integrations/oauth/callback"
-    )
+    #: Where a provider sends the user back after they approve or refuse. Empty, which is right
+    #: for an installed Neo, means this computer at the port Neo runs on: Google takes any port
+    #: of a "Desktop app" client, and has no field to register one. Plain HTTP is correct there,
+    #: the request never leaves the machine. Set it for a "Web application" client or a Neo
+    #: behind a proxy, to exactly what is registered. Never taken from the incoming request.
+    integration_oauth_redirect_uri: str = Field(default="")
     #: Extra ``Host`` values this installation answers to, comma-separated. The
     #: loopback spellings are always accepted; this is for a deployment reached by
     #: its own hostname through a reverse proxy. Everything else is refused, which

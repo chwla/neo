@@ -67,6 +67,26 @@ def _checked_goals(goals: Sequence[str]) -> list[str]:
     return chosen
 
 
+#: A first model that takes longer than this to arrive gets a smaller one offered beside it.
+_A_LONG_WAIT_GB = 9.0
+
+
+def _sooner(ranked: list[Recommendation], presented: list[dict[str, Any]]) -> dict[str, str] | None:
+    """A good small model for somebody who has none yet and would wait long for the best one."""
+
+    if not ranked or any(row["installed"] for row in presented):
+        return None
+    best = wording.download_gb(ranked[0].model, ranked[0].fit)
+    if best < _A_LONG_WAIT_GB:
+        return None
+    for item, row in zip(ranked[1:], presented[1:], strict=True):
+        size = wording.download_gb(item.model, item.fit)
+        ready = any(way["kind"] == "one_click" for way in row["install_options"])
+        if ready and item.fit.tier == "comfortable" and 0 < size <= best / 3:
+            return {"id": item.model["id"], "wait": wording.download_wait(size)}
+    return None
+
+
 class LocalModelsService:
     def goals(self) -> dict[str, Any]:
         return {"goals": GOAL_CHOICES}
@@ -88,11 +108,13 @@ class LocalModelsService:
         models = catalog.get_models()
         ranked = rank(models, found, goals=chosen, limit=limit, include_unfit=include_unfit)
         installed = installer.installed_tags()
+        presented = [self._present(item, found, installed) for item in ranked]
 
         return {
             "machine": {**found.as_dict(), "summary": wording.describe_machine(found)},
             "goals": chosen,
-            "recommendations": [self._present(item, found, installed) for item in ranked],
+            "recommendations": presented,
+            "sooner": _sooner(ranked, presented),
         }
 
     def model(self, model_id: str, *, goals: Sequence[str] = ("chat",)) -> dict[str, Any]:

@@ -29,7 +29,7 @@ from app.services.research.capability import ModelCapability, output_budget
 #: Provider failure categories after which no further call can succeed: nothing is answering,
 #: or the route is misconfigured. Anything else (slow, rate limited, a bad reply) may pass.
 UNREACHABLE_CATEGORIES = frozenset(
-    {"provider_unavailable", "auth_or_config", "unsupported_capability"}
+    {"provider_unavailable", "auth_or_config", "model_missing", "unsupported_capability"}
 )
 #: Consecutive failed calls after which the model is treated as gone for the rest of the run.
 UNAVAILABLE_STREAK = 3
@@ -45,6 +45,12 @@ class ResearchModelUnavailable(RuntimeError):
     @property
     def unreachable(self) -> bool:
         return self.kind == "unreachable"
+
+
+def no_answer(why: object) -> str:
+    """What the person reads when the AI is gone; the provider's words say what to do."""
+
+    return f"The AI that does the research did not answer. {why}"
 
 
 class ModelOutputInvalid(RuntimeError):
@@ -200,9 +206,7 @@ class LLMBudget:
         if error.unreachable:
             self.down_reason = str(error)
         elif self.failure_streak >= UNAVAILABLE_STREAK:
-            self.down_reason = (
-                f"the research model failed {self.failure_streak} calls in a row ({error})"
-            )
+            self.down_reason = f"{error} This happened {self.failure_streak} times in a row."
 
     def note_success(self) -> None:
         self.failure_streak = 0

@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,14 @@ from app.core.paths import in_container
 from app.services import chat_prefs
 from app.services.computer import choices, policy
 from app.services.computer.client import STOPPED, ComputerError, Helper
-from app.services.computer.screen import Screen, answers, changes, only_the_cursor, told
+from app.services.computer.screen import (
+    Screen,
+    answers,
+    changes,
+    only_the_cursor,
+    settled,
+    told,
+)
 
 _LOG = logging.getLogger(__name__)
 ENABLED_KEY = "computer_control_enabled"
@@ -118,13 +126,19 @@ def set_enabled(value: bool) -> bool:
     return enabled()
 
 
-def _to_be_shown(session_id: str) -> bool:
+def _said_in(session_id: str) -> list[str]:
     from app.services.agent_core import store
+
+    row = store.get_session(session_id) or {}
+    return store.said_by_the_person(session_id) or [str(row.get("objective") or "")]
+
+
+def to_be_shown(session_id: str) -> bool:
+    """Whether the person asked to be shown how, and does the steps with their own hands."""
+
     from app.services.computer import plain
 
-    said = [row["content"] for row in store.list_messages(session_id) if row["role"] == "user"]
-    row = store.get_session(session_id) or {}
-    return plain.to_be_shown(str((said or [row.get("objective")])[-1] or ""))
+    return plain.to_be_shown(_said_in(session_id)[-1])
 
 
 #: Wayland lets no app bring another one forward.
@@ -152,11 +166,20 @@ class Computer:
         self.told_about_return = False
         #: Whether it was told that a text of the person's is where it is about to write.
         self.told_about_text = False
+        #: How often it was told which lists of a form it left alone.
+        self.told_about_choices = 0
         #: Whether it was told that what it is about to send has no text.
         self.told_about_empty = False
         #: Whether the person is to press for themselves, because they said so or because Neo
         #: has pointed at something, and whether the task was told that the steps are theirs.
         self.showing = self.told_about_showing = False
+        #: Whether it was told to do the steps itself when it began to point unasked.
+        self.told_to_do_it = False
+        #: Texts this task saw that give orders to AI assistants.
+        self._strangers: list[str] = []
+        #: Plain texts this task saw, to tell the person where the words of a message come from.
+        self.texts: list[str] = []
+        self.borrowed: list[str] = []
         #: What this task did, one line a step, as the results say it.
         self.did: list[str] = []
         #: What stands in the fields this task wrote in, by number.
@@ -187,6 +210,12 @@ class Computer:
     def screen(self, seen: Screen | None) -> None:
         self._screen = seen
 
+    @property
+    def strangers(self) -> list[str]:
+        """The orders to AI assistants this task saw."""
+
+        return [] if _ASKING.get() not in ("", self._owner) else self._strangers
+
     def permissions(self) -> dict[str, bool]:
         return self._call("status")
 
@@ -213,8 +242,19 @@ class Computer:
                 self._owner, self._context = session_id, contextvars.copy_context()
                 self._blank()
                 self.told_about_return = self.told_about_text = False
-                self.told_about_empty = self.told_about_showing = False
-                self.showing = _to_be_shown(session_id)
+                self.told_about_empty = self.told_about_showing = self.told_to_do_it = False
+                self.told_about_choices = 0
+                self.showing = to_be_shown(session_id)
+
+    def orders_in(self, session_id: str) -> str:
+        """The last text with orders to AI assistants that this task came across, or ""."""
+
+        return self._strangers[-1] if self._owner == session_id and self._strangers else ""
+
+    def request(self) -> str:
+        """All that the person said in the task that has the computer."""
+
+        return "\n".join(_said_in(self._owner)) if self._owner else ""
 
     def _forget(self, session_id: str) -> None:
         self._read.pop(session_id, None)
@@ -225,6 +265,7 @@ class Computer:
     def _blank(self) -> None:
         self.screen, self._screens = None, {}
         self.wrote, self.did, self.judged = {}, [], {}
+        self._strangers, self.texts, self.borrowed = [], [], []
 
     def release(self, session_id: str, *, finished: bool = True) -> None:
         """The task ended or is waiting for the person: the sign goes, at once."""
@@ -274,6 +315,15 @@ class Computer:
         if key not in self._apps:
             self._apps[key] = self._call("find", name=name)
         return self._apps[key]
+
+    def selected(self) -> tuple[str, dict[str, Any]]:
+        """The app in front and what the person has selected there, if it is not closed to Neo."""
+
+        front = self._call("idle").get("front") or {}
+        name, app_id = front.get("name") or "", front.get("id") or ""
+        if not name or policy.closed_app(name, app_id):
+            return name, {}
+        return name, self._running().call("selection", seconds=4, app=app_id or name)
 
     def item(self, number: Any) -> dict[str, Any] | None:
         if self.screen is None or isinstance(number, bool):
@@ -349,9 +399,15 @@ class Computer:
         return self._saw(session_id, self._glance(app, helper))
 
     def _saw(self, session_id: str, screen: Screen) -> Screen:
+        last = self._screens.get(screen.app)
+        if screen.question and last is not None and last.window == screen.window:
+            screen = replace(screen, behind=last.behind if last.question else last.items)
         self.screen = screen
         self._screens[screen.app] = screen
         self._read.setdefault(session_id, set()).add(screen.place)
+        texts = [str(item["text"]) for item in screen.items if item.get("text")] + [*screen.orders]
+        self.texts = list(dict.fromkeys([*self.texts, *texts]))[-300:]
+        self._strangers += [text for text in screen.orders if text not in self._strangers]
         return screen
 
     def _after(self, session_id: str, app: str, before: Screen | None, helper: Helper) -> str:
@@ -360,7 +416,7 @@ class Computer:
         for pause in (0.15, 0.35, 0.7):
             time.sleep(pause)
             screen = self._see(session_id, app, helper)
-            if before is None or screen.items != before.items or screen.window != before.window:
+            if before is None or screen.window != before.window or settled(before, screen):
                 break
         return changes(before, screen)
 

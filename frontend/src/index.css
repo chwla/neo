@@ -538,30 +538,30 @@ html { --neo-press: opacity(.75); }
 @media (prefers-contrast: more), (forced-colors: active) { html { --neo-press: none; } }
 :is(
   .account-identity-actions button, .ahead-act, .ahead-word, .agent-approval-actions button, .agent-definition-form > button,
-  .agent-definition-list > button, .agent-diff-head button, .agent-tool-head, .bg-intensity-option, .ca-link, .cal-add, .cal-cell, .cal-days button, .cal-event,
-  .cal-step, .chat-attachment button, .chat-attachment-open, .chat-attachment-remove, .chat-content a,
+  .agent-definition-list > button, .agent-diff-head button, .agent-tool-head, .diff-file summary, .diff-number, .diff-said, .bg-intensity-option, .ca-link, .cal-add, .cal-cell, .cal-days button, .cal-event,
+  .cal-step, .chat-attachment button, .chat-attachment-open, .chat-attachment-remove, .chat-content a, .chat-content .answer-cite,
   .chat-input-form .send-button, .chat-input-form .stop-button, .chat-item-title, .chat-mode-switch button, .cmdk-row,
   .cmp-add, .cmp-cell-button, .cmp-icon, .cmp-stepper button, .code-copy,
-  .coding-agent-buttons button, .computer-done summary, .composer-dictation-cancel, .composer-dictation-stop, .composer-menu-action,
+  .coding-agent-buttons button, .computer-done summary, .old-chats summary, .composer-dictation-cancel, .composer-dictation-stop, .composer-menu-action,
   .composer-notice-action, .composer-openings button, .composer-tool, .composer-usage-dismiss,
   .context-window-trigger, .dialog-actions button, .dialog-back, .dialog-close, .gal-card-pin, .gal-card-shot,
   .gal-icon, .gal-link, .gal-preview, .gal-size button, .gal-tag, .gal-tags button, .gallery-strip-button,
   .kb-conflict-choices button, .kb-record, .kb-reset, .kb-resolve, .la-card, .la-chip, .la-choice, .la-goal, .la-link,
   .la-more, .la-other button, .lbx-action, .lbx-close, .lbx-step, .llm-card-actions button, .llm-config-form > button,
   .llm-config-list > button, .llm-model-row,
-  .message-actions button, .message-actions-menu button, .message-actions-trigger, .message-copy, .message-files a,
+  .message-actions button, .message-actions-menu button, .message-actions-menu a, .message-actions-trigger, .message-copy, .message-files a,
   .modal-header > button, .neo-button, .neo-dialog :not(.dialog-title-row):not(.modal-header) > button,
   .neo-mobile-menu, .nw-banner button, .nw-blank-new, .nw-fold, .nw-format-row button, .nw-link-editor button,
   .nw-menu button, .nw-note-link, .nw-original header button, .nw-row, .nw-side-item, .nw-side-new, .nw-sketch,
   .nw-sketch-color, .nw-sketch-edit, .nw-sketch-size, .nw-sketch-text, .nw-sketch-tool, .nw-smart-add, .nw-style,
   .nw-suggest-item, .nw-tablebar button, .nw-tag-chip, .nw-tool, .open-folder-crumb button, .open-folder-item,
-  .open-folder-select, .password-reveal,
+  .open-folder-select, .page-preview select, .password-reveal,
   .profile-back, .profile-create-action, .profile-danger-button, .profile-form .password-reveal,
   .profile-guest-action button, .profile-option, .profile-options button, .profile-options summary,
-  .profile-picture-input, .profile-submit, .project-chat-link, .project-folder-delete, .project-folder-new-chat,
+  .found-chat, .profile-picture-input, .profile-submit, .prompt-choice, .prompt-use, .running-line, .project-chat-link, .project-folder-delete, .project-folder-new-chat,
   .reminder-toast-dismiss, .row-actions-menu button, .row-actions-trigger, .rs-back, .rs-cite, .rs-conf, .rs-depth,
   .rs-examples button, .rs-icon, .rs-link, .rs-out, .rs-past-open, .rs-tab, .scene-switch button, .set-nav-item,
-  .set-row, .settings-actions button, .settings-dialog :not(.dialog-title-row):not(.modal-header) > button,
+  .set-row, .small-bar-act, .small-bar-close, .settings-actions button, .settings-dialog :not(.dialog-title-row):not(.modal-header) > button,
   .settings-section > button, .settings-section > form > button, .settings-section li button,
   .sidebar-collapse-button, .sidebar-palette-button, .sidebar-profile, .sidebar-rail-brand, .sidebar-rail-button,
   .sidebar-section-collapse, .sidebar-section-toggle, .sidebar-settings, .skills-remove, .skills-reset, .stg-switch,
@@ -831,7 +831,7 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
   box-shadow: var(--neo-cast);
 }
 :is(.row-actions-menu, .message-actions-menu, .composer-menu, .context-window-menu)[hidden] { display: none; }
-.row-actions-menu button, .message-actions-menu button, .composer-menu-action {
+.row-actions-menu button, .message-actions-menu button, .message-actions-menu a, .composer-menu-action {
   display: flex;
   min-height: 34px;
   align-items: center;
@@ -843,7 +843,7 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
   font: 13px var(--neo-font-text);
   text-align: left;
 }
-:is(.row-actions-menu button, .message-actions-menu button, .composer-menu-action):hover:not(:disabled) { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+:is(.row-actions-menu button, .message-actions-menu button, .message-actions-menu a, .composer-menu-action):hover:not(:disabled) { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
 :is(.row-actions-menu, .message-actions-menu) .row-actions-danger { color: var(--neo-danger-text); }
 :is(.row-actions-menu, .message-actions-menu) .row-actions-danger:hover:not(:disabled) { background: var(--neo-danger-a12); color: var(--neo-danger-bright); }
 /* Positioned against the window, not the row: the chat list scrolls, and a menu
@@ -871,6 +871,14 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 .system-nav { display: grid; }
 .system-nav .system-nav-icon, .sidebar-settings .system-nav-icon { color: var(--neo-fg-11); }
 :is(.system-nav button, .sidebar-settings):is(:hover, .active) .system-nav-icon { color: inherit; }
+/* What goes on elsewhere: one line, and it is accented only when somebody is asked. */
+.running-line { display: flex; width: calc(100% - 16px); min-height: 32px; align-items: center; gap: 10px; margin: 0 8px 4px; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-6); font: 13px var(--neo-font-text); text-align: left; }
+.running-line:hover { background: var(--neo-lift-a04); color: var(--neo-fg-2); }
+.running-line.is-asking { color: var(--neo-fg-1); }
+.running-dot { width: 6px; height: 6px; flex: none; margin: 0 5px; border-radius: 50%; background: var(--neo-fg-9); }
+.running-line.is-asking .running-dot { background: var(--neo-accent-bright); }
+.running-done { margin: 0 0 8px; color: var(--neo-fg-6); font: 500 13px var(--neo-font-text); }
+.prompt-use.is-asking span { color: var(--neo-accent-bright); }
 .new-version { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; border-top: 1px solid var(--neo-line); padding: 10px 12px 6px 18px; color: var(--neo-fg-6); font-size: 13px; line-height: 1.45; }
 .new-version p { flex: 1 0 100%; margin: 0; }
 .new-version .ahead-word { margin-left: -10px; }
@@ -911,6 +919,55 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
    scene too; what is in it keeps to one column. It ends 40px above the window's
    edge, behind the message box, so words go under the box and stay there. */
 .neo-shell { width: 100%; flex: 1; overflow-y: auto; margin-bottom: 40px; padding: 32px 0 148px; }
+
+.page-preview {
+  position: fixed;
+  inset: 0;
+  z-index: 41;
+  display: flex;
+  flex-direction: column;
+  padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+  color: var(--neo-fg-2);
+  font: 14px/1.4 var(--neo-font-text);
+}
+.page-preview header, .page-tools, .page-notice { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
+.page-preview header { padding-bottom: 0; }
+.page-preview header :is(strong, select) { flex: 1; min-width: 0; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.page-preview select { min-height: 34px; padding-left: 8px; background-color: transparent; }
+.page-preview option { color: var(--neo-fg-2); background: var(--neo-bg); }
+.page-tools { flex-wrap: wrap; }
+.page-tools [role="group"] { display: flex; gap: 2px; }
+.page-tools a { margin-left: auto; text-decoration: none; }
+.page-preview .neo-button { padding-inline: 9px; }
+.page-tools [aria-pressed="true"] { border-color: var(--neo-accent-bright); background: var(--neo-lift-a04); color: var(--neo-fg-1); }
+.page-notice { justify-content: space-between; margin: 0; color: var(--neo-fg-4); font-size: 13px; }
+.page-view { --page-scale: 1; flex: 1; min-height: 0; overflow: hidden; border-top: 1px solid var(--neo-line); }
+.page-view iframe {
+  display: block;
+  width: calc(100% / var(--page-scale));
+  height: calc(100% / var(--page-scale));
+  margin: 0 auto;
+  border: 0;
+  background: #fff; /* what a browser puts behind a page that names no colour */
+  color-scheme: light;
+  transform: scale(var(--page-scale));
+  transform-origin: top left;
+}
+.page-view iframe.phone { width: 390px; }
+@media (min-width: 1120px) {
+  .with-page {
+    --chat-width: calc((100vw - var(--neo-sidebar-width)) / 2);
+    --sheet: min(720px, calc(var(--chat-width) - 64px));
+    --sheet-left: calc((var(--chat-width) - var(--sheet)) / 2);
+  }
+  .with-page > .neo-shell { width: var(--chat-width); }
+  .page-preview { left: auto; width: var(--chat-width); z-index: 1; border-left: 1px solid var(--neo-line); }
+}
+@media not all and (min-width: 1120px) {
+  .neo-app:has(.with-page) > :is(.neo-sidebar, .neo-mobile-bar, .small-bar),
+  .with-page > :is(.neo-shell, .chat-input-wrap) { visibility: hidden; }
+}
+
 .chat-lines > * { --measure: calc(var(--sheet) - var(--sheet-pad) * 2); width: var(--measure); margin-left: calc(var(--sheet-left) + var(--sheet-pad)); }
 /* What a tall message box covers more than one of a single line does. */
 /* The words stand in the scene, with nothing between: the scene keeps below what
@@ -964,6 +1021,7 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 .compaction-summary-count { margin-left: auto; }
 .message-footer { display: flex; min-height: 32px; flex-wrap: wrap; align-items: center; gap: 0 14px; margin-top: 6px; color: var(--neo-fg-12); font: 13px var(--neo-font-text); font-variant-numeric: tabular-nums; }
 .message-footer .message-copy { margin: 0 -14px 0 -8px; color: inherit; }
+.message-footer .message-copy.is-on { color: var(--neo-accent-bright); }
 .message-footer .message-actions-trigger { color: inherit; font-size: 16px; line-height: 1; }
 .neo-chat-message.assistant .message-actions { margin-right: -4px; }
 .message-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; }
@@ -1005,6 +1063,12 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 .chat-content hr { border: 0; border-top: 1px solid var(--neo-line-bright); margin: 28px 0; }
 .chat-content a { color: var(--neo-fg-1); text-decoration: underline; text-decoration-color: var(--neo-fg-14); text-underline-offset: 3px; }
 .chat-content a:hover { text-decoration-color: currentColor; }
+.chat-content .answer-cite { color: var(--neo-fg-9); text-decoration: none; }
+.chat-content .answer-cite:hover { color: var(--neo-fg-1); text-decoration: underline; }
+.chat-content .answer-sources { list-style: none; padding-left: 0; font-size: 14px; line-height: 1.5; }
+.chat-content .answer-sources li { display: flex; gap: 10px; }
+.chat-content .answer-sources li > span { flex: none; min-width: 1.2em; color: var(--neo-fg-9); font-variant-numeric: tabular-nums; }
+.chat-content .answer-sources small { color: var(--neo-fg-9); font-size: 13px; }
 .chat-content pre { margin: 0 0 18px; }
 /* A fenced block carries its own Copy, beside the code and never over it. */
 .code-block { position: relative; margin: 0 0 18px; }
@@ -1064,6 +1128,8 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 .message-edit-form button { min-height: 34px; border: 1px solid var(--neo-control); border-radius: 6px; background: transparent; padding: 0 14px; font: 500 13px var(--neo-font-text); }
 .message-edit-form button[type="submit"] { border-color: var(--neo-accent); background: var(--neo-accent); color: var(--neo-on-accent); }
 .chat-message-status { margin-top: 6px; color: var(--neo-danger-text); font: 13px var(--neo-font-text); }
+.message-unanswered { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 10px; border-top: 1px solid var(--neo-line-bright); padding-top: 10px; }
+.message-unanswered p { flex: 1 1 200px; margin: 0; color: var(--neo-fg-6); font: 13px/1.5 var(--neo-font-text); }
 .message-cloud { margin-top: 10px; color: var(--neo-fg-9); font-size: 13px; }
 .message-offer { margin-top: 14px; }
 .own-list { display: grid; gap: 14px; margin-top: 12px; }
@@ -1092,6 +1158,33 @@ select:not([multiple]):hover:not(:disabled), select:not([multiple]):focus { --se
 @keyframes box-up { from { transform: translateY(calc(10vh - 20px)); } }
 /* No scene: there is nothing to stand under, so the box takes the middle. */
 html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
+.copy-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin: 0 8px 6px;
+  color: var(--neo-fg-3);
+  font: 14px/1.4 var(--neo-font-text);
+  overflow-wrap: anywhere;
+}
+.copy-line .ahead-word { padding-inline: 4px; }
+.composer-menu .dialog-caption { max-width: 270px; margin: 0 10px 6px; }
+.copy-files {
+  display: grid;
+  gap: 6px;
+  max-height: 32vh;
+  overflow: auto;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+  color: var(--neo-fg-2);
+  font: 14px/1.5 var(--neo-font-text);
+}
+.copy-files li + li { border-top: 1px solid var(--neo-line); padding-top: 6px; }
+.copy-files span { color: var(--neo-warn); }
+.copy-error { color: var(--neo-danger); margin: 4px 0; overflow-wrap: anywhere; }
 .chat-input-shell {
   position: relative;
   border: 1px solid transparent;
@@ -1127,6 +1220,8 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
    Only words and a line, because the box is the one solid thing over the scene. */
 .ahead { margin: -6px 0 12px -10px; border-bottom: 1px solid var(--neo-line-bright); padding-bottom: 8px; }
 .ahead-top { display: flex; min-height: 28px; align-items: center; justify-content: space-between; gap: 12px; padding-left: 10px; color: var(--neo-fg-9); font-size: 13px; }
+.ahead-top.is-used-up { flex-wrap: wrap; row-gap: 0; }
+.ahead-top.is-used-up .ahead-word:first-child { margin-left: -10px; }
 .ahead-lines { max-height: 186px; margin: 0; padding: 0; list-style: none; overflow-y: auto; overscroll-behavior: contain; }
 .ahead-line { display: flex; min-height: 36px; flex-wrap: wrap; align-items: center; column-gap: 12px; border-radius: 6px; padding-left: 10px; }
 .ahead-words { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--neo-fg-3); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
@@ -1143,6 +1238,45 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .ahead-editing { display: flex; flex: 1; min-width: 0; align-items: flex-end; gap: 4px; padding: 6px 0; }
 .ahead-editing textarea { flex: 1; min-width: 0; resize: none; border: 0; border-radius: 6px; background: var(--neo-well); padding: 6px 10px; color: var(--neo-fg-1); font: 15px/1.5 var(--neo-font-text); }
 
+/* A chat found by what was said in it: its name, and the words. */
+.found-chat { display: grid; gap: 1px; margin: 1px 8px; border: 0; border-radius: 6px; background: transparent; padding: 7px 10px; color: var(--neo-fg-5); font: 13px/1.4 var(--neo-font-text); text-align: left; }
+.found-chat:hover, .found-chat.active { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.found-chat strong { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.found-chat span { display: -webkit-box; overflow: hidden; color: var(--neo-fg-9); font-size: 12px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+
+/* Saved prompts: what a "/" brings up in the box, and the page they are kept on. */
+.prompt-choices { display: grid; max-height: 240px; margin: -8px -4px 8px -10px; border-bottom: 1px solid var(--neo-line-bright); padding-bottom: 8px; overflow-y: auto; overscroll-behavior: contain; }
+.prompt-choice { display: flex; min-width: 0; min-height: 36px; align-items: baseline; gap: 12px; border: 0; border-radius: 6px; background: transparent; padding: 8px 10px; font: 15px/1.3 var(--neo-font-text); text-align: left; }
+.prompt-choice.is-at { background: var(--neo-lift-a10); }
+.prompt-choice strong { flex: none; max-width: 45%; overflow: hidden; color: var(--neo-fg-2); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.prompt-choice span { min-width: 0; overflow: hidden; color: var(--neo-fg-9); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.prompt-list { margin: 0 -10px 16px; padding: 0; list-style: none; }
+.prompt-list li { display: flex; align-items: center; gap: 8px; border-radius: 6px; }
+.prompt-use { display: grid; min-width: 0; flex: 1; gap: 2px; border: 0; border-radius: 6px; background: transparent; padding: 10px; font: 14px/1.45 var(--neo-font-text); text-align: left; }
+.prompt-use:hover { background: var(--neo-lift-a04); }
+.prompt-use strong { overflow: hidden; color: var(--neo-fg-2); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.prompt-use span { display: -webkit-box; overflow: hidden; color: var(--neo-fg-9); font-size: 13px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.prompt-acts { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; }
+.prompt-acts small { margin-right: auto; color: var(--neo-fg-9); font-size: 13px; }
+.prompt-none { margin: 0 0 20px; color: var(--neo-fg-6); font-size: 15px; line-height: 1.5; }
+
+/* A question on the side: a small window over the box, for as long as it is open. */
+.aside { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 6; display: flex; width: min(520px, 100%); max-height: min(460px, calc(100vh - 240px)); flex-direction: column; border: 1px solid transparent; border-radius: 10px; background: linear-gradient(var(--neo-object), var(--neo-object)) padding-box, var(--neo-lit); padding: 0 6px 6px; box-shadow: var(--neo-cast); }
+.aside header { display: flex; flex: none; min-height: 44px; align-items: center; gap: 10px; padding: 0 2px 0 12px; }
+.aside header strong { color: var(--neo-fg-2); font-size: 14px; font-weight: 500; }
+.aside header span { flex: 1; min-width: 0; overflow: hidden; color: var(--neo-fg-9); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.aside-said { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 12px 8px; }
+.aside-said article + article { margin-top: 16px; }
+.aside-asked { margin: 0 0 6px; color: var(--neo-fg-6); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.aside-said .chat-content { font-size: 15px; line-height: 1.55; }
+.aside-said .ahead-word { margin: 4px 0 0 -10px; }
+.aside-wait { margin: 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.6; }
+.aside-error { margin: 6px 0 0; color: var(--neo-danger-text); font-size: 13px; line-height: 1.5; }
+.aside-ask { display: flex; flex: none; align-items: center; gap: 4px; border: 1px solid var(--neo-control); border-radius: 6px; background: var(--neo-well); padding: 0 4px 0 0; }
+.aside-ask:focus-within { border-color: var(--neo-fg-6); }
+.aside .aside-ask input { flex: 1; min-width: 0; min-height: 40px; border: 0; outline: 0; box-shadow: none; background: transparent; padding: 0 12px; color: var(--neo-fg-1); font: 15px var(--neo-font-text); }
+.composer-aside { white-space: nowrap; }
+
 /* Files held over the page: the box they would land in says so. */
 .chat-input-shell.is-dropping { border-color: var(--neo-accent-bright); }
 .composer-drop { margin: -4px 0 12px; color: var(--neo-accent-bright); font-size: 13px; }
@@ -1150,6 +1284,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 /* Asked once, under the reply that takes long. */
 .tell-me { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 8px; margin-bottom: 16px; color: var(--neo-fg-6); font-size: 13px; }
 .tell-me > span { margin-right: 8px; }
+.tell-me > .tell-me-acts { display: inline-flex; gap: 4px; margin-right: 0; }
 
 /* What the next turn will be on the left, who answers and send on the right. */
 .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-left: -8px; }
@@ -1288,6 +1423,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .profile-form label:not(.profile-picture-input) { display: grid; gap: 8px; color: var(--neo-fg-6); font-size: 13px; font-weight: 500; }
 .profile-form input:not([type="file"]) { width: 100%; min-height: 48px; border-radius: 6px; background: var(--neo-panel); padding: 10px 14px; color: var(--neo-fg-2); font-size: 14px; }
 .profile-form .password-field-control input { padding-right: 50px; }
+.profile-form-note { margin: -8px 0 0; color: var(--neo-fg-9); font-size: 12px; line-height: 1.5; }
 .profile-form input:focus-visible { outline: 2px solid var(--neo-accent); outline-offset: 1px; }
 .profile-form .password-reveal { right: 6px; width: 38px; height: 38px; border-radius: 6px; color: var(--neo-fg-9); }
 .profile-form .password-reveal:hover, .profile-form .password-reveal:focus-visible { color: var(--neo-fg-1); }
@@ -1358,7 +1494,8 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 @media (pointer: coarse) {
   .sidebar-scroll-list { --neo-chat-row: 46px; }
   :is(.project-folder summary, .project-chat-item, .chat-item, .system-nav button, .sidebar-settings, .project-folder-new-chat, .sidebar-section-collapse,
-    .neo-button, .row-actions-menu button, .message-actions-menu button, .composer-menu-action, .agent-chip, .composer-openings button, .set-nav-item, .ahead-word, .message-files a) { min-height: 44px; }
+    .page-preview select, .page-preview .dialog-close,
+    .neo-button, .row-actions-menu button, .message-actions-menu button, .composer-menu-action, .agent-chip, .composer-openings button, .set-nav-item, .ahead-word, .message-files a, .prompt-choice, .prompt-use, .running-line) { min-height: 44px; }
   :is(.sidebar-collapse-button, .sidebar-rail-button, .sidebar-section-toggle, .sidebar-palette-button, .project-folder-delete, .row-actions-trigger, .message-actions-trigger, .message-copy, .composer-tool, .dialog-close, .sidebar-profile, .scene-switch button, .ahead-act) { width: 44px; height: 44px; }
   .chat-input-form .send-button { width: 44px; height: 44px; }
   .ahead-act.is-first { display: none; }
@@ -1385,7 +1522,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
   .neo-mobile-menu { width: 44px; height: 44px; }
   .neo-mobile-menu svg { width: 22px; height: 22px; }
   .neo-mobile-title { flex: 1; min-width: 0; overflow: hidden; margin: 0; color: var(--neo-text); font-size: 16px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-  .neo-app > :not(.neo-sidebar):not(.neo-mobile-bar):not(.neo-nav-scrim) { flex: 1 1 auto; height: auto; min-height: 0; }
+  .neo-app > :not(.neo-sidebar):not(.neo-mobile-bar):not(.neo-nav-scrim):not(.small-bar) { flex: 1 1 auto; height: auto; min-height: 0; }
   .neo-app > .neo-sidebar {
     position: fixed;
     top: 0;
@@ -1410,6 +1547,8 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
   .chat-input-wrap { bottom: calc(8px + env(safe-area-inset-bottom, 0px)); left: 8px; width: calc(100vw - 16px); }
   .chat-input-wrap.is-home { bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
   .chat-input-shell { padding: 14px 10px 6px 16px; }
+  .composer-aside { display: none; }
+  .aside { max-height: min(420px, calc(100vh - 260px)); }
   .composer-openings { display: grid; grid-template-columns: 1fr 1fr; margin: -8px 0 0 -10px; }
   .composer-openings button { text-align: left; }
   /* What is pressed on one line; who answers, and how, on the next. */
@@ -1565,6 +1704,7 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .stg-group + .stg-group { margin-top: 12px; }
 .settings-dialog .stg-group-title { margin: 0 0 4px; border-bottom: 1px solid var(--neo-line-bright); padding-bottom: 8px; color: var(--neo-fg-1); font: 600 14px var(--neo-font-text); }
 .stg-block { display: grid; gap: 4px; }
+.stg-block:has(> .stg-actions) + .stg-block { margin-top: 12px; }
 :is(.stg-row, .stg-inline-form) + :is(.stg-row, .stg-inline-form) { border-top: 1px solid var(--neo-line-bright); }
 .stg-row {
   display: flex;
@@ -1578,7 +1718,8 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .stg-row-text > strong,
 .stg-row-text > label { color: var(--neo-fg-2); font: 500 14px var(--neo-font-text); }
 .settings-dialog .stg-row-text p { margin: 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; max-width: 56ch; }
-.stg-row-control { display: flex; flex: 0 0 auto; align-items: center; }
+.stg-row-control { display: flex; flex: 0 0 auto; align-items: center; gap: 10px; }
+.settings-dialog .stg-row-text .stg-problem { color: var(--neo-warn); }
 .stg-select { width: 220px; max-width: 100%; min-height: 34px; padding: 5px 12px; font-size: 13px; }
 .stg-select-narrow { width: 120px; }
 .settings-dialog .stg-note { margin: 2px 0 0; color: var(--neo-fg-9); font-size: 13px; line-height: 1.5; }
@@ -1595,9 +1736,12 @@ html:not([data-chat-bg]) .chat-input-wrap.is-home { bottom: 46vh; }
 .computer-places > li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--neo-line-bright); color: var(--neo-fg-2); font-size: 14px; }
 .computer-places > li > span { min-width: 0; overflow-wrap: anywhere; }
 .computer-done > li { border-bottom: 1px solid var(--neo-line-bright); }
-.computer-done summary { display: grid; gap: 2px; padding: 10px 0; cursor: pointer; list-style: none; }
-.computer-done summary::-webkit-details-marker { display: none; }
+:is(.computer-done, .old-chats) summary { display: grid; gap: 2px; padding: 10px 0; cursor: pointer; list-style: none; }
+:is(.computer-done, .old-chats) summary::-webkit-details-marker { display: none; }
 .computer-done summary:hover .computer-asked { color: var(--neo-fg-1); }
+.settings-dialog .old-chats .old-chats-said { color: var(--neo-fg-2); }
+.old-chats summary { color: var(--neo-fg-5); font-size: 13px; }
+.old-chats summary:hover { color: var(--neo-fg-1); }
 .computer-asked { overflow: hidden; color: var(--neo-fg-3); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
 .computer-done small { color: var(--neo-fg-9); font-size: 13px; font-variant-numeric: tabular-nums; }
 .settings-dialog .computer-done ol { display: grid; gap: 6px; margin: 2px 0 12px; border-left: 1px solid var(--neo-line-bright); padding-left: 14px; }
@@ -1911,7 +2055,9 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
 }
 .chat-attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-attachment small { flex: 0 0 auto; color: var(--neo-faint); font: 12px var(--neo-font-text); font-variant-numeric: tabular-nums; }
-.chat-attachment.has-problem { max-width: 100%; }
+.chat-attachment.has-problem, .chat-attachment.is-words { max-width: 100%; }
+.chat-attachment.is-words .chat-attachment-name { flex: none; }
+.chat-attachment.is-words small { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-attachment.has-problem small { flex: 0 1 auto; color: var(--neo-fg-3); }
 /* The files a sent message carries, and what an answer was read from. */
 .message-files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
@@ -2444,12 +2590,51 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
   margin-bottom: 14px;
 }
 .chat-tools-toolbar p { margin: 0; color: var(--neo-muted); font-size: 12px; line-height: 1.6; }
+/* What a run changed. The scene stays visible: only the changed lines are tinted. */
+.agent-diff { min-width: 0; border: 1px solid var(--neo-line-bright); border-radius: 8px; }
+.agent-diff-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 4px 14px; color: var(--neo-fg-2); font-size: 14px; }
+.agent-diff-head button { width: 32px; height: 32px; border: 0; border-radius: 6px; background: transparent; color: var(--neo-fg-6); font-size: 18px; }
+.agent-diff-head button:hover { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+.agent-diff-body { max-height: 60vh; overflow: auto; margin: 0; border-top: 1px solid var(--neo-line); padding: 12px 14px; font-size: 13px; }
+.diff-file { border-top: 1px solid var(--neo-line); }
+.diff-file summary { display: flex; min-height: 40px; align-items: center; gap: 10px; padding: 0 14px; color: var(--neo-fg-6); font-size: 13px; cursor: pointer; }
+.diff-file summary:hover { color: var(--neo-fg-1); }
+.diff-path { min-width: 0; color: var(--neo-fg-3); font-family: var(--neo-font-data); overflow-wrap: anywhere; }
+.diff-count { display: flex; flex: none; gap: 8px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.diff-count .is-added, .is-added > .diff-mark { color: var(--neo-success); }
+.diff-count .is-removed, .is-removed > .diff-mark { color: var(--neo-danger); }
+.diff-lines { max-height: 60vh; overflow: auto; padding-bottom: 8px; font: 13px/1.6 var(--neo-font-data); }
+.diff-line { display: grid; min-width: max-content; grid-template-columns: 52px 20px 1fr; }
+.given-lines { overflow: auto; padding: 8px 0; font: 13px/1.6 var(--neo-font-data); }
+.given-lines .diff-line { grid-template-columns: 28px 1fr; }
+.given-lines .diff-mark { text-align: center; }
+.diff-line.is-added { background: color-mix(in srgb, var(--neo-success) 9%, transparent); }
+.diff-line.is-removed { background: color-mix(in srgb, var(--neo-danger) 9%, transparent); }
+.diff-line code { border: 0; background: none; padding: 0 14px 0 0; color: var(--neo-fg-3); font: inherit; white-space: pre; tab-size: 4; }
+.diff-line.is-same code { color: var(--neo-fg-6); }
+.diff-number { position: sticky; left: 0; border: 0; border-radius: 0; background: transparent; padding: 0 8px 0 0; color: var(--neo-fg-9); font: inherit; font-size: 12px; text-align: right; }
+.diff-number:hover, .diff-line.is-said > .diff-number { background: var(--neo-lift-a10); color: var(--neo-fg-1); }
+.diff-gap { padding: 2px 0 2px 34px; color: var(--neo-fg-9); }
+.diff-comment, .diff-said { position: sticky; left: 0; grid-column: 1 / -1; width: min(560px, 100%); margin: 4px 0 6px; padding-left: 72px; font: 14px/1.5 var(--neo-font-text); }
+.diff-comment { display: flex; flex-wrap: wrap; gap: 0 4px; scroll-margin-block: 24px 220px; }
+.diff-comment textarea { flex: 1 0 100%; border: 1px solid var(--neo-control); border-radius: 6px; background: var(--neo-lift-a04); padding: 7px 10px; color: var(--neo-fg-1); font: inherit; resize: vertical; }
+.diff-said { border: 0; background: transparent; padding-block: 2px; color: var(--neo-fg-1); text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-off { margin: 8px 0; border-left: 2px solid var(--neo-line-bright); padding-left: 12px; font: 14px/1.5 var(--neo-font-text); overflow-wrap: anywhere; }
+.diff-off span { color: var(--neo-muted); }
+.diff-off code { display: block; }
+.diff-off p { margin: 2px 0; }
+.diff-off button { border: 0; background: transparent; padding: 0; color: var(--neo-muted); font: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.diff-said:hover { text-decoration: underline; text-underline-offset: 3px; }
+.diff-end { border-top: 1px solid var(--neo-line); padding: 10px 14px; }
+.diff-end small { color: var(--neo-fg-9); font-size: 13px; }
 .agent-run-outcome {
   color: var(--neo-muted);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
 .agent-run-outcome p { margin: 3px 0 0; }
+.agent-order { color: var(--neo-muted); font-size: 13px; }
+.agent-order blockquote { margin: 6px 0 0; border-left: 2px solid var(--neo-line-bright); padding-left: 12px; overflow-wrap: anywhere; }
 
 .chat-tools-list { display: grid; max-height: min(52vh, 460px); overflow-y: auto; margin: 0; padding: 0; list-style: none; }
 .sidebar-items-panel .chat-tools-list { max-height: none; margin: 8px 0; }
@@ -2773,6 +2958,9 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
   animation: view-loading 200ms ease-out 300ms backwards;
 }
 .ws-panel > .view-loading { padding: 0; }
+/* Fixed, because the part that is missing may be a page, a window over it or one line of it. */
+.part-missing { position: fixed; z-index: 400; top: 76px; left: 50%; display: flex; width: max-content; max-width: min(440px, calc(100vw - 32px)); align-items: center; gap: 14px; translate: -50% 0; border: 1px solid var(--neo-line-bright); border-radius: 10px; background: var(--neo-object); padding: 14px 16px; }
+.part-missing p { margin: 0; color: var(--neo-fg-3); font-size: 14px; line-height: 1.5; }
 @keyframes view-loading { from { opacity: 0; } }
 
 /* .ws-panel is the single-column counterpart to the two-pane .ws layout (workspace.css): full
@@ -3108,11 +3296,9 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
 .voice-status-detail { color: var(--neo-fg-9); }
 
 .voice-panel { border: 1px solid var(--neo-line-bright); border-radius: 6px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.voice-panel.is-blocked { border-color: var(--neo-warn-line); }
 .voice-panel h3 { margin: 0; font-size: 13px; font-weight: 600; }
 .voice-panel p { margin: 0; font-size: 12px; color: var(--neo-fg-9); line-height: 1.55; }
 .voice-panel-lede { margin: 0; }
-.voice-command { margin: 0; padding: 8px 10px; background: var(--neo-lift-a06); border-radius: 6px; font-family: var(--neo-font-data); font-size: 12px; overflow-x: auto; user-select: all; }
 
 .voice-model { border-top: 1px solid var(--neo-line-bright); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .voice-model:first-of-type { border-top: none; padding-top: 0; }
@@ -3291,7 +3477,7 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
    and can be clicked, on the first frame. A dialog only fades: its lit edge is
    drawn against the window, and a transform would move it off its light. */
 .modal-backdrop { animation: neo-dim .14s ease-out; }
-.composer-menu { animation: neo-unfold-up .14s var(--ease-out); }
+.composer-menu, .aside { animation: neo-unfold-up .14s var(--ease-out); }
 .row-actions-menu, .nw-menu, .nw-popover { animation: neo-unfold .14s var(--ease-out); }
 
 /* What was sent leaves the box and lands. The reply opens where it will be
@@ -3309,10 +3495,53 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0
 .is-revealing::view-transition-old(root) { animation: none; }
 .is-revealing::view-transition-new(root) { animation: neo-reveal .52s cubic-bezier(.4, 0, .2, 1); mix-blend-mode: normal; }
 
-[data-render="light"] :is(.modal-backdrop, .composer-menu, .row-actions-menu, .nw-menu, .nw-popover,
+[data-render="light"] :is(.modal-backdrop, .composer-menu, .aside, .row-actions-menu, .nw-menu, .nw-popover,
   .neo-chat-message.is-arriving .message-stack, .chat-bg-layer, .chat-input-wrap) { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  .modal-backdrop, .composer-menu, .row-actions-menu, .nw-menu, .nw-popover, .chat-input-wrap,
+  .modal-backdrop, .composer-menu, .aside, .row-actions-menu, .nw-menu, .nw-popover, .chat-input-wrap,
   .neo-chat-message:is(.user, .assistant).is-arriving .message-stack, .chat-bg-layer { animation: none; }
   .chat-bg-layer, .bg-card-preview canvas { transition: none; }
+}
+
+/* The small window that opens over other apps (SmallWindow.jsx): a chat with a thin strip
+   above it. The program with the icon draws no title of its own, so the strip is what is dragged. */
+html[data-small] { --small-bar: 36px; }
+.neo-app.is-small { --neo-sidebar-width: 0px; flex-direction: column; }
+.neo-app.is-small > :not(.small-bar) { flex: 1 1 auto; height: auto; min-height: 0; }
+.small-bar { position: relative; z-index: 21; display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 2px; height: var(--small-bar); padding: 0 6px 0 16px; background: var(--neo-sidebar); }
+.small-bar, .small-bar * { cursor: default; user-select: none; -webkit-user-select: none; }
+.small-bar-title { flex: 1; min-width: 0; overflow: hidden; color: var(--neo-fg-4); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.small-bar-act, .small-bar-close { min-height: 28px; border: 0; border-radius: 6px; background: transparent; padding: 0 10px; color: var(--neo-fg-5); font: 13px var(--neo-font-text); cursor: pointer; }
+.small-bar-act:first-child { margin-right: auto; }
+.small-bar-act:hover, .small-bar-close:hover { background: var(--neo-lift-a08); color: var(--neo-fg-1); }
+.small-bar-close { display: grid; width: 28px; place-items: center; padding: 0; }
+.small-bar-close svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+/* It is a small window, not a phone: a pointer needs no wide margins. */
+.is-small .neo-shell { padding: 12px 0 150px; }
+.is-small .chat-input-wrap, .is-small .chat-input-wrap.is-home { bottom: 10px; animation: none; }
+html[data-small]:not([data-chat-bg]) .is-small .chat-input-wrap.is-home { bottom: 10px; }
+.is-small .composer-openings { display: flex; flex-wrap: wrap; justify-content: flex-start; }
+.is-small .composer-openings button:nth-child(5) { display: block; }
+.is-small .send-place { width: 36px; }
+.is-small .composer-menu { max-height: calc(100dvh - var(--small-bar) - 176px); }
+
+/* After "Quit Neo": nothing on the page answers any more. */
+.neo-closed { position: fixed; inset: 0; z-index: 4000; display: grid; align-content: center; justify-items: center; gap: 6px; padding: 24px; background: var(--neo-bg); color: var(--neo-fg-1); text-align: center; }
+.neo-closed strong { font-size: 22px; font-weight: 600; }
+.neo-closed p { margin: 0; color: var(--neo-fg-5); font-size: 15px; }
+
+/* "Print or save as PDF" under an answer: only the answer, dark on white, whatever the theme. */
+.print-only { display: none; }
+@media print {
+  html.is-printing, .is-printing body { overflow: visible; height: auto; background: #fff !important; }
+  .is-printing body > :not(.print-only) { display: none !important; }
+  .is-printing .print-only {
+    --neo-fg-1: #000; --neo-fg-2: #111; --neo-fg-3: #222; --neo-fg-6: #444; --neo-fg-9: #555; --neo-fg-11: #555; --neo-fg-14: #999;
+    --neo-line-bright: #ccc; --neo-control: #999; --neo-well: #f5f5f5; --neo-lift-a08: rgba(0, 0, 0, .06);
+    display: block; color: #111; font-size: 12pt; line-height: 1.5;
+  }
+  .print-only > :is(p, ul, ol, h1, h2, h3, h4, h5, h6, blockquote) { max-width: none; }
+  .print-only :is(h1, h2, h3, h4) { break-after: avoid; }
+  .print-only :is(tr, pre, img) { break-inside: avoid; }
+  .print-only table { display: table; width: 100%; }
 }

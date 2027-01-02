@@ -19,14 +19,14 @@ fetch() {
   esac
 }
 
-# A small app that opens Neo in a Terminal window. Made on this computer, so it needs no signing.
+# A small app: Neo's icon in the menu bar. Made on this computer, so it needs no signing.
 mac_app() {
   rm -rf "$1"; mkdir -p "$1/Contents/MacOS" "$1/Contents/Resources"
-  ln -sf "$ROOT/neo" "$1/Contents/Resources/Neo.command"
+  ln -sf "$ROOT/neo" "$1/Contents/Resources/neo"
   sips -s format icns "$KEEP/frontend/dist/icon-512.png" --out "$1/Contents/Resources/Neo.icns" >/dev/null 2>&1 || true
   cat > "$1/Contents/MacOS/Neo" <<'END'
 #!/bin/sh
-exec open -a Terminal "$(dirname "$0")/../Resources/Neo.command"
+exec "$(dirname "$0")/../Resources/neo" app
 END
   chmod 755 "$1/Contents/MacOS/Neo"
   cat > "$1/Contents/Info.plist" <<'END'
@@ -39,6 +39,7 @@ END
 <key>CFBundleIconFile</key><string>Neo</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSUIElement</key><true/>
 </dict></plist>
 END
 }
@@ -84,9 +85,11 @@ main() {
   # Written last and moved into place, so an update that fails leaves the old Neo working.
   cat > "$TMP/neo" <<END
 #!/bin/sh
-# Starts Neo. Written by Neo's installer.
+# Starts Neo in this terminal. "neo app" starts it with its icon and without a terminal,
+# "neo ask" opens the small window of the one that runs. Written by Neo's installer.
 export NEO_DATA_DIR="\${NEO_DATA_DIR:-$ROOT/data}"
-cd "$APP" && exec .venv/bin/python -m app.cli.launch "\$@"
+case "\${1:-}" in app|ask) START=app.desk ;; *) START=app.cli.launch ;; esac
+cd "$APP" && exec .venv/bin/python -m "\$START" "\$@"
 END
   chmod 755 "$TMP/neo"; mv "$TMP/neo" "$ROOT/neo"
   KEEP="$APP"; APP=
@@ -100,7 +103,7 @@ END
       LAST="$OLD"
     done
   else
-    say "Neo is still running. Close it and start it again to use the new version."
+    say "Neo is still running. Quit it and start it again to use the new version."
   fi
 
   if [ -z "${NEO_INSTALL_ROOT:-}" ]; then
@@ -108,10 +111,10 @@ END
     if [ "$SYSTEM" = mac ]; then
       mac_app "$HOME/Applications/Neo.app"
       say "Neo is installed. Start it from Spotlight (Command-Space, then Neo) or from the"
-      say "Applications folder in your home folder."
+      say "Applications folder in your home folder. Its icon is in the menu bar."
     else
       mkdir -p "$HOME/.local/share/applications"
-      printf '[Desktop Entry]\nType=Application\nName=Neo\nComment=Your local AI assistant\nExec="%s"\nIcon=%s\nTerminal=true\nCategories=Utility;\n' \
+      printf '[Desktop Entry]\nType=Application\nName=Neo\nComment=Your local AI assistant\nExec="%s" app\nIcon=%s\nTerminal=false\nCategories=Utility;\n' \
         "$ROOT/neo" "$KEEP/frontend/dist/icon-192.png" > "$HOME/.local/share/applications/neo.desktop"
       say "Neo is installed. Start it from your applications menu: Neo"
     fi

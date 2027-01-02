@@ -1257,6 +1257,7 @@ class StartResearchRequest(BaseModel):
     repo_id: str | None = None
     memory_enabled: bool = True
     incognito: bool = False
+    timezone: str | None = Field(default=None, max_length=64)
     #: A plan from the preview, as the person edited it. Checked again before it is used;
     #: the run then researches it instead of planning its own.
     plan: dict[str, Any] | None = None

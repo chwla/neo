@@ -14,6 +14,7 @@
  * refuses, and can pull its module-preload helper into the worklet scope.
  */
 
+import { heldByDesk } from "../smallWindow.js";
 import { createResampler, floatToInt16, TARGET_RATE, rms } from "./resampler.js";
 
 export const SAMPLE_RATE = TARGET_RATE;
@@ -66,6 +67,15 @@ export function captureSupport() {
       remedy: "Open Neo at localhost, or put HTTPS in front of it.",
     };
   }
+  if (heldByDesk()) {
+    // Its program has not told macOS what it would want a microphone for, and is ended if it asks.
+    return {
+      supported: false,
+      reason: "unsupported_context",
+      message: "The small window has no microphone. Open Neo to speak.",
+      remedy: "",
+    };
+  }
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
     return {
       supported: false,
@@ -85,7 +95,8 @@ export function captureSupport() {
  * recording, which the caller keeps -- so a chunk that failed to upload costs nothing
  * but a partial, and the authoritative transcription still sees every word.
  */
-export async function startRecording({ onChunk, onLevel, onError } = {}) {
+export async function startRecording(listens = {}) {
+  let hears = listens;
   const support = captureSupport();
   if (!support.supported) throw Object.assign(new Error(support.message), support);
 
@@ -120,7 +131,18 @@ export async function startRecording({ onChunk, onLevel, onError } = {}) {
   } catch {
     context = new AudioContext();
   }
-  if (context.state === "suspended") await context.resume();
+  if (context.state === "suspended") {
+    // A page nobody has touched yet may not begin with sound, in some browsers. A click will do.
+    const press = () => context.resume();
+    const late = setTimeout(() => hears.onWaiting?.(), 600);
+    for (const event of ["pointerdown", "keydown"]) window.addEventListener(event, press, true);
+    try {
+      await context.resume();
+    } finally {
+      clearTimeout(late);
+      for (const event of ["pointerdown", "keydown"]) window.removeEventListener(event, press, true);
+    }
+  }
 
   await context.audioWorklet.addModule(`${import.meta.env.BASE_URL ?? "/"}assets/pcm-recorder.worklet.js`);
 
@@ -128,7 +150,9 @@ export async function startRecording({ onChunk, onLevel, onError } = {}) {
   const node = new AudioWorkletNode(context, "pcm-recorder");
 
   const resampler = createResampler(context.sampleRate, SAMPLE_RATE);
-  const everything = [];
+  let everything = [];
+  let loud = []; // [where a piece ended, how loud it was]
+  let length = 0; // samples since it was opened, the ones let go of included
   let pending = [];
   let pendingLength = 0;
   let stopped = false;
@@ -149,7 +173,7 @@ export async function startRecording({ onChunk, onLevel, onError } = {}) {
         else pending[0] = head.subarray(wanted);
       }
       pendingLength -= take;
-      onChunk?.(chunk);
+      hears.onChunk?.(chunk);
       if (force && pendingLength === 0) return;
     }
   }
@@ -161,12 +185,14 @@ export async function startRecording({ onChunk, onLevel, onError } = {}) {
       const resampled = resampler.process(pcm);
       const samples = floatToInt16(resampled);
       everything.push(samples);
+      length += samples.length;
+      loud.push([length, level ?? rms(resampled)]);
       pending.push(samples);
       pendingLength += samples.length;
-      onLevel?.({ rms: level ?? rms(resampled), peak: peak ?? 0 });
+      hears.onLevel?.({ rms: level ?? rms(resampled), peak: peak ?? 0 });
       drain(false);
     } catch (error) {
-      onError?.(error);
+      hears.onError?.(error);
     }
   };
 
@@ -200,12 +226,33 @@ export async function startRecording({ onChunk, onLevel, onError } = {}) {
   // A track can end on its own -- the device is unplugged, or permission is revoked
   // mid-sentence. That must finalise what was already said rather than discard it.
   stream.getTracks().forEach((track) => {
-    track.addEventListener("ended", () => onError?.(Object.assign(new Error("ended"), { code: "track_ended" })));
+    track.addEventListener("ended", () => hears.onError?.(Object.assign(new Error("ended"), { code: "track_ended" })));
   });
 
   return {
     sampleRate: SAMPLE_RATE,
     inputRate: context.sampleRate,
+    /** Another listener for the same open microphone: a dictation that became a conversation. */
+    follow(next) {
+      hears = next;
+    },
+    get length() {
+      return length;
+    },
+    /** How loud what it holds was, for somebody who listens only from now on. */
+    levels: () => loud,
+    /** Lets go of what came before ``position``, so an open microphone does not pile up. */
+    keepFrom(position) {
+      while (loud.length && loud[0][0] <= position) loud.shift();
+      let start = length - everything.reduce((sum, part) => sum + part.length, 0);
+      while (everything.length && start + everything[0].length <= position) {
+        start += everything[0].length;
+        everything.shift();
+      }
+      if (everything.length && start < position) {
+        everything = [everything[0].slice(Math.round(position - start)), ...everything.slice(1)];
+      }
+    },
     get seconds() {
       return everything.reduce((total, part) => total + part.length, 0) / SAMPLE_RATE;
     },

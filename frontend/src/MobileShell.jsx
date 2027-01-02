@@ -36,23 +36,25 @@ const VIEW_TITLES = {
   compareModels: "Compare Models",
 };
 
-function mediaQuery() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(NARROW_SHELL_QUERY) : null;
-}
-
-/** Whether the shell is in its phone layout. False wherever there is no window. */
-export function useNarrowShell() {
+function useMedia(wanted) {
+  const ask = () => (typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(wanted) : null);
   return useSyncExternalStore(
     (onChange) => {
-      const query = mediaQuery();
+      const query = ask();
       if (!query) return () => {};
       query.addEventListener("change", onChange);
       return () => query.removeEventListener("change", onChange);
     },
-    () => Boolean(mediaQuery()?.matches),
+    () => Boolean(ask()?.matches),
     () => false,
   );
 }
+
+/** Whether the shell is in its phone layout. False wherever there is no window. */
+export const useNarrowShell = () => useMedia(NARROW_SHELL_QUERY);
+
+/** Whether a page a task made stands beside the chat. Where it does not, it covers it. */
+export const usePageBeside = () => useMedia("(min-width: 1120px)");
 
 export function shellTitle(activeView, chatTitle) {
   if (activeView === "chat") return chatTitle || "Neo";

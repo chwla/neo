@@ -18,6 +18,11 @@ from app.services.isolation.interpreter import InterpreterUnavailable, sandbox_p
 class FSOperationRefused(safe_fs.UnsafePath):
     """The reviewed version changed or the confined operation could not finish."""
 
+    def __init__(self, message: str, *, reason: str = "", detail: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.detail = detail
+
 
 #: Everything the confined helper runs: these two modules, and nothing else of Neo's.
 #: Their source is handed to the helper rather than imported from Neo's install
@@ -64,7 +69,9 @@ def _helper_sources() -> str:
         loader = getattr(module, "__loader__", None)
         source = loader.get_source(module.__name__) if loader is not None else None
         if not source:
-            raise FSOperationRefused(f"the source of {module.__name__} is not available")
+            raise FSOperationRefused(
+                f"the source of {module.__name__} is not available", reason="untouched"
+            )
         sources[module.__name__] = source
     return json.dumps(sources, sort_keys=True)
 
@@ -81,6 +88,10 @@ def apply(
     replacement: bytes | None,
     expected: bytes | None,
     permission_mode: int | None = None,
+    exact: bool = False,
+    temporary: str | None = None,
+    expected_mode: int | None = None,
+    identity: tuple[int, int] | None = None,
 ) -> None:
     """Write or delete only the exact file version the caller inspected.
 
@@ -92,10 +103,17 @@ def apply(
 
     target_root = Path(root)
     if not target_root.is_absolute():
-        raise FSOperationRefused("workspace root is not absolute")
-    root_dev, root_ino = safe_fs.root_identity(target_root)
+        raise FSOperationRefused("workspace root is not absolute", reason="untouched")
+    try:
+        root_dev, root_ino = safe_fs.root_identity(target_root)
+    except OSError as exc:
+        if not exact:
+            raise
+        raise FSOperationRefused(str(exc), reason="untouched") from exc
+    if identity is not None and identity != (root_dev, root_ino):
+        raise FSOperationRefused("The folder has been replaced.", reason="untouched")
     if replacement is not None and len(replacement) > fs_helper.MAX_DATA_BYTES:
-        raise FSOperationRefused("reviewed write is too large")
+        raise FSOperationRefused("reviewed write is too large", reason="untouched")
     request = {
         "operation": "write" if replacement is not None else "delete",
         "relative": relative,
@@ -109,43 +127,55 @@ def apply(
         "permission_mode": permission_mode,
     }
 
+    if temporary is not None and (not exact or not safe_fs.valid_temporary(temporary)):
+        raise FSOperationRefused("Invalid temporary name.", reason="untouched")
+    if exact:
+        request.update(exact=True, expected_mode=expected_mode, temporary=temporary)
+
     if isolation.status()["supported"]:
         try:
             python = sandbox_python()
+            result = isolation.run(
+                [python, "-I", "-S", "-B", "-c", _HELPER_START, _helper_sources()],
+                cwd=str(target_root),
+                env={"PATH": os.defpath, "HOME": str(target_root)},
+                purpose="fs_helper",
+                profile_id=_profile_id(),
+                workspace=str(target_root),
+                timeout=45,
+                stdin_text=json.dumps(request, sort_keys=True),
+            )
         except InterpreterUnavailable as exc:
+            if exact:
+                raise FSOperationRefused(str(exc), reason="untouched") from exc
             # The attestation would refuse the same way; never a direct write.
             raise isolation.IsolationRefused(
                 f"Neo did not start this run because its isolation self-check could not "
                 f"start: {exc}"
             ) from exc
-        result = isolation.run(
-            [python, "-I", "-S", "-B", "-c", _HELPER_START, _helper_sources()],
-            cwd=str(target_root),
-            env={"PATH": os.defpath, "HOME": str(target_root)},
-            purpose="fs_helper",
-            profile_id=_profile_id(),
-            workspace=str(target_root),
-            timeout=45,
-            stdin_text=json.dumps(request, sort_keys=True),
-        )
+        except (isolation.IsolationRefused, isolation.IsolationUnavailable) as exc:
+            if not exact:
+                raise
+            raise FSOperationRefused(str(exc), reason="untouched") from exc
         if result.quarantined:
             raise FSOperationRefused("confined helper cleanup failed")
         try:
             response = json.loads((result.stdout or "").strip().splitlines()[-1])
         except (ValueError, IndexError, TypeError):
             raise FSOperationRefused("confined helper did not return a result") from None
-        if (
-            result.exit_code != 0
-            or not isinstance(response, dict)
-            or response.get("ok") is not True
-        ):
-            reason = response.get("reason") if isinstance(response, dict) else None
-            raise FSOperationRefused(f"confined helper refused: {reason or 'failed'}")
-        return
-
-    response = fs_helper.apply_request(target_root, request)
+        if not isinstance(response, dict) or (result.exit_code != 0 and response.get("ok")):
+            raise FSOperationRefused("confined helper refused: failed")
+        source = "confined helper"
+    else:
+        response = fs_helper.apply_request(target_root, request)
+        source = "anchored operation"
     if response.get("ok") is not True:
-        raise FSOperationRefused(f"anchored operation refused: {response.get('reason')}")
+        reason = response.get("reason") or "failed"
+        if exact and reason == "invalid_request":
+            reason = "untouched"
+        raise FSOperationRefused(
+            f"{source} refused: {reason}", reason=reason, detail=response.get("detail", ""),
+        )
 
 
 __all__ = ["FSOperationRefused", "apply"]

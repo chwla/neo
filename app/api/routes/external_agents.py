@@ -66,9 +66,8 @@ TRUST_BOUNDARY = {
         "its own credentials and authentication",
     ],
     "summary": (
-        "This engine runs through its own CLI permission and sandbox model. "
-        "Neo starts and stops the run and records what it changed, but cannot "
-        "approve individual tool calls inside it."
+        "Each of these apps decides by its own settings what it may do. Neo starts and "
+        "stops it and records what it changed, but cannot ask you before each of its steps."
     ),
 }
 
@@ -144,8 +143,8 @@ def _require_account(request: Request) -> dict:
         raise HTTPException(
             status_code=403,
             detail=(
-                "External engines need a profile of your own. A guest session cannot "
-                "run them or see which account a CLI is signed in to."
+                "Coding apps need a profile of your own. A guest cannot use them or see "
+                "which account they are signed in to."
             ),
         )
     return profile

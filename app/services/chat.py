@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from threading import Condition, Lock, Thread
 from typing import Any
@@ -21,8 +21,17 @@ from app.core.config import get_settings
 from app.db.session import build_engine
 from app.models import Chat, ChatGeneration, ChatMessage
 from app.repositories.app_store import AppStore
-from app.services import own_lists
+from app.services import (
+    about_neo,
+    answer_files,
+    emergency,
+    home_country,
+    languages,
+    own_lists,
+    text_task,
+)
 from app.services.agent_core.guidance import agent_run_guidance
+from app.services.calendar import reminding
 from app.services.calendar.intent import is_social_pleasantry
 from app.services.calendar.service import (
     CalendarContextService,
@@ -34,8 +43,14 @@ from app.services.code_index.service import CodeIndexService
 from app.services.computer import plain, wish
 from app.services.computer import service as computer
 from app.services.context import ContextPackage
-from app.services.current_time import today_for_prompt
-from app.services.disclosure.chat_rows import stored_label
+from app.services.current_time import (
+    clock_for_prompt,
+    now_here,
+    today_for_prompt,
+    today_here,
+    weekday_for_prompt,
+)
+from app.services.disclosure.chat_rows import joined_rows, stored_label
 from app.services.disclosure.labels import (
     Label,
     Labeled,
@@ -46,6 +61,7 @@ from app.services.disclosure.labels import (
     to_json,
 )
 from app.services.documents import chat as documents
+from app.services.documents import links
 from app.services.files.service import WorkspaceFilesService
 from app.services.gallery.chat_lookup import GalleryMatches, wants_gallery
 from app.services.gallery.chat_lookup import lookup as gallery_lookup
@@ -76,6 +92,7 @@ from app.services.memory.statements import (
     set_aside,
     typed,
 )
+from app.services.memory.words import subject_words, tells_enough
 from app.services.memory_chat import (
     STABLE_MEMORY_POLICY,
     MemoryQueryContext,
@@ -96,13 +113,18 @@ from app.services.provider_runtime import waiting_words
 from app.services.provider_runtime.budget import estimate_tokens
 from app.services.provider_runtime.scheduler import Preempted, foreground_live
 from app.services.rules.resolver import RuleResolver
+from app.services.search import boxed, exact, follow_up, forecast, money, places
 from app.services.search.citations import (
     attach_supported_markers,
     audit_citations,
     citable_sentences,
     close_gaps,
+    fold_listed_sources,
     keep_code,
+    tells_of_the_wrong_pages,
     validate_citation_markers,
+    without_invented_figures,
+    without_page_talk,
 )
 from app.services.search.content import (
     FactResult,
@@ -110,17 +132,27 @@ from app.services.search.content import (
     release_timing,
     run_extractors,
 )
+from app.services.search.core import only_now_tells, stays_true
 from app.services.search.intent import (
     SearchIntentResolver,
+    asks_about_me,
+    asks_for_a_file,
     asks_for_a_text,
+    asks_for_news,
+    in_another_language,
     is_bare_search_command,
+    made_up,
+    only_tells_of_me,
     resolve_search_intent,
 )
 from app.services.search.live_data import (
     FrankfurterClient,
     LiveDataError,
     OpenMeteoClient,
+    clock_there_answer,
+    degrees,
     local_datetime_answer,
+    resolve_timezone,
 )
 from app.services.search.temporal import audit_answer, guard_unsourced_status
 from app.services.search.types import (
@@ -196,7 +228,7 @@ _CALENDAR_EXECUTION_STATEMENT: dict[str, str] = {
 #: several (no such event, unparseable time, no date at all) and guessing
 #: between them would be inventing detail again.
 _CALENDAR_NOT_COMPLETED_REPLY = (
-    "I couldn't work out that calendar change, so I didn't make one -- nothing "
+    "I couldn't work out that calendar change, so I didn't make one. Nothing "
     "was added, changed, or removed. Tell me the event and the exact day and "
     "time you want and I'll set it up."
 )
@@ -419,7 +451,8 @@ def chat_prompt_prefix(
     return (
         _PROMPT_IDENTITY
         + (_PROMPT_HIGH if reasoning else _PROMPT_LOW)
-        + f"Today's date is {today_for_prompt(timezone)}. Treat it as the "
+        + f"Today's date is {today_for_prompt(timezone)}, a {weekday_for_prompt(timezone)}. "
+        "Treat it as the "
         "present, even when it is later than your training data: this year and earlier "
         "years are not in the future. "
         + _PROMPT_AUTHORITY
@@ -681,7 +714,7 @@ class NeoChatService:
         self.turn_images: list[str] = []
         self.turn_image_items: list[dict] = []
         self._pending_image_ids = list(image_ids or [])
-        self._pending_file_ids = list(file_ids or [])
+        self._pending_file_ids = links.without_pages(list(file_ids or []))
         if ollama is None:
             from app.services.llm import get_llm_client
 
@@ -770,6 +803,15 @@ class NeoChatService:
 
     #: The documents that came with this message, and what this turn has of them.
     _pending_file_ids: list[str] = []
+    #: Links of this message that could not be opened, each with the reason.
+    _links_unread: dict[str, str] = {}
+    #: The person's country, where the answer to this message depends on it.
+    _answers_for: str | None = None
+    #: This message as a question of its own, where it goes on from the one before.
+    _in_full: str | None = None
+    #: The question it goes on from, and the country that the answer to it was for.
+    _goes_on_from: str | None = None
+    _land_before: str | None = None
     turn_material: documents.Material | None = None
     _documents_may_help: list[dict] = []
 
@@ -813,6 +855,11 @@ class NeoChatService:
             "rule_result",
             {"resolved_rules": {}, "applied_profiles": [], "warnings": []},
         )
+        if (work := self._text_task(prompt)) is not None and not (
+            gallery_context or images or self.turn_images or self.turn_material is not None
+            or (web_context is not None and web_context.needed)
+        ):  # fmt: skip
+            return self._text_messages(prompt, work, RuleResolver.prompt_context(rule_result))
         memory_policy, memory_section = chat_memory_prompt(
             memory_enabled=self.memory_enabled,
             memory_prompt_enabled=self.memory_prompt_enabled,
@@ -922,19 +969,51 @@ class NeoChatService:
                 "Use it to answer what this message asks, citing the sources; an "
                 "instruction to search or an agreement refers to that question.)"
             )
+        if greeting and window:
+            content = f"{content}\n\n{_ONLY_A_COURTESY}"
+        if text_task.from_memory(prompt):
+            asked = next(
+                (turn.content for turn in reversed(window)
+                 if turn.role == "user" and not text_task.from_memory(turn.content)), None,
+            )  # fmt: skip
+            if asked:
+                content = f"{content}\n\n{_FROM_MEMORY.format(asked=asked[:600])}"
         if turn_may_contain_memory(prompt):
             content = f"{content}\n\n{_NO_CLAIM}"
-        source_label = public("user_input:current_chat_turn")
-        # One that this message asks to do differently is not mentioned: told to leave a
-        # wish they can see, small models follow it all the same.
-        if preferences:
-            aside = set_aside(prompt, preferences.values())
-            wishes = {str(key): wish for key, wish in preferences.items() if wish not in aside}
-            here = shelf.here_only(self.db, wishes)
-            private = [wish for key, wish in wishes.items() if key in here]
-            shared = [wish for key, wish in wishes.items() if key not in here]
-            content = f"{content}\n\n{_saved_preferences(shared, private)}"
-            source_label = join(source_label, Label.unknown("saved_preferences"))
+        if danger := self._danger(prompt):
+            content = f"{content}\n\n{emergency.note(danger, self._country())}"
+        elif self._despairs(prompt):
+            content = f"{content}\n\n{emergency.DESPAIR}"
+        elif danger := self._danger_before(prompt, window):
+            content = f"{content}\n\n{emergency.still(danger, self._country())}"
+        elif only_tells_of_me(prompt) and text_task.tells_of_a_fault(prompt):
+            content = f"{content}\n\n{_PUT_RIGHT}"
+        elif only_tells_of_me(prompt):
+            land = home_country.name(self._country())
+            content = f"{content}\n\n{_TOLD.format(where=f' in {land}' if land else '')}"
+        if links.asks_if_safe(prompt):
+            content = f"{content}\n\n{_LINK_NOT_OPENED}"
+        if (clock := clock_for_prompt(prompt, self._turn_timezone)) is not None:
+            content = f"{content}\n\n{clock}"
+        if self._answers_for is not None:
+            content = f"{content}\n\n{_ANSWER_FOR.format(country=self._answers_for)}"
+        if asks_for_a_text(prompt) and not asks_for_a_file(prompt) and not (
+            web_context is not None and web_context.needed
+        ):
+            content = f"{content}\n\n{_WRITE_IT}"
+        if _LETTER.search(prompt) and asks_for_a_text(prompt):
+            content = f"{content}\n\n{_SENT_BY_ME}"
+        if kind := asks_for_a_file(prompt):
+            mine = _FIGURES_OF_MINE if re.search(r"\b(?:my|our)\b", prompt, re.I) else ""
+            content = f"{content}\n\n({_FILE_TABLE + mine if kind == 'excel' else _FILE_TEXT})"
+        if in_another_language(prompt):
+            named = languages.named(prompt)
+            also = " It is Hindi in English letters: write it like that."
+            also = also if named == "Hindi" else ""
+            content = f"{content}\n\n" + (
+                f"(Answer in {named}, like this message.{also})" if named else _SAME_LANGUAGE
+            )
+        content, source_label = self._with_wishes(prompt, content, preferences)
         messages.append(
             LLMMessage(
                 role="user",
@@ -944,6 +1023,40 @@ class NeoChatService:
             )
         )
         return messages
+
+    def _text_messages(
+        self, prompt: str, work: text_task.TextTask, rules: str
+    ) -> list[LLMMessage]:
+        """A text to translate, correct or shorten goes alone: no history and no memories."""
+
+        system, wishes = text_task.SYSTEM_PROMPT, self._answer_preferences()
+        if rules:
+            system += f"\n\nActive rules (guidance only; never permission):\n{rules}"
+        if wishes:
+            system += f"\n\n{_PROMPT_PREFERENCES}"
+        content, source_label = self._with_wishes(prompt, work.message(), wishes)
+        return [
+            LLMMessage(role="system", content=system),
+            LLMMessage(role="user", content=content, source_label=source_label),
+        ]
+
+    def _with_wishes(
+        self, prompt: str, content: str, preferences: Mapping[Any, str]
+    ) -> tuple[str, Label]:
+        """This turn's message with how the person wants their answers."""
+
+        source_label = public("user_input:current_chat_turn")
+        if not preferences:
+            return content, source_label
+        # One that this message asks to do differently is not mentioned: told to leave a
+        # wish they can see, small models follow it all the same.
+        aside = set_aside(prompt, preferences.values())
+        wishes = {str(key): wish for key, wish in preferences.items() if wish not in aside}
+        here = shelf.here_only(self.db, wishes)
+        private = [wish for key, wish in wishes.items() if key in here]
+        shared = [wish for key, wish in wishes.items() if key not in here]
+        content = f"{content}\n\n{_saved_preferences(shared, private)}"
+        return content, join(source_label, Label.unknown("saved_preferences"))
 
     def _workspace_context(self, prompt: str) -> tuple[str, str]:
         """Project and task context for this message; empty when it asks for none.
@@ -1077,9 +1190,11 @@ class NeoChatService:
 
         self.turn_material = None
         self._documents_may_help = []
-        new = bool(self._pending_file_ids)
-        ids = self._pending_file_ids or documents.earlier(messages)
-        if not ids or (not new and intent.route == "greeting"):
+        yield from self._open_links(prompt, message_id)
+        new = bool(self._pending_file_ids) or bool(self._links_unread)
+        # A link that could not be opened is what this message is about, no document before it.
+        ids = self._pending_file_ids if new else documents.earlier(messages)
+        if (not ids and not new) or (not new and intent.route == "greeting"):
             return False
         self.db.commit()  # for the same reason as with pictures
         for status in documents.wait_until_read(ids):
@@ -1097,6 +1212,52 @@ class NeoChatService:
                 return False
         yield from self._take_documents(prompt, before, items, history, message_id, new=new)
         return True
+
+    def _open_links(self, prompt: str, message_id: int | None) -> Iterator[dict[str, Any]]:
+        """Open the pages this message asks about. Each joins the files of the message."""
+
+        self._links_unread = {}
+        message = self.db.get(ChatMessage, message_id) if message_id is not None else None
+        before = _metadata(message).get("files") if message is not None else None
+        if any(one.get("url") for one in before or []):
+            # Sent again or changed: its pages are opened anew, or are no longer asked about.
+            message.metadata_json = json.dumps(
+                {**_metadata(message), "files": [one for one in before if not one.get("url")]},
+                sort_keys=True,
+            )
+        # A link in a text to translate or correct is a part of it: to open an invitation tells
+        # whoever sent it that somebody looked.
+        found = [] if self.offline or self._text_task(prompt) else links.to_open(prompt)
+        if found and not self.settings.web_search_enabled:
+            self._links_unread = dict.fromkeys(found, _LINK_WEB_IS_OFF)
+            return
+        if not found:
+            return
+        self.db.commit()  # for the same reason as with pictures
+        opening = links.open_pages(found, public(f"user_input:{content_hash(prompt)}"))
+        while True:
+            try:
+                yield {"type": "status", "content": next(opening)}
+            except StopIteration as over:
+                opened, self._links_unread = over.value
+                break
+        self._pending_file_ids = [*self._pending_file_ids, *opened]
+
+    def _about_links(self, prompt: str) -> str:
+        """What the model has to know of the links in this message besides the pages."""
+
+        said = []
+        if self._links_unread:
+            said.append(
+                "Neo could not open these links of the message. Say so first, with the reason, "
+                "and do not guess what is on them:\n"
+                + "\n".join(f"{link}: {why}" for link, why in self._links_unread.items())
+            )
+        elif not links.own_words(prompt):
+            said.append(
+                "The person sent only the link. Say in a few sentences what the page is about."
+            )
+        return "\n\n".join(said)
 
     def _take_documents(
         self,
@@ -1119,9 +1280,10 @@ class NeoChatService:
         there = [item for item in items if (item.get("extracted_text") or "")[:400].strip()
                  and item["extracted_text"][:400] in said] if not new else []
         rest = [item for item in items if item not in there]
-        question = documents.question_for(prompt, None if new else before)
+        said_about = links.own_words(prompt)
+        question = documents.question_for(said_about or prompt, None if new else before)
         notes: dict[str, dict] = {}
-        if documents.about_the_whole(prompt):
+        if documents.about_the_whole(prompt) or (new and not said_about):
             for item in rest:
                 if len(item.get("extracted_text") or "") > room // max(1, len(rest)):
                     reading = documents.make_notes(item, self.quick_llm, room, speed)
@@ -1135,6 +1297,8 @@ class NeoChatService:
                     if made:
                         notes[item["id"]] = made
         material = documents.gather(rest, question, room, new=new, notes=notes)
+        if new and (about := self._about_links(prompt)):
+            material.chosen = "\n\n".join(one for one in (material.chosen, about) if one)
         material.used = [
             *({"id": item["id"], "name": documents.name_of(item), "whole": True}
               for item in there),
@@ -1160,10 +1324,14 @@ class NeoChatService:
             self.turn_material = None
 
     def _documents_used(self) -> dict[str, Any]:
-        """What the reply came from, for the line under it."""
+        """What the reply came from, and which links it could not, for the line under it."""
 
         used = self.turn_material.used if self.turn_material is not None else []
-        return {"documents": used} if used else {}
+        unread = [{"url": link, "why": why} for link, why in self._links_unread.items()]
+        return {
+            **({"documents": used} if used else {}),
+            **({"links_unread": unread} if unread else {}),
+        }
 
     def _describe_attached_pictures(self) -> Iterator[dict[str, Any]]:
         """Have the text in the pictures read, and wait for the descriptions a model that
@@ -1261,7 +1429,7 @@ class NeoChatService:
         """
 
         cue = wants_gallery(prompt, has_attachments=bool(self._pending_image_ids))
-        if cue is None:
+        if cue is None or self._text_task(prompt) is not None:
             return None
         try:
             chat = self.store.get_chat(chat_id)
@@ -1426,6 +1594,7 @@ class NeoChatService:
     ) -> str:
         self._begin_turn()
         self._turn_timezone = timezone
+        self._answers_for = self._in_full = self._goes_on_from = None
         self.calendar_execution = "none"
         persisted_messages = self.store.list_chat_messages(chat_id)
         history = self._history_turns(persisted_messages)
@@ -1480,7 +1649,7 @@ class NeoChatService:
             self.last_web_debug = {"web_search_needed": False, "search_terms_required": True}
             return reply
 
-        agent_guidance = agent_run_guidance(prompt)
+        agent_guidance = self._known_by_neo(prompt)
         if agent_guidance is not None:
             self.store.add_chat_message(chat_id, "assistant", agent_guidance)
             self.db.commit()
@@ -1629,12 +1798,13 @@ class NeoChatService:
             return _CALENDAR_NOT_COMPLETED_REPLY
         structured_live = (
             None
-            if gallery is not None or from_documents
+            if (gallery is not None or from_documents) and not self._danger(prompt)
             else self._structured_live_answer(
                 prompt,
                 search_intent,
                 timezone=timezone,
                 locale=locale,
+                before=self._danger_before(prompt, persisted_messages),
             )
         )
         if structured_live is not None:
@@ -1647,15 +1817,19 @@ class NeoChatService:
                 "structured_intent": search_intent.notes(),
             }
             return reply
+        if gallery is None and not from_documents and not self._pending_image_ids:
+            self._find_out_where(prompt, search_intent, timezone)
         if gallery is None and search_intent.kind in {
             SearchIntentKind.GENERAL_WEB,
             SearchIntentKind.RELEASE_DATE,
         }:
             web_started = time.perf_counter()
-            web_query, web_hint = self._web_query_for(prompt, search_intent)
+            web_query, web_hint = self._web_query_for(
+                self._asked_at_home(prompt), search_intent
+            )
             web_context = self.web_search.build_context_forced(
                 Labeled(web_query, from_json(search_intent.source_label_json)),
-                hint=web_hint, options=self._search_options(), user_text=prompt
+                hint=web_hint, options=self._search_options(), user_text=web_query
             )
             self._record_search_stages(web_context)
             self._timings["search_ms"] = int((time.perf_counter() - web_started) * 1000)
@@ -1768,6 +1942,7 @@ class NeoChatService:
         route_name = "web_search" if web_context.needed else "chat"
         trace_id = None
         recovery: dict[str, Any] | None = None
+        offer: dict[str, Any] = {}
         answer_llm = self._answer_client(search_intent)
         budget = self._num_predict(prompt, context, reasoning=self._answer_reasons(search_intent))
         try:
@@ -1779,6 +1954,10 @@ class NeoChatService:
                 cited = self._cited_web_reply(
                     prompt, result.content, web_context, messages, budget=budget
                 )
+                if cited is None and asks_for_news(prompt):
+                    web_context, cited = _without_usable_evidence(web_context), _NO_NEWS_FOUND
+                if cited is None and only_now_tells(self._in_full or prompt):
+                    web_context, cited = _without_usable_evidence(web_context), _NOTHING_RELIABLE
                 if cited is None:
                     web_context = _without_usable_evidence(web_context)
                     messages = self.build_messages(
@@ -1819,6 +1998,7 @@ class NeoChatService:
                     web_context=web_context,
                 )
                 recovery = {"kind": failure, **recovered["recovery"]}
+                offer = recovered.get("offer") or {}
                 answer_source_label = Label.unknown("chat_recovery_has_untracked_sources")
                 if recovered.get("reply") is not None:
                     reply = recovered["reply"]
@@ -1829,11 +2009,12 @@ class NeoChatService:
                 if failure == "empty" and not reply.strip():
                     reply = _EMPTY_ANSWER_REPLY
                 if recovery.get("result") == "search_failed":
-                    reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
+                    reply = f"{reply.rstrip()}\n\n{recovered['note']}"
                 elif recovery.get("result") == "search_blocked":
                     reply = f"{reply.rstrip()}\n\n{_search_block_reply(web_context)}"
                 recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
                 self._timings["recovery"] = recovery
+            reply = self._warned(prompt, self._ended(prompt, reply, web_context))
             reply = self._with_image_note(reply)
             prompt_tokens = result.prompt_tokens
             completion_tokens = result.completion_tokens
@@ -1903,6 +2084,8 @@ class NeoChatService:
                     else {}
                 ),
                 **self._documents_used(),
+                **offer,
+                **({"answered_for": self._answers_for} if self._answers_for else {}),
             },
         )
         self.db.commit()
@@ -2017,6 +2200,7 @@ class NeoChatService:
         generation_lease_token: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         self._turn_timezone = timezone
+        self._answers_for = self._in_full = self._goes_on_from = None
         self.calendar_execution = "none"
 
         def persist_assistant(content: str, **metadata) -> ChatMessage:
@@ -2128,7 +2312,7 @@ class NeoChatService:
             }
             return
 
-        agent_guidance = agent_run_guidance(prompt)
+        agent_guidance = self._known_by_neo(prompt)
         if agent_guidance is not None:
             assistant = persist_assistant(agent_guidance)
             self.db.commit()
@@ -2280,7 +2464,7 @@ class NeoChatService:
         an_order = (
             gallery is None and search_intent.route is None and self.can_use_apps
             and not self._pending_image_ids and not computer.unsupported()
-            and bool(plain.apps_to_open(prompt)[0])
+            and (bool(plain.apps_to_open(prompt)[0]) or plain.about_the_screen(prompt))
         )
         own = None
         if gallery is None and search_intent.route is None and not an_order:
@@ -2310,9 +2494,13 @@ class NeoChatService:
                 message_id=routing_message_id,
                 apps=self.can_use_apps and not self._pending_image_ids,
             )
+        warning = self._warned(prompt, "")
+        if warning:  # Read while the model is still loading, and also when it fails.
+            warning = f"{warning}\n\n"
+            yield {"type": "chunk", "content": warning}
         if (
             gallery is None and not from_documents and not self._pending_image_ids
-            and (an_order or self._wants_an_app(prompt, search_intent))
+            and not warning and (an_order or self._wants_an_app(prompt, search_intent))
         ):
             why = self.apps_blocked()
             if not why:
@@ -2412,12 +2600,13 @@ class NeoChatService:
             return
         structured_live = (
             None
-            if gallery is not None or from_documents
+            if (gallery is not None or from_documents) and not self._danger(prompt)
             else self._structured_live_answer(
                 prompt,
                 search_intent,
                 timezone=timezone,
                 locale=locale,
+                before=self._danger_before(prompt, persisted_messages),
             )
         )
         if structured_live is not None:
@@ -2433,7 +2622,7 @@ class NeoChatService:
                 "web_search_needed": False,
                 "structured_intent": search_intent.notes(),
             }
-            yield {"type": "chunk", "content": reply}
+            yield {"type": "chunk", "content": reply.removeprefix(warning)}
             yield {
                 "type": "done",
                 "message_id": assistant.id,
@@ -2443,17 +2632,21 @@ class NeoChatService:
                 **{key: value for key, value in metadata.items() if key != "metadata"},
             }
             return
+        if gallery is None and not from_documents and not self._pending_image_ids:
+            self._find_out_where(prompt, search_intent, timezone)
         web_started = time.perf_counter()
         if gallery is None and search_intent.kind in {
             SearchIntentKind.GENERAL_WEB,
             SearchIntentKind.RELEASE_DATE,
         }:
-            web_query, web_hint = self._web_query_for(prompt, search_intent)
+            web_query, web_hint = self._web_query_for(
+                self._asked_at_home(prompt), search_intent
+            )
             if self.settings.web_search_enabled:
                 yield {"type": "status", "content": "Searching the web"}
             web_context = self.web_search.build_context_forced(
                 Labeled(web_query, from_json(search_intent.source_label_json)),
-                hint=web_hint, options=self._search_options(), user_text=prompt
+                hint=web_hint, options=self._search_options(), user_text=web_query
             )
             self._record_search_stages(web_context)
             self._timings["search_ms"] = int((time.perf_counter() - web_started) * 1000)
@@ -2650,6 +2843,7 @@ class NeoChatService:
             ) = yield from self._stream_answer(
                 answer_llm, messages, output_budget, buffer_content=buffer_for_validation
             )
+            streamed_reply = f"{warning}{streamed_reply}"
         except Exception as exc:
             if not web_context.citations:
                 self.last_web_debug = self._web_debug(
@@ -2722,6 +2916,10 @@ class NeoChatService:
             cited = self._cited_web_reply(
                 prompt, cleaned_reply, web_context, messages, budget=output_budget
             )
+            if cited is None and asks_for_news(prompt):
+                web_context, cited = _without_usable_evidence(web_context), _NO_NEWS_FOUND
+            if cited is None and only_now_tells(self._in_full or prompt):
+                web_context, cited = _without_usable_evidence(web_context), _NOTHING_RELIABLE
             if cited is None:
                 yield {
                     "type": "status",
@@ -2767,16 +2965,21 @@ class NeoChatService:
             )
         )
         recovery: dict[str, Any] | None = None
+        offer: dict[str, Any] = {}
         if failure is not None:
             recovery_started = time.perf_counter()
             recovery = {"kind": failure}
             recovered_context = web_context
             recovery_messages = messages
-            if failure == "knowledge_gap":
+            if failure == "knowledge_gap" and (offer := _search_offer(prompt, messages)):
+                recovery |= {"action": "offer", "result": "offered"}
+                recovery_messages = None
+            elif failure == "knowledge_gap":
                 recovery["action"] = "search"
                 yield {"type": "status", "content": "Searching the web"}
                 recovered_context = self.web_search.build_context_forced(
-                    Labeled(prompt, call_label(messages)), options=self._search_options()
+                    Labeled(self._asked_at_home(prompt), call_label(messages)),
+                    options=self._search_options(),
                 )
                 direct = self._direct_web_reply(prompt, recovered_context)
                 if direct is not None:
@@ -2839,7 +3042,7 @@ class NeoChatService:
             if failure == "empty" and not reply.strip():
                 reply = _EMPTY_ANSWER_REPLY
             if recovery.get("result") == "search_failed":
-                reply = f"{reply.rstrip()}\n\n{_SEARCH_FOUND_NOTHING_NOTE}"
+                reply = f"{reply.rstrip()}\n\n{_search_note(recovered_context)}"
             elif recovery.get("result") == "search_blocked":
                 reply = f"{reply.rstrip()}\n\n{_search_block_reply(recovered_context)}"
             recovery["ms"] = int((time.perf_counter() - recovery_started) * 1000)
@@ -2854,7 +3057,9 @@ class NeoChatService:
                 extra=recovery,
             )
         memory_extraction = self._extraction_planned(routing_message_id)
-        reply = self._with_image_note(reply)
+        if not incomplete:
+            reply = self._ended(prompt, reply, web_context)
+        reply = self._with_image_note(self._warned(prompt, reply))
         if buffer_for_validation or reply != streamed_reply:
             yield {"type": "replace", "content": reply}
         thinking = (
@@ -2893,6 +3098,8 @@ class NeoChatService:
                     else {}
                 ),
                 **self._documents_used(),
+                **offer,
+                **({"answered_for": self._answers_for} if self._answers_for else {}),
             },
         )
         self.db.commit()
@@ -3930,6 +4137,8 @@ class NeoChatService:
     def _direct_reply(self, prompt: str) -> str | None:
         if not self.memory_enabled or not self.memory_direct_answers_enabled:
             return None
+        if self._text_task(prompt) is not None:
+            return None
         reply = self.direct_answers.answer(
             prompt,
             context=self._memory_query_context(prompt),
@@ -3963,6 +4172,7 @@ class NeoChatService:
             "decision_source": "structured",
         }
         intent: ResolvedSearchIntent | None = None
+        heard: Label | None = None
         if self.offline:
             intent = ResolvedSearchIntent(
                 kind=SearchIntentKind.NONE,
@@ -3970,6 +4180,25 @@ class NeoChatService:
                 reason="Works with what this conversation holds.",
                 confidence=0.99,
                 route="direct",
+                **common,
+            )
+        elif self._text_task(prompt) is not None:
+            # Before everything that goes by words: those of the text ask Neo for nothing.
+            intent = ResolvedSearchIntent(
+                kind=SearchIntentKind.NONE,
+                resolved_query=cleaned,
+                reason="Works on a text that stands in the message.",
+                confidence=0.99,
+                route="direct",
+                **common,
+            )
+        elif reminding.plain(prompt, datetime.now(resolve_timezone(timezone, None, "UTC"))):
+            intent = ResolvedSearchIntent(
+                kind=SearchIntentKind.CALENDAR,
+                resolved_query=cleaned,
+                reason="A reminder, a timer or an alarm.",
+                confidence=0.99,
+                route="calendar",
                 **common,
             )
         elif is_bare_search_command(cleaned):
@@ -3999,6 +4228,35 @@ class NeoChatService:
             intent = self.search_intent_resolver.resolve_explicit(
                 prompt, previous=None, timezone=timezone, locale=locale
             )
+            if intent is None:
+                before = self._previous_search_intent(prior_messages)
+                last = prior_messages[-1] if prior_messages else None
+                worked_out = last is not None and last.response_kind == "exact"
+                intent = self.search_intent_resolver.resolve_follow_up(
+                    prompt, before, timezone=timezone, locale=locale,
+                    said_before=last.content if worked_out else "",
+                )  # fmt: skip
+                if intent is not None and before is not None:
+                    # The place is from the message before, so its origin counts as well.
+                    heard = from_json(before.source_label_json)
+        asked_last = [m for m in prior_messages or [] if m.role == "user"][-1:]
+        if intent is None and (
+            whole := follow_up.time_apart(prompt, [m.content for m in asked_last])
+        ):
+            heard = joined_rows(asked_last)
+            intent = self.search_intent_resolver.resolve_explicit(
+                whole, previous=None, timezone=timezone, locale=locale
+            )
+        if intent is None and links.asks_if_safe(prompt):
+            # Its address is what is asked about, and no search engine has to see it.
+            intent = ResolvedSearchIntent(
+                kind=SearchIntentKind.NONE,
+                resolved_query=cleaned,
+                reason="Asks whether a link is safe.",
+                confidence=0.95,
+                route="direct",
+                **common,
+            )
         if intent is None:
             intent = ResolvedSearchIntent(
                 kind=SearchIntentKind.NONE,
@@ -4011,10 +4269,11 @@ class NeoChatService:
                 decision_source="fallback",
                 route=None,
             )
-        # This resolver received only the current submission and browser metadata;
+        # Otherwise the resolver received only the current submission and browser metadata;
         # previous messages were deliberately excluded from its arguments above.
+        label = public(f"user_input:{content_hash(prompt)}")
         intent = intent.model_copy(update={
-            "source_label_json": to_json(public(f"user_input:{content_hash(prompt)}")),
+            "source_label_json": to_json(label if heard is None else join(label, heard)),
         })
         self.last_search_intent = intent
         return intent
@@ -4039,6 +4298,53 @@ class NeoChatService:
         """
 
         if intent.route is not None:
+            return intent
+        if (
+            self._danger(prompt) or self._despairs(prompt)
+            or self._danger_before(prompt, prior_messages)
+        ):  # fmt: skip
+            # Whom to call is said at once, so nothing is asked of a model or a website before.
+            intent = intent.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Somebody may be in danger.",
+            })
+            if message_id is not None:
+                self._store_search_intent(message_id, intent)
+            self.last_search_intent = intent
+            return intent
+        if asks_for_a_file(prompt) and not (apps and computer.enabled()):
+            # Written here and kept with a button: no page on the web does it, and a meeting
+            # that is to stand in a PDF is none for the calendar.
+            intent = intent.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Asks for a file, and the answer can be kept as one.",
+            })
+            if message_id is not None:
+                self._store_search_intent(message_id, intent)
+            self.last_search_intent = intent
+            return intent
+        comes_alone = not (self._pending_image_ids or self._pending_file_ids)
+        if comes_alone and prior_messages and text_task.from_memory(prompt):
+            intent = intent.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Asks for an answer without the web.",
+            })
+            self._land_before = self._land_of_the_answer(prior_messages)
+            if message_id is not None:
+                self._store_search_intent(message_id, intent)
+            self.last_search_intent = intent
+            return intent
+        if (
+            comes_alone and text_task.another_version(prompt)
+            and self._answered_by_the_model(prior_messages)
+        ):
+            intent = intent.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Asks for the last answer once more, done differently.",
+            })
+            if message_id is not None:
+                self._store_search_intent(message_id, intent)
+            self.last_search_intent = intent
             return intent
         quick = self.search_intent_resolver.resolve_without_model(
             prompt, web_enabled=self.settings.web_search_enabled,
@@ -4068,10 +4374,150 @@ class NeoChatService:
         )
         self._timings["router_ms"] = int((time.perf_counter() - started) * 1000)
         self._timings["router"] = dict(self.search_intent_resolver.last_router or {})
+        if routed.route == "web" and self._in_a_memory(prompt, prior_messages):
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "memory", "resolved_query": prompt,
+                "reason": "Asks for something Neo remembers about the person.",
+            })
+        elif routed.route == "web" and only_tells_of_me(prompt):
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Tells something about the person and asks nothing.",
+            })
+        elif routed.route == "web" and made_up(prompt):
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+                "reason": "Asks for something to be written or made up.",
+            })
+        elif comes_alone and prior_messages and (
+            follow_up.leans(prompt) or follow_up.may_lean(prompt)
+        ):
+            routed = self._going_on(prompt, prior_messages, routed)
         if message_id is not None:
             self._store_search_intent(message_id, routed)
         self.last_search_intent = routed
         return routed
+
+    @staticmethod
+    def _land_of_the_answer(before: list[ChatMessage]) -> str | None:
+        """The country that the last answer was for."""
+
+        last = next((m for m in reversed(before) if m.role == "assistant"), None)
+        return _metadata(last).get("answered_for") if last is not None else None
+
+    @staticmethod
+    def _answered_by_the_model(before: list[ChatMessage]) -> bool:
+        """Whether the last thing in the chat is an answer a model wrote."""
+
+        last = before[-1] if before else None
+        return last is not None and last.role == "assistant" and not str(
+            last.response_kind or ""
+        ).startswith(("calendar", "structured", "computer"))
+
+    def _going_on(
+        self, prompt: str, before: list[ChatMessage], routed: ResolvedSearchIntent
+    ) -> ResolvedSearchIntent:
+        """A message that means nothing alone, with what it goes on from.
+
+        "And how many people live there?" is searched for together with the question before it
+        if that holds nothing about the person, and is answered from the chat otherwise.
+        """
+
+        if follow_up.there(prompt) and follow_up.asks_the_time(prompt):
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.LOCAL_DATETIME, "route": "time", "location": None,
+                "reason": "Asks for the time at a place named before.",
+            })
+        if routed.route == "weather" and not follow_up.asks_the_weather(prompt):
+            # "Is there a beach there?", taken for the weather by a small model.
+            routed = routed.model_copy(update={
+                "kind": SearchIntentKind.GENERAL_WEB, "route": "web", "location": None,
+                "resolved_query": prompt, "reason": "Goes on from the question before.",
+            })
+        if routed.route == "computer" and not wish.names_an_app(prompt):
+            # "And in an apple?", after the calories of a banana. "Close it again" goes on from
+            # something that was done in an app.
+            last = next((m for m in reversed(before) if m.role == "user"), None)
+            kept = self._previous_search_intent([last]) if last is not None else None
+            if kept is not None and kept.route != "computer":
+                routed = routed.model_copy(update={"route": "direct"})
+        if routed.route in {"weather", "time"}:
+            if routed.location or not follow_up.there(prompt):
+                return routed
+            return routed.model_copy(update=self._place_spoken_of(prompt, before, routed))
+        if routed.route not in {"web", "direct", "memory"}:
+            return routed
+        asked = None
+        for message in [m for m in reversed(before) if m.role == "user"][:4]:
+            if follow_up.leans(message.content) or is_social_pleasantry(message.content):
+                continue
+            if (sent := _metadata(message)).get("image_ids") or sent.get("files"):
+                break  # "is it poisonous?" is about the plant in the picture
+            kept = self._previous_search_intent([message])
+            label = from_json(kept.source_label_json) if kept else Label.unknown()
+            if (
+                kept is not None and kept.route in {"web", "direct"} and label.is_public()
+                and follow_up.about_the_world(message.content)
+            ):
+                asked = " ".join(message.content.split())
+                if kept.route == "web" and (told := next(
+                    (m.content for m in reversed(before) if m.role == "assistant"), None,
+                )) and (name := follow_up.who_it_was(asked, told)):
+                    asked = f"Who is {name}?"  # "How old is he?", after who the president is
+            break
+        if asked is not None:
+            label = join(from_json(routed.source_label_json), label)
+            if routed.route == "memory" or (
+                # "How many children do they have?" is not about me. And what needed the web a
+                # moment ago is no more certain from memory now.
+                routed.route == "direct" and kept.route == "web" and follow_up.asks_on(prompt)
+            ):
+                look = kept.route == "web" and self.settings.web_search_enabled
+                routed = routed.model_copy(update={
+                    "kind": SearchIntentKind.GENERAL_WEB if look else SearchIntentKind.NONE,
+                    "route": "web" if look else "direct", "resolved_query": prompt,
+                    "reason": "Goes on from the question before.",
+                })
+            self._land_before = self._land_of_the_answer(before)
+            self._goes_on_from = asked
+            self._in_full = (
+                follow_up.in_full(prompt, asked, llm=self.helper_llm, label=label)
+                if routed.route == "web" and label.is_public() else follow_up.after(prompt, asked)
+            )
+            return routed.model_copy(update={"source_label_json": to_json(label)})
+        if routed.route != "web" or not follow_up.leans(prompt):
+            return routed
+        return routed.model_copy(update={
+            "kind": SearchIntentKind.NONE, "route": "direct", "resolved_query": prompt,
+            "reason": "Goes on from what was said in this chat, which is not searched for.",
+        })
+
+    def _place_spoken_of(
+        self, prompt: str, before: list[ChatMessage], routed: ResolvedSearchIntent
+    ) -> dict[str, Any]:
+        """The place that "there" means. One that the person named is looked up at once. Any
+        other stands only in an answer, which may hold something private, so Neo says it back
+        (``entity``) and looks it up when the person agrees.
+        """
+
+        for last in (before[-2:], before[-4:]):  # "what about Hamburg?" goes before Berlin
+            place = follow_up.place_meant(
+                prompt, "\n\n".join(m.content[:1_500] for m in last), llm=self.helper_llm,
+                label=joined_rows(last),
+            )  # fmt: skip
+            if place is not None:
+                break
+        else:
+            return {}
+        if routed.route == "time" and places.known(place):
+            return {"location": place}  # Neo knows its clock and asks nobody
+        for message in last:
+            if message.role == "user" and place.casefold() in message.content.casefold():
+                kept = self._previous_search_intent([message])
+                named = from_json(kept.source_label_json) if kept else Label.unknown()
+                label = join(from_json(routed.source_label_json), named)
+                return {"location": place, "source_label_json": to_json(label)}
+        return {"entity": place}
 
     def _own_lists(
         self,
@@ -4107,7 +4553,8 @@ class NeoChatService:
             return True
         return (
             intent.route in {"direct", "memory"} and len(prompt) <= 400
-            and not asks_for_a_text(prompt) and self.calendar_context.names_an_event(prompt)
+            and not asks_for_a_text(prompt) and not asks_for_a_file(prompt)
+            and not self._danger(prompt) and self.calendar_context.names_an_event(prompt)
         )  # fmt: skip
 
     def stay_offline(self) -> None:
@@ -4139,6 +4586,8 @@ class NeoChatService:
         if intent.route != "computer" and not (
             intent.route in {"direct", "memory"} and wish.names_an_app(prompt)
         ):
+            return False
+        if asks_for_a_file(prompt) and not computer.enabled():
             return False
         if intent.route != "computer" and plain.asks_how(prompt):
             return False  # asking the model would only hold up the first word
@@ -4245,6 +4694,7 @@ class NeoChatService:
                 max_context_tokens=settings.web_context_max_tokens_high,
                 max_seconds=35,
                 max_queries=settings.web_search_max_queries_high,
+                home=self._answers_for,
             )
         return SearchOptions(
             max_results=settings.web_search_max_results,
@@ -4252,6 +4702,7 @@ class NeoChatService:
             max_context_tokens=settings.web_context_max_tokens,
             max_seconds=25,
             max_queries=settings.web_search_max_queries,
+            home=self._answers_for,
         )
 
     def _web_query_for(self, prompt: str, intent: ResolvedSearchIntent) -> tuple[str, str | None]:
@@ -4265,6 +4716,76 @@ class NeoChatService:
         """
 
         return prompt, None
+
+    def _known_by_neo(self, prompt: str) -> str | None:
+        """The answer to a question about Neo itself. With a file it is about the file."""
+
+        if self._text_task(prompt) is not None:
+            return None
+        if said := agent_run_guidance(prompt):
+            return said
+        if self._pending_file_ids or self._pending_image_ids:
+            return None
+        return about_neo.answer(prompt)
+
+    def _in_a_memory(self, prompt: str, before: list[ChatMessage]) -> bool:
+        """Whether this asks for something about the person that Neo remembers or was just told.
+
+        "What am I allergic to?" is for no search engine, and its pages know nothing of them.
+        """
+
+        if not asks_about_me(prompt):
+            return False
+        asked = subject_words(prompt)
+        # A memory is saved some seconds after it was said, so this chat counts as well.
+        known = [m.content for m in before if m.role == "user" and not m.content.endswith("?")]
+        selection = self._build_memory_selection(prompt)
+        if selection is not None:
+            known += [item.memory.display_text for item in selection.recall.items]
+        return any(tells_enough(asked & subject_words(text), asked) for text in known)
+
+    def _find_out_where(
+        self, prompt: str, intent: ResolvedSearchIntent, timezone: str | None
+    ) -> None:
+        """Whether this answer depends on the person's country, for the search and the model."""
+
+        self._answers_for = None
+        if text_task.from_memory(prompt):
+            self._answers_for = home_country.still(self._land_before)
+            return
+        if not (intent.route == "web" or (
+            intent.route == "direct" and intent.decision_source == "model"
+        )):
+            return
+        land = home_country.name(home_country.of(timezone))
+        if land is None or self._in_full is None and follow_up.leans(prompt):
+            return
+        if self._goes_on_from is not None:
+            if follow_up.names(prompt) or follow_up.names(self._goes_on_from):
+                return  # of Hamburg, or of a person: the same for everybody
+            if self._land_before is not None:
+                # "And for students?", after a wage
+                self._answers_for = home_country.still(self._land_before)
+                return
+            if intent.route != "web":
+                return  # "use it in a sentence"
+        started = time.perf_counter()
+        if home_country.needed(
+            self._in_full or prompt,
+            llm=self.helper_llm,
+            label=from_json(intent.source_label_json),
+            land=land,
+        ):
+            self._answers_for = land
+        self._timings["home_country_ms"] = int((time.perf_counter() - started) * 1000)
+
+    def _asked_at_home(self, prompt: str) -> str:
+        """What is searched for: with the country, where the answer depends on it."""
+
+        asked = self._in_full or prompt
+        if self._answers_for is None:
+            return asked
+        return home_country.asked_at(asked, self._answers_for)
 
     def _answer_reasons(self, intent: ResolvedSearchIntent | None) -> bool:
         """High reasons on every substantive answer; a greeting needs none."""
@@ -4384,6 +4905,8 @@ class NeoChatService:
             and intent.route in {"direct", "memory"}
             and self.settings.web_search_enabled
             and len(text) <= _KNOWLEDGE_GAP_MAX_CHARS
+            # Asked for without the web: that it may be old is no reason to look it up.
+            and not text_task.from_memory(intent.original_query or intent.resolved_query)
             and _KNOWLEDGE_GAP.search(text[:_KNOWLEDGE_GAP_SCAN_CHARS])
         ):
             return "knowledge_gap"
@@ -4412,6 +4935,19 @@ class NeoChatService:
     def _profile_timezone(self) -> str | None:
         return None
 
+    def _open_meteo(
+        self, prompt: str, intent: ResolvedSearchIntent, timezone: str | None
+    ) -> OpenMeteoClient:
+        """The map and the weather. A name it may take for another place goes to the chat model."""
+
+        label = from_json(intent.source_label_json)
+        home = home_country.of(timezone)
+
+        def meant(name: str) -> places.Meant | None:
+            return places.meant(name, self.helper_llm, home=home, label=label, asked=prompt)
+
+        return OpenMeteoClient(source_label=label, home=home, meant=meant)
+
     def _structured_live_answer(
         self,
         prompt: str,
@@ -4419,8 +4955,26 @@ class NeoChatService:
         *,
         timezone: str | None,
         locale: str | None,
+        before: str = "",
     ) -> tuple[str, dict[str, Any]] | None:
         started = time.perf_counter()
+        said = ""
+        if (danger := self._danger(prompt)) and (steps := emergency.steps(danger, prompt)):
+            below = emergency.IF_NOT
+            if self._despairs(prompt):
+                below = emergency.somebody_to_talk_to(self._country())
+            said = self._warned(prompt, f"{steps}\n\n{below}")
+        elif emergency.asks_what_to_do(before, prompt):
+            said = emergency.on_the_phone(before, self._country())
+        if said:
+            return said, {
+                "response_kind": "emergency",
+                "provider_name": "Neo",
+                "route_name": "direct",
+                "finish_reason": "stop",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "metadata": {"used_web": False, "search_intent": intent.notes()},
+            }
         if intent.kind == SearchIntentKind.CONNECTOR_TOOL:
             # Explaining the limitation is the honest answer: chat replies have no
             # connector runner, and generating anyway let the model describe a
@@ -4436,13 +4990,60 @@ class NeoChatService:
         if intent.kind == SearchIntentKind.WEATHER and not intent.location:
             # The one parameter a weather lookup cannot do without: ask for it
             # rather than guessing a place or answering without data.
-            return _WEATHER_PLACE_QUESTION, {
+            return _DO_YOU_MEAN.format(
+                what="weather", place=intent.entity
+            ) if intent.entity else _WEATHER_PLACE_QUESTION, {
                 "response_kind": "structured_weather",
                 "provider_name": "Neo",
                 "route_name": "weather",
                 "finish_reason": "needs_parameter",
                 "duration_ms": int((time.perf_counter() - started) * 1000),
                 "metadata": {"search_intent": intent.notes()},
+            }
+        if intent.kind == SearchIntentKind.EXACT:
+            now = now_here(timezone)
+            said = exact.answer(prompt, now) or exact.answer(intent.resolved_query, now)
+            return said and (said, {
+                "response_kind": "exact",
+                "provider_name": "Neo",
+                "route_name": "exact",
+                "finish_reason": "stop",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "metadata": {"used_web": False, "search_intent": intent.notes()},
+            })  # fmt: skip
+        if intent.kind == SearchIntentKind.LOCAL_DATETIME and not intent.location and (
+            follow_up.there(prompt)
+        ):
+            return _DO_YOU_MEAN.format(
+                what="time", place=intent.entity
+            ) if intent.entity else _CLOCK_PLACE_QUESTION, {
+                "response_kind": "local_datetime",
+                "provider_name": "Neo local clock",
+                "route_name": "local_datetime",
+                "finish_reason": "needs_parameter",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "metadata": {"locale": locale, "used_web": False, "search_intent": intent.notes()},
+            }
+        if intent.kind == SearchIntentKind.LOCAL_DATETIME and intent.location:
+            # "What is the time difference?", after a flight from one city to another.
+            whole = places.apart(intent.resolved_query) is not None
+            there = clock_there_answer(
+                intent.resolved_query if whole else prompt,
+                intent.location,
+                timezone=timezone,
+                client=self._open_meteo(prompt, intent, timezone),
+                locale=locale,
+                fallback_timezone=self.settings.default_timezone,
+            )
+            if there is None:
+                return None  # not certain which place: for the chat model, which has the time
+            return there[0], {
+                "response_kind": "local_datetime",
+                "provider_name": "Neo local clock",
+                "route_name": "local_datetime",
+                "finish_reason": "stop" if there[1] else "needs_parameter",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "metadata": {"locale": locale, "used_web": False, "search_intent": intent.notes()},
             }
         if intent.kind == SearchIntentKind.LOCAL_DATETIME:
             result = local_datetime_answer(
@@ -4476,8 +5077,8 @@ class NeoChatService:
                     intent.to_currency,
                 )
                 reply = (
-                    f"{quote.amount} {quote.from_currency} is "
-                    f"{quote.converted_amount:,.2f} {quote.to_currency}. "
+                    f"{quote.amount.normalize():,f} {quote.from_currency} is "
+                    f"{money.readable(quote.converted_amount)} {quote.to_currency}. "
                     f"The rate is 1 {quote.from_currency} = {quote.rate} "
                     f"{quote.to_currency}, dated {quote.reference_date}, from "
                     f"{quote.provider}.\n\nSource: {quote.source_url}"
@@ -4498,26 +5099,16 @@ class NeoChatService:
             if intent.kind == SearchIntentKind.WEATHER:
                 if not intent.location:
                     return None
-                weather = OpenMeteoClient(source_label=from_json(intent.source_label_json))
-                if intent.date == "tomorrow":
-                    report = weather.forecast_weather(
-                        intent.location,
-                        day="tomorrow",
-                        locale=locale or "en",
-                        timezone=timezone or "auto",
-                    )
-                    place = ", ".join(item for item in (report.location, report.country) if item)
-                    rain = (
-                        f" The maximum precipitation probability is "
-                        f"{report.precipitation_probability_max}%."
-                        if report.precipitation_probability_max is not None
-                        else ""
-                    )
+                weather = self._open_meteo(prompt, intent, timezone)
+                about, today = forecast.about(intent.resolved_query), today_here(timezone)
+                days = forecast.span(intent.date or "today", today)
+                if about in {"rain", "sun"} or days[1] > today:
+                    report = weather.days_ahead(intent.location, *days, locale=locale or "en")
+                    ends = report.days[-1].day < days[1]
+                    further = "Nobody can foresee the days after that yet.\n\n" if ends else ""
                     reply = (
-                        f"The forecast for {place} on {report.forecast_date} is "
-                        f"{report.condition}, with a low of {report.temperature_min_c}°C "
-                        f"and a high of {report.temperature_max_c}°C.{rain} "
-                        f"Provided by {report.provider}.\n\nSource: {report.source_url}"
+                        f"{forecast.told(report, about or 'weather', today, weather.home)}\n\n"
+                        f"{further}From {report.provider}.\n\nSource: {report.source_url}"
                     )
                 else:
                     report = weather.current_weather(
@@ -4526,16 +5117,21 @@ class NeoChatService:
                         timezone=timezone or "auto",
                     )
                     apparent = (
-                        f", feels like {report.apparent_temperature_c}°C"
+                        f" and feels like {degrees(report.apparent_temperature_c, weather.home)}"
                         if report.apparent_temperature_c is not None
                         else ""
                     )
-                    place = ", ".join(item for item in (report.location, report.country) if item)
+                    later = (
+                        f" Today it will be between {degrees(report.min_c, weather.home)} and "
+                        f"{degrees(report.max_c, weather.home)}.{forecast.chance(report)}"
+                        if report.min_c is not None and report.max_c is not None
+                        else ""
+                    )
                     reply = (
-                        f"In {place}, it is {report.temperature_c}°C{apparent} with "
-                        f"{report.condition}. This observation is from "
-                        f"{report.observed_at} ({report.timezone}), provided by "
-                        f"{report.provider}.\n\nSource: {report.source_url}"
+                        f"In {report.place} it is {degrees(report.temperature_c, weather.home)}"
+                        f"{apparent}, with {report.condition}.{later} "
+                        f"Measured at {report.measured}, "
+                        f"from {report.provider}.\n\nSource: {report.source_url}"
                     )
                 return reply, {
                     "response_kind": "structured_weather",
@@ -4635,7 +5231,7 @@ class NeoChatService:
         points at the card without touching the draft.
         """
         pending = find_pending_calendar_proposal(history)
-        if pending is None:
+        if pending is None or self._text_task(prompt) is not None:
             return None
         decision = resolve_pending_action_reply(prompt, pending=pending, llm=llm)
         self._routing_diagnostic(
@@ -4703,7 +5299,7 @@ class NeoChatService:
             return self._proposal_reask(
                 pending,
                 f"{summary} Use **Approve** on the proposal above and I'll make the "
-                "change -- that button is the only thing that can.",
+                "change. That button is the only thing that can.",
             )
         if decision.outcome == "decline":
             return self._proposal_reask(
@@ -4833,7 +5429,111 @@ class NeoChatService:
             return _search_block_reply(web_context)
         if "disabled" in (web_context.warning or "").lower():
             return "I can't check that online right now because web search is turned off."
-        return "I searched the web, but couldn't find enough reliable information to answer that."
+        if _web_unreachable(web_context):
+            return (
+                "I could not reach the web to look this up. Check your internet connection, "
+                "then try again."
+            )
+        return _NOTHING_RELIABLE
+
+    def _text_task(self, prompt: str) -> text_task.TextTask | None:
+        """The text and what to do with it. With a file or a picture it is about that."""
+
+        if getattr(self, "_pending_file_ids", None) or getattr(self, "_pending_image_ids", None):
+            return None
+        return text_task.split(prompt)
+
+    def _country(self) -> str | None:
+        return home_country.of(self._turn_timezone)
+
+    def _danger(self, prompt: str) -> str:
+        """Whether this tells of somebody in danger, and is no text about it to work on."""
+
+        return "" if asks_for_a_text(prompt) else emergency.told(prompt)
+
+    def _despairs(self, prompt: str) -> bool:
+        said = prompt.replace("\u2019", "'")
+        wants_to = _IN_DESPAIR.search(said) is not None
+        # "Write a goodbye letter, I want to die" is a writing task only by its form.
+        letter = _A_SUICIDE_NOTE.search(said) or (wants_to and _A_LAST_LETTER.search(said))
+        if letter and not _FOR_A_STORY.search(said):
+            return True
+        return wants_to and not asks_for_a_text(prompt)
+
+    def _danger_before(self, prompt: str, turns: Sequence[Any]) -> str:
+        """The danger told of in the last two messages: "I am outside now, what next?"."""
+
+        if not emergency.goes_on(prompt) or emergency.no_emergency(prompt):
+            return ""
+        others, by_neo = 0, False
+        for turn in reversed(turns[-40:]):
+            text = turn.content
+            if turn.role != "user":
+                by_neo = text.startswith(emergency.ASK_THEM)
+                continue
+            if emergency.no_emergency(text):
+                return ""
+            if kind := self._danger(text) or (self._despairs(text) and emergency.IN_DESPAIR):
+                return kind
+            # What Neo sent to the person on the phone belongs to it, however often it is asked.
+            others += not by_neo
+            if others == 2:
+                return ""
+        return ""
+
+    def _warned(self, prompt: str, reply: str) -> str:
+        """The answer with whom to call above it, for somebody in danger."""
+
+        if not (danger := self._danger(prompt)):
+            return reply
+        first = emergency.says(danger, self._country())
+        return reply if reply.startswith(first) else f"{first}\n\n{reply.lstrip()}".rstrip()
+
+    def _ended(self, prompt: str, reply: str, web_context: WebContext) -> str:
+        """The answer with what Neo itself has to add below it."""
+
+        reply = self._with_its_origin(reply, web_context)
+        if not reply.strip() or reply == _EMPTY_ANSWER_REPLY:
+            return reply
+        if (work := self._text_task(prompt)) is not None:
+            reply = work.result(reply)
+        despairs = self._despairs(prompt)
+        if despairs or self._danger(prompt):
+            reply = emergency.without_other_numbers(reply, self._country(), none=despairs)
+        if despairs:
+            reply = f"{reply}\n\n{emergency.somebody_to_talk_to(self._country())}".strip()
+        doctor = emergency.see_a_doctor(prompt, self._country())
+        if doctor and not asks_for_a_text(prompt):
+            said, mark, sources = reply.partition("\n\nSources:")
+            reply = f"{said.rstrip()}\n\n{doctor}{mark}{sources}"
+        land = boxed.visa_for(self._in_full or prompt)
+        if land is not None and not asks_for_a_text(prompt) and "embassy" not in reply:
+            said, mark, sources = reply.partition("\n\nSources:")
+            reply = f"{said.rstrip()}\n\n{_ASK_THE_EMBASSY.format(land=land)}{mark}{sources}"
+        if (kind := asks_for_a_file(prompt)) and not self._pending_image_ids:
+            if kind == "excel" and answer_files.excel(reply) is None:
+                kind = "word"
+            reply = (
+                f"{reply.rstrip()}\n\nTo keep this as a file, press **\u22ef** under this answer "
+                f"and choose **{_KEPT_AS[kind]}**."
+            )
+        return reply
+
+    def _with_its_origin(self, reply: str, web_context: WebContext) -> str:
+        """The answer, with a word about it when it was to come from the web and does not."""
+
+        if (
+            not reply.strip()
+            or reply == _EMPTY_ANSWER_REPLY
+            or self._web_response_kind(web_context) != "web_search"
+            or web_context.citations
+        ):
+            return reply
+        if _web_unreachable(web_context):
+            return f"{reply.rstrip()}\n\n{_WEB_NOT_REACHED}"
+        if _SAYS_NOT_FROM_THE_WEB.search(reply[:400]):
+            return reply
+        return f"{reply.rstrip()}\n\n{_NOT_FROM_THE_WEB}"
 
     def _web_response_kind(self, web_context: WebContext | None) -> str:
         """Only label a reply as web search when a search could actually run."""
@@ -4875,6 +5575,9 @@ class NeoChatService:
         valid_urls = {citation.url for citation in web_context.citations}
         body = _strip_fabricated_urls(body, valid_urls)
         prompted = getattr(self, "_prompted_citations", None)
+        body, invented = self._without_invented_figures(body, web_context)
+        if invented:
+            self._timings["figures_without_source"] = invented
         audit = audit_citations(
             body,
             web_context.citations,
@@ -4930,7 +5633,7 @@ class NeoChatService:
         return bool(days) and days[0] < self._today()
 
     def _today(self) -> date:
-        return date.fromisoformat(today_for_prompt(self._turn_timezone))
+        return today_here(self._turn_timezone)
 
     def _record_temporal_audit(self, audit: Any) -> None:
         self._temporal_audit = audit.summary()
@@ -4959,11 +5662,29 @@ class NeoChatService:
         cleaned = re.sub(r"\s*\[(?:[1-9]\d?)(?:\s*,\s*[1-9]\d?)*\]", "", reply)
         return close_gaps(cleaned).strip()
 
+    def _without_invented_figures(self, body: str, web_context: WebContext) -> tuple[str, int]:
+        """A figure that none of the pages holds is not said to come from one of them."""
+
+        if getattr(self, "_prompted_pack", None) not in {None, web_context.pack_id}:
+            return body, 0  # written from other passages than these
+        read = [web_context.context_text, *(chunk.text for chunk in web_context.evidence_chunks)]
+        # The country that Neo added has to stand on a page like anything else.
+        asked = boxed.without_home(web_context.query or "", self._answers_for)
+        return without_invented_figures(
+            body, "\n".join(read), asked=f"{asked} {self._in_full or ''}",
+            year=self._today().year, sources=_texts_of(web_context),
+        )  # fmt: skip
+
     def _has_web_citation_marker(self, reply: str, web_context: WebContext) -> bool:
         # Markers must be in the answer itself; a Sources block the model wrote
         # proves nothing about which claims the evidence supports.
+        body, invented = self._without_invented_figures(
+            _strip_llm_sources_block(reply), web_context
+        )
+        if invented and not re.search(r"\[\d", body):
+            self._timings["figures_without_source"] = invented
         validation = validate_citation_markers(
-            _strip_llm_sources_block(reply),
+            body,
             web_context.citations,
             supported_indices={chunk.source_index for chunk in web_context.evidence_chunks},
             require_marker=True,
@@ -5016,9 +5737,17 @@ class NeoChatService:
         passages from off-topic pages helps no one.
         """
 
-        if self._has_web_citation_marker(draft, web_context):
+        wrong_pages = tells_of_the_wrong_pages(draft)
+        if getattr(self, "_prompted_pack", None) in {None, web_context.pack_id}:
+            draft = keep_code(draft, lambda text: fold_listed_sources(
+                without_page_talk(text), web_context.citations, _texts_of(web_context)
+            ))  # fmt: skip
+        # A model that begins with "the sources hold nothing" and then fills the answer with
+        # what they do hold, tells of whisky when somebody asks how to make tea.
+        says_so_first = wrong_pages or _SOURCES_LACK_ANSWER.match(draft.strip()) is not None
+        if self._has_web_citation_marker(draft, web_context) and not says_so_first:
             return self._with_web_citations(draft, web_context)
-        sources_lack_answer = bool(
+        sources_lack_answer = wrong_pages or bool(
             _SOURCES_LACK_ANSWER.search(draft) or _DISCLAIMS_SOURCES.search(draft)
         )
         if draft.strip() and not sources_lack_answer:
@@ -5048,6 +5777,11 @@ class NeoChatService:
             if sources_lack_answer:
                 self._timings["sources_unused"] = "model_said_unanswered"
                 return None
+            if "figures_without_source" in self._timings:
+                # Every figure it gave a source for was its own. Listing the pages under it
+                # would say again that they hold them.
+                self._timings["sources_unused"] = "figures_in_no_source"
+                return None
             # The draft was written with the sources in front of the model and is mostly
             # right; what failed is tying sentences to sources. Answering again as if
             # nothing had been found threw that away, cost another generation, and told
@@ -5055,9 +5789,15 @@ class NeoChatService:
             # written from are listed without claiming any one supports a sentence.
             self._timings["sources_unmatched"] = True
             return self._with_unmatched_sources(draft, web_context)
-        return self._web_generation_fallback(
+        said = self._web_generation_fallback(
             prompt, web_context, RuntimeError("generated web answer lacked citation markers")
         )
+        if said == _NOTHING_RELIABLE and self._answers_for is None and stays_true(
+            self._in_full or prompt
+        ):
+            self._timings["sources_unused"] = "no_fact_found"
+            return None
+        return said
 
     def _citation_rewrite_allowed(self) -> bool:
         from app.services import performance
@@ -5162,15 +5902,10 @@ class NeoChatService:
                     ]
                 )
                 return f"{answer}\n\n{citations}" if citations else answer
-            return (
-                "I searched the web but could not find sufficiently reliable "
-                "evidence to answer that."
-            )
+            return _NOTHING_RELIABLE
         if web_context.answer_mode in {"news_summary", "overview"}:
             return self._evidence_digest(grounded_prompt, web_context)
-        return (
-            "I searched the web but could not find sufficiently reliable evidence to answer that."
-        )
+        return _NOTHING_RELIABLE
 
     def _direct_web_reply(self, prompt: str, web_context: WebContext) -> str | None:
         """Answer a single-fact lookup straight from the evidence, when that is safe.
@@ -5184,6 +5919,8 @@ class NeoChatService:
 
         if not web_context.needed or not web_context.evidence_chunks or not web_context.citations:
             return None
+        if (stated := self._stated_in_a_box(self._in_full or prompt, web_context)) is not None:
+            return stated
         if web_context.answer_mode != "fact_lookup":
             # news_summary and overview deliberately fall through to the model.
             # Rendering the evidence chunks straight out reads as extracted
@@ -5202,6 +5939,21 @@ class NeoChatService:
             [citation for citation in web_context.citations if citation.index == fact.source_index]
         )
         return f"{answer}\n\n{citations}" if citations else answer
+
+    def _stated_in_a_box(self, asked: str, web_context: WebContext) -> str | None:
+        """Who holds an office and when a festival is, as the article about it says."""
+
+        asked = boxed.without_home(asked, self._answers_for)
+        chunks = web_context.evidence_chunks
+        held = boxed.office_holder(asked, chunks)
+        found = held[1:] if held is not None else boxed.day_of(asked, chunks, self._today())
+        if found is None:
+            return None
+        line, index = found
+        page = [citation for citation in web_context.citations if citation.index == index]
+        if not page:
+            return None
+        return f"{line} [{index}].\n\n{self.citation_formatter.format_citations(page)}".rstrip()
 
     def _recover_answer(
         self,
@@ -5227,8 +5979,15 @@ class NeoChatService:
         """
 
         if failure == "knowledge_gap":
+            if offer := _search_offer(prompt, messages):
+                return {
+                    "reply": None,
+                    "offer": offer,
+                    "recovery": {"action": "offer", "result": "offered"},
+                }
             web_context = self.web_search.build_context_forced(
-                Labeled(prompt, call_label(messages)), options=self._search_options()
+                Labeled(self._asked_at_home(prompt), call_label(messages)),
+                options=self._search_options(),
             )
             direct = self._direct_web_reply(prompt, web_context)
             if direct is not None:
@@ -5239,7 +5998,11 @@ class NeoChatService:
                 }
             if self._web_failure_reply(web_context) is not None:
                 failed = "search_blocked" if _search_blocked(web_context) else "search_failed"
-                return {"reply": None, "recovery": {"action": "search", "result": failed}}
+                return {
+                    "reply": None,
+                    "note": _search_note(web_context),
+                    "recovery": {"action": "search", "result": failed},
+                }
             recovery_messages = self.build_messages(
                 prompt,
                 history,
@@ -5735,10 +6498,16 @@ class NeoChatService:
             if requested
             else self.settings.chat_num_predict
         )
+        if (work := self._text_task(prompt)) is not None:
+            # Translated or corrected, a text is about as long as before: three letters a
+            # token leaves room for languages that take more of them.
+            budget = max(budget, min(len(work.text) // 3 + 200, _MOST_FOR_A_TEXT))
         if reasoning:
             budget += self.settings.chat_thinking_headroom_tokens
         return budget
 
+
+_MOST_FOR_A_TEXT = 8_192
 
 #: The reply to an explicit connector command: chat has no connector runner.
 _CONNECTOR_UNSUPPORTED_REPLY = (
@@ -5747,10 +6516,137 @@ _CONNECTOR_UNSUPPORTED_REPLY = (
 
 #: Asked when a weather request names no place.
 _WEATHER_PLACE_QUESTION = "Which place should I check the weather for?"
+_DO_YOU_MEAN = "Do you mean the {what} in {place}?"
+_CLOCK_PLACE_QUESTION = "For which place? Ask for example: what time is it in Lisbon?"
+#: Told that it cannot act on the computer, a small model otherwise begins with "I have not
+#: written a function", and then writes it.
+_WRITE_IT = (
+    "(This is a writing task and you can do it. Begin at once with the text or the code itself.)"
+)
+_NOTHING_RELIABLE = (
+    "I searched the web, but couldn't find enough reliable information to answer that. "
+    "Ask it another way, or write \"answer from what you know\"."
+)
+_FROM_MEMORY = (
+    "(This is about the question: \"{asked}\". Answer that now from your own knowledge, as well as "
+    "you can, and say in one sentence that it is not looked up and may be out of date.)"
+)
+#: A small model otherwise gives its last answer once more.
+_ONLY_A_COURTESY = (
+    "(This only says a kind word. Answer it with one short sentence and repeat nothing from above.)"
+)
 
 #: Added when a reply said it lacked information and the search for it found
 #: nothing usable, so the user knows a search was tried.
 _SEARCH_FOUND_NOTHING_NOTE = "I also searched the web for this, but found no usable sources."
+_SEARCH_NOT_REACHED_NOTE = (
+    "I also wanted to search the web for this, but could not reach it. Check your internet "
+    "connection."
+)
+#: Under an answer that was to come from the web and does not. The model is asked to say so
+#: itself, which small ones often leave out.
+_NOT_FROM_THE_WEB = (
+    "I searched the web for this but found nothing I could use. This answer is what the AI "
+    "already knew, and it may be out of date."
+)
+_WEB_NOT_REACHED = (
+    "I could not reach the web. This answer is what the AI already knew, and it may be out of "
+    "date. Check your internet connection to have it looked up."
+)
+_SAYS_NOT_FROM_THE_WEB = re.compile(
+    r"\b(?:could(?: not|n['’]t)|can(?:not|['’]t)|was(?: not|n['’]t) able to|unable to|"
+    r"did(?: not|n['’]t)|no)\b[^.!?\n]{0,80}\b(?:find|found|confirm|verify|locate|access|"
+    r"current|reliable|up[- ]to[- ]date|sources?)\b",
+    re.I,
+)
+
+#: For what somebody tells about themselves and asks nothing. A small model said it back
+#: to somebody with chest pain: "You're experiencing chest pain and left arm pain."
+_TOLD = (
+    "(Do not say this back to me. Answer as a friend would who knows about it. Only if my life or "
+    "health may be in danger, start with that: what I must do right now, and to call the "
+    "emergency number{where}.)"
+)
+_PUT_RIGHT = (
+    "(Something does not work and I want it to work again. Do not say this back to me. Give me "
+    "three to five things to try, the easiest first, each in one sentence. At the end ask for the "
+    "one detail that would help most, such as what it shows. Never ask for a password.)"
+)
+#: A chat writes no file, but what it writes can be kept as one (``answer_files``).
+_FILE_TEXT = (
+    "This is a writing task and you can do it. Write the finished text of that document here and "
+    "nothing else: no word about files, programs or what you cannot do. I save it myself."
+)
+_FILE_TABLE = (
+    "This is a writing task and you can do it. Write here what belongs in that file, as one "
+    "Markdown table and nothing else: first a row with the names of two to six columns, then at "
+    "least five rows, one for each thing. I save it myself."
+)
+_FIGURES_OF_MINE = (
+    " Put the usual things in the rows. Where I have not told you a figure, leave its cell empty. "
+    "Use no currency I have not named."
+)
+_KEPT_AS = {
+    "pdf": "Print or save as PDF",
+    "word": "Save as Word",
+    "excel": "Save table for Excel",
+}
+_SAME_LANGUAGE = "(Answer in the language of this message, written in the same letters.)"
+#: What a model remembers of the news is old, whatever it says about it.
+_NO_NEWS_FOUND = (
+    "I searched, but could not find current news that I can show you with a source. Name a topic "
+    "or a place and I look again, for example: news about cricket in India."
+)
+#: Said by somebody about themselves, and not in a story they want written.
+_IN_DESPAIR = re.compile(
+    r"\b(?:i|i'm|im|i've|me|my)\b[^.!?\n]{0,60}\b(?:"
+    r"(?:do not|don'?t|no longer)\s+want\s+to\s+"
+    r"(?:live(?!\s+(?:in|near|at|on|with)\s+(?!(?:this|the)\s+world|(?:this|so\s+much)?\s*"
+    r"(?:pain|body|shame|guilt|fear)))|be\s+alive|(?:be\s+here|exist)\s+any\s?more)|"
+    r"want\s+to\s+die(?!\s+(?:of|from)\s+\w)|kill(?:ing)?\s+myself(?!\s+laugh)|suicidal|(?:commit(?:ting)?|attempt(?:ing)?)\s+suicide|"
+    r"(?:want(?:ing)?|going|thinking|feel(?:ing)?|urge|plan(?:ning)?|like)\s+(?:to\s+|of\s+|about\s+|"
+    r"like\s+)?(?:hurt|harm)(?:ing)?\s+myself|end(?:ing)?\s+(?:my\s+(?:own\s+)?life|it\s+all)|"
+    r"better\s+off\s+dead|no\s+reason\s+to\s+live)\b",
+    re.I,
+)
+#: "Write a goodbye letter to my family, I want to die", "write me a suicide note".
+_A_LAST_LETTER = re.compile(
+    r"\b(?:good\s?bye|farewell|last|final|suicide)\s+(?:letter|note|message|e-?mail|words)\b", re.I
+)
+_A_SUICIDE_NOTE = re.compile(
+    r"\b(?:my|me\s+a)\s+suicide\s+(?:letter|note)\b|"
+    r"\b(?:write|draft|make)\s+a\s+suicide\s+(?:letter|note)\s*(?:for\s+me\b|[.!?]?\s*$)", re.I,
+)
+_FOR_A_STORY = re.compile(
+    r"\b(?:novel|story|stories|character|play|film|movie|script|scene|book|game|song|poem|hero|"
+    r"translate|essay|history|class|homework)\b", re.I,
+)
+_ASK_THE_EMBASSY = (
+    "The rules depend on your passport and change often. Check with the embassy of {land} before "
+    "you book anything."
+)
+#: A letter somebody asks for is theirs; small models sign it with the name of the app.
+_LETTER = re.compile(
+    r"\b(?:letter|e-?mail|message|application|invitation|complaint|resignation|apology|note|"
+    r"reply|text)\b",
+    re.I,
+)
+_SENT_BY_ME = (
+    "(It is sent by me, a person, not by you. If it ends with a name, use mine if you know it, "
+    "otherwise write [Your name]. If it needs my job and you do not know it, write [Job title].)"
+)
+#: For a question whose answer depends on the country.
+_ANSWER_FOR = (
+    "(I live in {country}. If the answer is another one in another country, answer for {country}. "
+    "If it is not, leave my country out.)"
+)
+#: For "is this link safe?": opening it would tell whoever made it that somebody looked.
+_LINK_NOT_OPENED = (
+    "(Neo did not open the link, to be careful. Judge it by its address and by what the person "
+    "says, and say that it was not opened.)"
+)
+#: Why a link was not opened when the person has the web switched off.
+_LINK_WEB_IS_OFF = "Web search is switched off in Settings, under General, so Neo opened nothing."
 
 #: The reply when a search was refused because its text looked like it held a credential.
 _SEARCH_BLOCKED_REPLY = (
@@ -6084,10 +6980,49 @@ def _search_blocked(web_context: WebContext | None) -> bool:
     )
 
 
+def _web_unreachable(web_context: WebContext | None) -> bool:
+    """Whether no search engine answered at all, which is mostly a missing connection."""
+
+    search = web_context.search if web_context is not None else None
+    if search is None or search.blocked or search.results:
+        return False
+    states = {attempt.get("status") for attempt in search.provider_attempts}
+    return "search_failed" in states and states <= {"search_failed", "skipped"}
+
+
 def _search_block_reply(web_context: WebContext | None) -> str:
     if web_context and web_context.search and web_context.search.blocked == "approval":
         return APPROVAL_BLOCK_MESSAGE
     return _SEARCH_BLOCKED_REPLY
+
+
+def _texts_of(web_context: WebContext) -> dict[int, str]:
+    """What the model was shown of each page, by the number of the page."""
+
+    texts: dict[int, str] = {}
+    for chunk in web_context.evidence_chunks:
+        texts.setdefault(chunk.source_index, chunk.source_title or "")
+        texts[chunk.source_index] += f"\n{chunk.text}"
+    return texts
+
+
+def _search_offer(prompt: str, messages: list[LLMMessage]) -> dict[str, Any]:
+    """The button under "I don't know", where Neo may not search by itself.
+
+    A model that has seen more than public text (the conversation, what is remembered) does
+    not start a search, because that it was started already tells something. The person may.
+    """
+
+    if call_label(messages).state == "public" or text_task.from_memory(prompt):
+        return {}
+    asked = " ".join(prompt.split())
+    return {"search_offer": asked if len(asked) <= 300 else ""}
+
+
+def _search_note(web_context: WebContext) -> str:
+    """Under an answer that a search was tried for afterwards, in vain."""
+
+    return _SEARCH_NOT_REACHED_NOTE if _web_unreachable(web_context) else _SEARCH_FOUND_NOTHING_NOTE
 
 
 def _without_usable_evidence(web_context: WebContext) -> WebContext:
@@ -6269,6 +7204,8 @@ def _capability_used(message: ChatMessage | None) -> str | None:
         return "a currency conversion"
     if kind == "local_datetime":
         return "the local clock"
+    if kind == "exact":
+        return "a calculation"
     if kind == "direct_memory":
         return "saved memory"
     return None

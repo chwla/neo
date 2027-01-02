@@ -25,13 +25,14 @@ import json
 import logging
 import re
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 from pydantic import BaseModel
 
 from app.services.memory import choices, credentials
 from app.services.memory.prompt import STAYS_HERE
+from app.services.memory.syntax import CodeText
 
 _LOG = logging.getLogger("neo.memory.outbound")
 
@@ -66,7 +67,8 @@ OMITTED = "[Left out: Neo could not check this text for passwords or other crede
 #: Names of a tool argument or JSON field whose whole value is a secret, as words. A bare
 #: "code" is not one: it is as often a program, a postcode or an error.
 _SECRET_KEY = re.compile(
-    r"(?:.*\s)?(?:pass(?:word|wd|code|phrase|wort)|pwd|pin|secret|otp|cvv2?|cvc|kennwort"
+    r"(?:.*\s)?(?:pass(?:word|wd|code|phrase|wort)|pgpassword|authorization"
+    r"|pwd|pin|secret|otp|cvv2?|cvc|kennwort"
     r"|wachtwoord|contraseña|(?:api|access|secret|private|signing|encryption|recovery)\s?key"
     r"|(?:door|gate|lock|locker|safe|alarm|entry|access|security|verification|unlock|recovery)"
     r"\s?code)"
@@ -157,28 +159,94 @@ def _reading(text: str) -> str:
     return unicodedata.normalize("NFKC", query_guard._plain(text))
 
 
-def _values(read: str) -> list[str]:
-    """The likely credentials in text that went through ``_reading``."""
+def _written(text: str) -> str:
+    """``text`` as ``_reading`` gives it, but with its quotation marks, which it blanks: in code
+    they tell a value from a name."""
+
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(char for char in folded if unicodedata.category(char) != "Cf")
+    return unicodedata.normalize("NFKC", folded)
+
+
+def _source(text: str) -> str:
+    """Read a pasted file's escaped quotes and line breaks before looking for bindings."""
+
+    parsed = _json(text)
+    if isinstance(parsed, dict) and len(parsed) == 1:
+        key, content = next(iter(parsed.items()))
+        if isinstance(content, str) and not _names_secret(key):
+            text = content
+    elif parsed is not None:
+        text = text.replace("\\n", "\n")
+    elif text.startswith('"') and text.endswith('"') and "\\" in text:
+        try:
+            text = json.loads(text)
+        except ValueError:
+            pass
+    if "\\u" in text:
+        text = re.sub(r"\\u([a-fA-F0-9]{4})", lambda m: chr(int(m[1], 16)), text)
+    if "\\'" in text:
+        text = re.sub(r"(?<=\w)\\'(?=\w)", "’", text).replace("\\'", "'")
+    return text.replace('\\"', '"')
+
+
+def _pieces(text: str) -> Iterator[str]:
+    """A text with a very long line in parts the detectors can read quickly. Each overlaps the
+    one before it by half, so that no secret of up to 4,000 characters is seen only in parts."""
+
+    for start in range(0, max(1, len(text) - 4000), 4000):
+        yield text[start : start + 8000]
+
+
+def _values(read: str, written: str = "") -> list[str]:
+    """The likely credentials in text that went through ``_reading`` (and ``_written``)."""
 
     from app.services.search import query_guard
 
     if len(read) < 4 or (len(read) < 14 and read.isalpha()):
         return []  # one plain word is a credential only beside another
-    found = []
-    for span in _checked(credentials.find(read, permissions=False)):
-        value = read[span.start : span.end].strip(query_guard._EDGES)
-        before = read[max(0, span.start - 120) : span.start]
+    text = _source(written if len(written) == len(read) else read)
+    if text != written:
+        text = _written(text)
+        read = _reading(text)
+    if len(text) > 8192:
+        # Long runs of layout can stall the shared prose detector. It already splits at 30.
+        if re.search(r"[ \t]{31}", text):
+            text = re.sub(r"[ \t]{31,}", " " * 30, text)
+            read = _reading(text)
+        if any(len(line) > 8192 for line in text.split("\n")):
+            pieces = [_values(_reading(piece), piece) for piece in _pieces(text)]
+            return list(dict.fromkeys(value for values in pieces for value in values))
+    code = CodeText(text)
+    shapes = list(query_guard._SHAPES.finditer(read))
+    literals = code.settings({m.start("assigned") for m in shapes if m.lastgroup == "assigned"})
+    found: list[str] = []
+
+    def consider(start: int, end: int) -> None:
+        if code.explains(start, end):
+            return
+        value = read[start:end].strip(query_guard._EDGES)
+        before = read[max(0, start - 120) : start]
         if value.casefold() not in query_guard._TECHNICAL or query_guard._GIVEN.search(before):
             found.append(value)
-    for match in query_guard._SHAPES.finditer(read):
-        found.append(match[match.lastgroup or 0].strip(query_guard._EDGES))
-    return [
+
+    for span in _checked(credentials.find(read, permissions=False)):
+        consider(span.start, span.end)
+    for a, b in code.talk():
+        for span in _checked(credentials.find(read[a:b], permissions=False)):
+            consider(a + span.start, a + span.end)
+    for match in shapes:
+        if match.lastgroup == "assigned" and code.explains(*match.span("assigned"), assigned=True):
+            continue
+        literals.append(match[match.lastgroup or 0].strip(query_guard._EDGES))
+    values = [v for v in literals if not _says_nothing(v)] + [
         value
         for value in found
         if not _says_nothing(value)
         # 'password' in {'password': …} is the name of one.
         and credentials._NOUN_RE.fullmatch(re.sub(r"[_-]+", " ", value)) is None
     ]
+    return list(dict.fromkeys(values))
 
 
 def _says_nothing(value: str) -> bool:
@@ -229,6 +297,7 @@ def _without(text: str, patterns: set[str]) -> str:
 def _names_secret(key: str) -> bool:
     words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key)
     words = re.sub(r"[\W_]+", " ", words).strip().casefold()
+    words = re.sub(r" (?:dev|test|staging|prod|production)$", "", words)
     return _SECRET_KEY.fullmatch(words) is not None
 
 
@@ -270,7 +339,7 @@ class _Check:
             _copy(parsed, self.note, key)
         elif _PICTURE.fullmatch(text) is None:
             read = _reading(text)
-            values = _values(read)
+            values = _values(read, _written(text))
             self._own[text] = {_pattern(value) for value in values}
             self._shared |= {_pattern(value) for value in values if _distinct(value, read)}
         return text
@@ -291,7 +360,7 @@ class _Check:
             out = _without(out, patterns)
             if out == text:
                 return OMITTED if own else text
-            fresh = {_pattern(value) for value in _values(_reading(out))}
+            fresh = {_pattern(value) for value in _values(_reading(out), _written(out))}
             if not fresh:
                 return out
             patterns = patterns | fresh

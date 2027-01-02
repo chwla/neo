@@ -326,7 +326,7 @@ def _github_get(url: str, *, params: dict[str, Any] | None = None) -> Any:
     if response.status_code == 404:
         raise SkillError("GitHub has nothing at that path. Check the URL and the branch.")
     if response.status_code == 403:
-        raise SkillError("GitHub refused the request -- most likely its hourly rate limit.")
+        raise SkillError("GitHub refused the request, most likely because of its hourly limit.")
     if not response.ok:
         raise SkillError(f"GitHub answered {response.status_code} for that path.")
     try:

@@ -16,6 +16,7 @@ itself the before-image.
 from __future__ import annotations
 
 import fnmatch
+import io
 import re
 from pathlib import Path
 
@@ -27,8 +28,11 @@ from app.services.agent_core.tools.base import AgentTool, ToolContext, ok
 from app.services.agent_core.types import Evidence
 from app.services.agent_core.workspace import WorkspaceError, is_live, repo_root, resolve
 from app.services.isolation import safe_fs
+from app.services.memory.credentials import PLACEHOLDER
+from app.services.memory.outbound import OMITTED
 
 MAX_READ_BYTES = 200_000
+MAX_UTF16_BYTES = 50_000_000
 MAX_MATCHES = 100
 MAX_ENTRIES = 400
 #: Text is what the agent can reason about; a binary blob would only burn
@@ -39,20 +43,59 @@ _BINARY_PROBE = 8192
 def _is_binary(path: Path) -> bool:
     try:
         with path.open("rb") as handle:
-            return b"\x00" in handle.read(_BINARY_PROBE)
+            start = handle.read(_BINARY_PROBE)
     except OSError:
         return False
+    if start[:2] in textio.UTF16_BOMS:  # half of such a text is zeros
+        return "\x00" in start.decode("utf-16", errors="ignore")
+    return b"\x00" in start
 
 
-def _iter_files(root: Path):
+def _opened(path: Path):
+    """The file to read from, as it is. Only UTF-16, which Windows PowerShell writes, is turned
+    into UTF-8 first: its lines do not end where a line end stands in its bytes."""
+
+    with path.open("rb") as handle:
+        if handle.read(2) not in textio.UTF16_BOMS:
+            return path.open("rb")
+    if path.stat().st_size > MAX_UTF16_BYTES:
+        raise WorkspaceError("That file is UTF-16 text and too large to read. Save it as UTF-8.")
+    return io.BytesIO(textio.read_text(path).encode("utf-8", errors="replace"))
+
+
+#: Not the person's own work, and thousands of files: a search that went through them gave a
+#: hundred hits from packages and never came to the project. Looked through when they are named.
+NOT_SEARCHED = frozenset({
+    ".git", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".next", ".nuxt",
+    ".svelte-kit", ".cache", ".parcel-cache", ".turbo", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", ".gradle", "Pods", "DerivedData", "bower_components",
+})
+#: Mostly made from the rest, so it comes after the rest.
+_MADE = frozenset({"dist", "build", "out", "target", "coverage", "vendor"})
+
+
+def _iter_files(root: Path, named: str = "", skipped: set[str] | None = None):
     """Every file the agent may see, in a stable order.
 
     Through ``walk_contained``, which never enters a symlink or a junction: a
     walk that follows one reads a folder outside the workspace, whatever the
     per-path checks in ``workspace.resolve`` would have said about it.
+
+    ``named`` is what was asked for; a folder of ``NOT_SEARCHED`` in it is looked through.
     """
 
-    yield from sorted(walk_contained(root), key=lambda path: path.relative_to(root).as_posix())
+    asked = set(named.split("/"))
+    found = walk_contained(root, skip_dirs=NOT_SEARCHED - asked, skipped=skipped)
+    paths = [(path, path.relative_to(root)) for path in found]
+    paths.sort(key=lambda one: (not _MADE.isdisjoint(one[1].parts[:-1]), one[1].as_posix()))
+    yield from (path for path, _ in paths)
+
+
+def _left_out(skipped: set[str]) -> str:
+    """For the AI: an answer that is not about everything says so."""
+
+    names = ", ".join(sorted(skipped - {".git", "__pycache__"}))
+    return f"\n(not searched: {names}; name one in the path to look there)" if names else ""
 
 
 def read_file(arguments: dict, context: ToolContext):
@@ -60,22 +103,51 @@ def read_file(arguments: dict, context: ToolContext):
     path = resolve(root, str(arguments.get("path", "")), must_exist=True)
     if _is_binary(path):
         raise WorkspaceError("That file is binary and cannot be read as text.")
+    offset = max(int(arguments.get("offset") or 0), 0)
     # Read no more than is shown: loading a multi-gigabyte file whole to show its
     # first 200 KB is how one tool call could exhaust the server's memory.
-    with path.open("rb") as handle:
+    with _opened(path) as handle:
         raw = handle.read(MAX_READ_BYTES + 1)
+        skipped = 0
+        if offset and len(raw) > MAX_READ_BYTES:
+            skipped = _go_to_line(handle, offset)
+            raw = handle.read(MAX_READ_BYTES + 1)
     truncated = len(raw) > MAX_READ_BYTES
     if truncated:
-        # Cut on a character boundary rather than mid-way through a UTF-8 sequence.
-        raw = raw[:MAX_READ_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
+        raw = raw[:MAX_READ_BYTES]
+        # After a line, or at least not in the middle of a letter.
+        whole = raw.rfind(b"\n") + 1
+        raw = raw[:whole] if whole else raw.decode("utf-8", errors="ignore").encode("utf-8")
     text = textio.decode(raw)
-    lines = text.splitlines()
-    offset = max(int(arguments.get("offset") or 0), 0)
+    lines = text.split("\n") if text else []
+    if len(lines) > 1 and (truncated or not lines[-1]):
+        lines.pop()  # nothing, or half a line, which comes whole with what follows
     limit = int(arguments.get("limit") or len(lines))
-    window = lines[offset : offset + limit]
+    window = lines[offset - skipped : offset - skipped + limit]
     numbered = "\n".join(f"{offset + index + 1}\t{line}" for index, line in enumerate(window))
-    suffix = "\n... (truncated)" if truncated else ""
-    return f"{numbered}{suffix}" if numbered else "(empty file)"
+    if not numbered:
+        return f"(the file ends before line {offset + 1})" if offset else "(empty file)"
+    after = offset + len(window)
+    more = truncated or len(lines) > offset - skipped + len(window)
+    return f"{numbered}\n... (the file goes on; offset {after} continues)" if more else numbered
+
+
+def _go_to_line(handle, offset: int) -> int:
+    """Put a large file at its line number ``offset`` (0-based), without keeping what is before."""
+
+    handle.seek(0)
+    passed = 0
+    while chunk := handle.read(1024 * 1024):
+        found = chunk.count(b"\n")
+        if passed + found < offset:
+            passed += found
+            continue
+        at = -1
+        for _ in range(offset - passed):
+            at = chunk.index(b"\n", at + 1)
+        handle.seek(at + 1 - len(chunk), 1)
+        break
+    return offset
 
 
 def list_dir(arguments: dict, context: ToolContext):
@@ -90,7 +162,16 @@ def list_dir(arguments: dict, context: ToolContext):
     children = [child for child in sorted(target.iterdir()) if not is_reparse_point(child)]
     for child in children[:MAX_ENTRIES]:
         entries.append(f"{child.name}/" if child.is_dir() else child.name)
+    if len(children) > MAX_ENTRIES:
+        entries.append(f"... ({len(children) - MAX_ENTRIES} more here; glob finds one by name)")
     return "\n".join(entries) or "(empty directory)"
+
+
+def _fits(pattern: str):
+    """Whether a path matches. "**/" also means the folder itself, as it does everywhere else."""
+
+    forms = {pattern, pattern.removeprefix("**/"), pattern.replace("/**/", "/")}
+    return lambda relative: any(fnmatch.fnmatch(relative, form) for form in forms)
 
 
 def glob_files(arguments: dict, context: ToolContext):
@@ -98,12 +179,15 @@ def glob_files(arguments: dict, context: ToolContext):
     pattern = str(arguments.get("pattern") or "").strip()
     if not pattern:
         raise WorkspaceError("A glob pattern is required.")
+    fits, skipped = _fits(pattern), set()
     matches = [
-        path.relative_to(root).as_posix()
-        for path in _iter_files(root)
-        if fnmatch.fnmatch(path.relative_to(root).as_posix(), pattern)
+        relative for path in _iter_files(root, pattern, skipped)
+        if fits(relative := path.relative_to(root).as_posix())
     ]
-    return "\n".join(matches[:MAX_MATCHES]) or "(no files matched)"
+    shown = matches[:MAX_MATCHES]
+    if len(matches) > MAX_MATCHES:
+        shown.append(f"... ({len(matches) - MAX_MATCHES} more; use a narrower pattern)")
+    return ("\n".join(shown) or "(no files matched)") + _left_out(skipped)
 
 
 def grep(arguments: dict, context: ToolContext):
@@ -118,9 +202,10 @@ def grep(arguments: dict, context: ToolContext):
     include = str(arguments.get("include") or "").strip()
 
     results: list[str] = []
-    for path in _iter_files(root):
+    fits, skipped = _fits(include), set()
+    for path in _iter_files(root, include, skipped):
         relative = path.relative_to(root).as_posix()
-        if include and not fnmatch.fnmatch(relative, include):
+        if include and not fits(relative):
             continue
         if _is_binary(path):
             continue
@@ -132,7 +217,7 @@ def grep(arguments: dict, context: ToolContext):
                         return "\n".join(results) + f"\n... (stopped at {MAX_MATCHES} matches)"
         except OSError:
             continue
-    return "\n".join(results) or "(no matches)"
+    return ("\n".join(results) or "(no matches)") + _left_out(skipped)
 
 
 def create_directory(arguments: dict, context: ToolContext):
@@ -197,6 +282,11 @@ def write_file(arguments: dict, context: ToolContext):
     if not isinstance(content, str):
         raise WorkspaceError("`content` must be a string.")
     existed = path.exists()
+    if PLACEHOLDER in content or OMITTED in content:
+        try:
+            _refuse_holes(content, textio.read_editable(path).text if path.is_file() else "")
+        except textio.NotTextError as exc:
+            raise WorkspaceError(str(exc)) from exc
     relative = path.relative_to(root).as_posix()
     live = is_live(context.repo_id)
     if live:
@@ -219,6 +309,18 @@ def write_file(arguments: dict, context: ToolContext):
     )
 
 
+def _refuse_holes(text: str, before: str) -> None:
+    """A model elsewhere sees "[withheld]" where a password stands. Written back, that would
+    replace the password itself."""
+
+    if any(text.count(hole) > before.count(hole) for hole in (PLACEHOLDER, OMITTED)):
+        raise WorkspaceError(
+            f"Part of this file was kept from you ({PLACEHOLDER}) because it looks like a "
+            "password or key. Saving this would destroy it, so nothing was changed. Use "
+            "edit_file on the other lines and leave that part out of old_string and new_string."
+        )
+
+
 def edit_file(arguments: dict, context: ToolContext):
     """Replace an exact substring.
 
@@ -237,6 +339,7 @@ def edit_file(arguments: dict, context: ToolContext):
         raise WorkspaceError("`old_string` must not be empty; use write_file to create a file.")
     if old == new:
         raise WorkspaceError("`old_string` and `new_string` are identical.")
+    _refuse_holes(new, old)
 
     # Read in the encoding the file is actually in. Decoding a cp1252 file as
     # UTF-8 "with replacement" and writing it back destroyed every accented
@@ -280,15 +383,16 @@ def delete_file(arguments: dict, context: ToolContext):
     path = resolve(root, str(arguments.get("path", "")), must_exist=True)
     relative = path.relative_to(root).as_posix()
     live = is_live(context.repo_id)
-    # No record_after: the snapshot's "before" is what undo restores, and a
-    # missing after_sha256 is exactly what tells session_changes/undo the file
-    # was removed rather than rewritten.
+    # The snapshot's "before" is what undo restores, and a missing after_sha256 is exactly
+    # what tells session_changes/undo the file was removed rather than rewritten.
     if live:
         journal.record_before(context.session_id, context.repo_id, root, relative)
     try:
         path.unlink()
     except PermissionError as exc:
         raise WorkspaceError(permission_message(relative, exc, target=path)) from exc
+    if live:
+        journal.record_gone(context.session_id, relative)
     return f"Deleted {relative}."
 
 

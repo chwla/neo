@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api.js";
+import { modelInstall, useModelInstall } from "./modelInstall.js";
 import Icon from "./WorkspaceIcon.jsx";
 import "./localAi.css";
 
@@ -184,10 +185,28 @@ function PlainFacts({ plain }) {
   );
 }
 
-function InstallButton({ item, state, onInstall, onCancel, primary = false }) {
+/** How it goes with a model whose own row is not in sight. */
+export function InstallProgress({ state, onCancel, onChat }) {
+  return (
+    <div className="la-install">
+      <p className={state.status === "failed" ? "la-problem" : "la-small"} role="status">{state.message}</p>
+      {state.status === "working" && typeof state.percent === "number" ? <Progress percent={state.percent} label="Downloading the model" /> : null}
+      {state.status === "working" ? <div className="la-buttons"><button type="button" className="neo-button" onClick={onCancel}>Cancel</button></div> : null}
+      {state.status === "done" && onChat ? <div className="la-buttons"><button type="button" className="neo-button primary" onClick={onChat}>Start a chat</button></div> : null}
+    </div>
+  );
+}
+
+export function InstallButton({ item, state, onInstall, onCancel, onChat, primary = false }) {
   const oneClick = item.install_options?.[0]?.kind === "one_click";
   if (item.installed) {
-    return <p className="la-small">Already on this computer.</p>;
+    const fresh = state?.status === "done";
+    return (
+      <div className="la-install">
+        <p className="la-small" role="status">{fresh ? state.message : "Already on this computer."}</p>
+        {fresh && onChat ? <div className="la-buttons"><button type="button" className="neo-button primary" onClick={onChat}>Start a chat</button></div> : null}
+      </div>
+    );
   }
   if (!oneClick) {
     return <p className="la-small">This one has to be set up by hand.</p>;
@@ -218,6 +237,16 @@ function InstallButton({ item, state, onInstall, onCancel, primary = false }) {
   );
 }
 
+/** For somebody with no model yet: one that is here much sooner than the best one. */
+export function SoonerModel({ item, wait, later, onStart }) {
+  return (
+    <div className="la-sooner">
+      <p><strong>Want to start sooner?</strong> {item.model.display_name} is smaller and here in {wait}. You can add {later} later.</p>
+      <button type="button" className="neo-button" onClick={() => onStart(item)}>Start with {item.model.display_name}</button>
+    </div>
+  );
+}
+
 /** How far a download is. */
 export function Progress({ percent, label }) {
   return (
@@ -227,7 +256,7 @@ export function Progress({ percent, label }) {
   );
 }
 
-function ModelRow({ item, expanded, onToggle, installState, onInstall, onCancelInstall }) {
+function ModelRow({ item, expanded, onToggle, installState, onInstall, onCancelInstall, onChat }) {
   const { model, fit, plain } = item;
   return (
     <li className="la-item">
@@ -248,6 +277,7 @@ function ModelRow({ item, expanded, onToggle, installState, onInstall, onCancelI
             state={installState}
             onInstall={onInstall}
             onCancel={onCancelInstall}
+            onChat={onChat}
           />
           <p className="la-small">Made by {String(model.id).split("/")[0]}. {model.license ? `Licence: ${model.license}` : "Licence not stated"}.</p>
         </div>
@@ -290,21 +320,20 @@ export function specLine(machine) {
     .join(" · ");
 }
 
-export default function LocalModels({ onModelReady }) {
+export default function LocalModels({ onChat }) {
   const [goals, setGoals] = useState([]);
   const [chosen, setChosen] = useState(() => readRememberedGoals());
   const [asking, setAsking] = useState(() => shouldAskFirst(readRememberedGoals()));
   const [machine, setMachine] = useState(null);
   const [items, setItems] = useState([]);
+  const [sooner, setSooner] = useState(null);
   const [loading, setLoading] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [error, setError] = useState("");
   const [expandedId, setExpandedId] = useState(null);
   const [showTooBig, setShowTooBig] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const [installs, setInstalls] = useState({});
-  const installing = useRef(false);
-  const installAbort = useRef(null);
+  const installing = useModelInstall();
   // Goals can now be toggled in quick succession, and each toggle asks again. Only
   // the newest answer may land, or a slow earlier one would overwrite it.
   const latestLoad = useRef(0);
@@ -338,6 +367,7 @@ export default function LocalModels({ onModelReady }) {
         if (ticket !== latestLoad.current) return;
         setMachine(body.machine);
         setItems(body.recommendations || []);
+        setSooner(body.sooner || null);
       } catch (caught) {
         if (ticket !== latestLoad.current) return;
         setError(caught.message || "Neo could not work out what this computer can run.");
@@ -366,6 +396,14 @@ export default function LocalModels({ onModelReady }) {
     load(chosen);
     // chosenKey stands in for chosen: the same goals in a new array are not a change.
   }, [chosenKey, asking, load]);
+
+  // A model that has just arrived belongs to those that are here.
+  const arrived = installing?.status === "done" ? installing.id : null;
+  const known = useRef(arrived);
+  useEffect(() => {
+    if (arrived && known.current !== arrived && chosen.length) load(chosen);
+    known.current = arrived;
+  }, [arrived, chosenKey, load]);
 
   // In the first-visit question, choosing only marks a goal; "Show me models" moves
   // on. Afterwards each change applies straight away, like the filter it now is.
@@ -396,84 +434,23 @@ export default function LocalModels({ onModelReady }) {
     }
   }
 
-  async function install(item) {
-    // One at a time. Two concurrent pulls would fight for bandwidth and make both
-    // progress bars lie.
-    if (installing.current) return;
-    installing.current = true;
-    const controller = new AbortController();
-    installAbort.current = { id: item.model.id, controller };
-    const id = item.model.id;
-    setInstalls((current) => ({
-      ...current,
-      [id]: { status: "working", message: "Starting", percent: 0 },
-    }));
+  const install = (item) => modelInstall.start(item.model.id);
 
-    let finished = false;
-    try {
-      await api.installLocalModel(
-        id,
-        (event) => {
-          finished = event.type === "done";
-          setInstalls((current) => ({
-            ...current,
-            [id]: {
-              status:
-                event.type === "done"
-                  ? "done"
-                  : event.type === "error"
-                    ? "failed"
-                    : event.type === "cancelled"
-                      ? "cancelled"
-                      : event.type === "needs_engine"
-                        ? "needs_engine"
-                        : "working",
-              message: event.message || "",
-              percent: typeof event.percent === "number" ? event.percent : undefined,
-              downloadUrl: event.download_url,
-            },
-          }));
-        },
-        controller.signal,
-      );
-      // Only worth another fetch when the model is now actually registered -- a
-      // cancelled or failed attempt changed nothing, and reloading the list would
-      // just reset everyone's scroll position for no reason.
-      if (finished) {
-        onModelReady?.();
-        await load(chosen);
-      }
-    } catch (caught) {
-      setInstalls((current) => ({
-        ...current,
-        [id]: { status: "failed", message: caught.message || "The setup did not finish." },
-      }));
-    } finally {
-      installing.current = false;
-      installAbort.current = null;
-    }
-  }
-
-  async function cancelInstall(item) {
-    const id = item.model.id;
-    // Tell the server first -- it is the side actually holding the connection to
-    // Ollama, so this is what stops the download from continuing in the background.
-    // Aborting the fetch only stops the browser from waiting on it.
-    api.cancelLocalModelInstall(id).catch(() => {});
-    if (installAbort.current?.id === id) {
-      installAbort.current.controller.abort();
-    }
-    // The client stream is torn down by abort() before the server's own "cancelled"
-    // event can round-trip back, so this is stated as settled rather than in-progress.
-    setInstalls((current) => ({
-      ...current,
-      [id]: { status: "cancelled", message: "Download cancelled." },
-    }));
+  // Its own row, open, shows how it goes.
+  function startSooner(item) {
+    setExpandedId(item.model.id);
+    install(item);
+    requestAnimationFrame(() => document.querySelector('.la-more[aria-expanded="true"]')?.scrollIntoView({ block: "nearest" }));
   }
 
   const grouped = useMemo(() => groupByHowTheyRun(items), [items]);
   const fitCount = grouped.groups.reduce((total, group) => total + group.items.length, 0);
   const shownGroups = previewGroups(grouped.groups, { showAll });
+  // What is on its way stays in sight, whatever is chosen or folded up below.
+  const inSight = [grouped.top, ...shownGroups.flatMap((group) => group.items)].some((item) => item?.model.id === installing?.id);
+  const apart = installing && !inSight && installing.status !== "cancelled" ? installing : null;
+
+  const small = installing?.status === "working" ? null : items.find((item) => item.model.id === sooner?.id);
 
   if (asking) {
     return (
@@ -528,6 +505,13 @@ export default function LocalModels({ onModelReady }) {
 
         {error ? <div className="neo-error" role="alert">{error}</div> : null}
 
+        {apart && !loading ? (
+          <section className="la-pick">
+            <h2>{items.find((item) => item.model.id === apart.id)?.model.display_name ?? apart.id}</h2>
+            <InstallProgress state={apart} onCancel={modelInstall.cancel} onChat={onChat} />
+          </section>
+        ) : null}
+
         <GoalChips goals={goals} selected={chosen} onToggle={toggleOnResults} />
 
         {loading ? (
@@ -542,11 +526,13 @@ export default function LocalModels({ onModelReady }) {
                 <PlainFacts plain={grouped.top.plain} />
                 <InstallButton
                   item={grouped.top}
-                  state={installs[grouped.top.model.id]}
+                  state={installing?.id === grouped.top.model.id ? installing : null}
                   onInstall={install}
-                  onCancel={cancelInstall}
+                  onCancel={modelInstall.cancel}
+                  onChat={onChat}
                   primary
                 />
+                {small ? <SoonerModel item={small} wait={sooner.wait} later={grouped.top.model.display_name} onStart={startSooner} /> : null}
               </section>
             ) : null}
 
@@ -558,11 +544,12 @@ export default function LocalModels({ onModelReady }) {
                     <ModelRow
                       key={item.model.id}
                       item={item}
-                      expanded={expandedId === item.model.id}
+                      expanded={expandedId === item.model.id || (installing?.id === item.model.id && installing.status === "working")}
                       onToggle={(id) => setExpandedId(expandedId === id ? null : id)}
-                      installState={installs[item.model.id]}
+                      installState={installing?.id === item.model.id ? installing : null}
                       onInstall={install}
-                      onCancelInstall={cancelInstall}
+                      onCancelInstall={modelInstall.cancel}
+                      onChat={onChat}
                     />
                   ))}
                 </ul>

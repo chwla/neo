@@ -15,7 +15,7 @@ from app.services.chat import (
     _TURN_CONTEXT_HEADER,
     chat_prompt_prefix,
 )
-from app.services.current_time import today_for_prompt
+from app.services.current_time import today_for_prompt, weekday_for_prompt
 from app.services.provider_runtime.service import ProviderRuntimeService
 
 
@@ -59,9 +59,10 @@ class StartupChecks(unittest.TestCase):
                 expected = (
                     _PROMPT_IDENTITY
                     + (_PROMPT_HIGH if high else _PROMPT_LOW)
-                    + f"Today's date is {today_for_prompt('Asia/Calcutta')}. Treat it as the "
-                    "present, even when it is later than your training data: this year and earlier "
-                    "years are not in the future. "
+                    + f"Today's date is {today_for_prompt('Asia/Calcutta')}, a "
+                    f"{weekday_for_prompt('Asia/Calcutta')}. Treat it as the present, even when it "
+                    "is later than your training data: this year and earlier years are not in the "
+                    "future. "
                     + _PROMPT_AUTHORITY
                 )
                 prefix = chat_prompt_prefix(reasoning=high, timezone="Asia/Calcutta")
@@ -129,7 +130,7 @@ class StartupChecks(unittest.TestCase):
 
     def test_endpoint_hands_preparation_to_the_shared_worker(self):
         # Deduplication, preemption and "already primed this load" now live in
-        # provider_runtime.warmup (covered by neo-tests); the endpoint only decides
+        # provider_runtime.warmup; the endpoint only decides
         # whether to prepare and returns at once.
         from app.api.routes import chat as api
 

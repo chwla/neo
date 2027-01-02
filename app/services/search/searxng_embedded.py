@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
+from app.services.search import safe
 from app.services.search.providers import (
     SEARXNG_CATEGORIES,
     WebSearchProvider,
@@ -275,7 +276,7 @@ class EmbeddedSearXNGProvider(WebSearchProvider):
             "q": query,
             "format": "json",
             "language": "en",
-            "safesearch": 1,
+            "safesearch": safe.level(query),
         }
         if time_filter in {"day", "week", "month", "year"}:
             # SearXNG's news engines are too sparse at a one-day window to be

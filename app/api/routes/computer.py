@@ -7,31 +7,12 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from app.api.routes.accounts import session_for
+from app.api.routes.accounts import at_this_computer, from_this_computer, signed_in
+from app.services import desk
 from app.services.computer import activity, choices, lend, policy, service, wish
 from app.services.computer.client import ComputerError
 
 router = APIRouter(prefix="/computer", tags=["computer"])
-
-
-def _signed_in(request: Request) -> None:
-    if session_for(request) is None:
-        raise HTTPException(status_code=401, detail="Sign in to change this.")
-
-
-def _at_this_computer(request: Request) -> None:
-    """The switch is for whoever sits at the computer, with an account that is signed in."""
-
-    _signed_in(request)
-    _from_this_computer(request)
-
-
-def _from_this_computer(request: Request) -> None:
-    host = request.client.host if request.client else ""
-    if host not in {"127.0.0.1", "::1", "testclient"}:
-        raise HTTPException(
-            status_code=403, detail="This can only be changed on the computer Neo runs on."
-        )
 
 
 def _state() -> dict[str, Any]:
@@ -61,7 +42,7 @@ class Switch(BaseModel):
 
 @router.post("/enable")
 def enable(payload: Switch, request: Request) -> dict[str, Any]:
-    _at_this_computer(request)
+    at_this_computer(request)
     if payload.enabled and (reason := service.unsupported()):
         raise HTTPException(status_code=409, detail=reason)
     service.set_enabled(payload.enabled)
@@ -82,7 +63,7 @@ class Choices(BaseModel):
 
 @router.patch("/choices")
 def change_choices(payload: Choices, request: Request) -> dict[str, Any]:
-    _at_this_computer(request)
+    at_this_computer(request)
     if unknown := set(payload.plans or {}) - set(choices.PLANS):
         raise HTTPException(status_code=422, detail=f"Neo knows no {sorted(unknown)[0]}.")
     try:
@@ -113,7 +94,7 @@ class Place(BaseModel):
 def change_place(payload: Place, request: Request) -> dict[str, Any]:
     """A rule for one app or website."""
 
-    _at_this_computer(request)
+    at_this_computer(request)
     name, app_id = choices.tidied(payload.name), ""
     known = {choices.plain(one) for one in wish.installed()}
     site = choices.site(name)
@@ -149,7 +130,7 @@ def change_place(payload: Place, request: Request) -> dict[str, Any]:
 def apps(request: Request) -> dict[str, list[str]]:
     """The apps on this computer, to choose one from."""
 
-    _at_this_computer(request)
+    at_this_computer(request)
     names = {choices.tidied(name) for name in wish.installed()}
     return {"apps": sorted((name for name in names if not policy.closed_app(name)),
                            key=str.casefold)}
@@ -160,7 +141,7 @@ def what_was_done(
     request: Request, before: str = Query(default="", max_length=60),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> dict[str, Any]:
-    _signed_in(request)
+    signed_in(request)
     return activity.listed(limit, before)
 
 
@@ -170,7 +151,7 @@ def delete_what_was_done(
 ) -> dict[str, int]:
     """The steps of one task, or of all of them."""
 
-    _signed_in(request)
+    signed_in(request)
     return {"deleted": activity.forget([task] if task else None)}
 
 
@@ -184,7 +165,7 @@ class Lent(BaseModel):
 def lent(payload: Lent, request: Request) -> dict[str, Any]:
     """A step of Claude Code or Codex, sent by the bridge Neo started for its run."""
 
-    _from_this_computer(request)
+    from_this_computer(request)
     if request.headers.get("origin") or request.headers.get("sec-fetch-site"):
         raise HTTPException(status_code=403, detail="Not for web pages.")
     answer = lend.answer(request.headers.get("x-neo-ticket", ""), payload.tool, payload.arguments)
@@ -201,8 +182,9 @@ class Ask(BaseModel):
 def ask(payload: Ask, request: Request) -> dict[str, Any]:
     """Let the system show its own question. Only the person can answer it."""
 
-    _at_this_computer(request)
-    if not service.enabled():
+    at_this_computer(request)
+    # The small window reads what is selected, whether or not Neo may use the apps itself.
+    if not service.enabled() and not (desk.DESK.there and desk.takes_selection()):
         raise HTTPException(status_code=409, detail=service.NOT_ON)
     try:
         service.COMPUTER.ask_permission(payload.what)

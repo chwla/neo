@@ -33,6 +33,7 @@ from app.services.research.llm_json import (
 from app.services.research.textutil import (
     ASKS_FIGURE,
     TITLE_REST,
+    asked_ways,
     compact,
     edition,
     far_apart,
@@ -46,6 +47,7 @@ from app.services.research.textutil import (
     names_entity,
     newest_editions,
     normalize_ws,
+    on_topic,
     parse_date,
     same_answer,
     speaks_of_it,
@@ -1558,6 +1560,10 @@ def _accept(
         reason = source.rejection_reason
     elif question.subject_ids and entity_ids and not set(entity_ids) <= set(question.subject_ids):
         reason = RejectionReason.WRONG_ENTITY
+    elif (ways := asked_ways(plan.query)) and not on_topic(
+        ways, source.title, " ".join(chunk.heading_path), chunk.text
+    ):
+        reason = RejectionReason.IRRELEVANT
 
     attribution = "stated"
     if reason is None and not row:

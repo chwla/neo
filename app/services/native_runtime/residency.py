@@ -225,9 +225,9 @@ def _light(model_id: str) -> bool:
 def _batch(model_id: str, light: bool) -> int:
     # The engine stops a cancelled prompt read only between batches, so a batch larger
     # than the 512-token micro-batch the GPU computes in only makes a pre-empted
-    # background read hold the engine longer. Measured on an M5 (neo-tests evidence
-    # native-p3-checkpoint): no slower to read prompts of 1k-8k tokens than 2048, and the
-    # longest wait behind a pre-empted read fell from 2.4 s to 1.8 s.
+    # background read hold the engine longer. Measured on an M5: no slower to read prompts
+    # of 1k-8k tokens than 2048, and the longest wait behind a pre-empted read fell from
+    # 2.4 s to 1.8 s.
     if not light:
         return BATCH
     # The same pinned prompt batch the low-end work chose for Ollama on this machine

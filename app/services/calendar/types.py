@@ -205,3 +205,5 @@ class PendingReminder(BaseModel):
     event_title: str
     occurrence_start: str
     fire_at: str
+    #: A timer or an alarm: it rings until somebody puts it away.
+    insists: bool = False

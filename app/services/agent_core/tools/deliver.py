@@ -7,13 +7,15 @@ copy; this is the one action that leaves it, so it is always the user's call.
 
 from __future__ import annotations
 
-from app.services.agent_core import delivery
+from app.services.agent_core import copies, delivery
 from app.services.agent_core.tools.base import AgentTool, ToolContext
 
 
 def deliver_changes(arguments: dict, context: ToolContext) -> str:
     if not context.repo_id:
         raise ValueError("This action needs a repository. Attach one to the session first.")
+    if copies.of_repo(context.repo_id):
+        raise ValueError(copies.PERSON_ONLY)
     plan = delivery.plan_delivery(context.repo_id)
     if not plan.deliverable:
         return delivery.summarize(plan)

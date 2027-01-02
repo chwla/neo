@@ -27,6 +27,7 @@ def service(*, high=False, web=False):
     chat.memory_enabled = chat.memory_prompt_enabled = True
     chat._turn_timezone = "Asia/Calcutta"
     chat._timings = {}
+    chat._pending_image_ids = chat._pending_file_ids = None
     chat.turn_images = []
     chat.turn_image_items = []
     chat.rule_result = {"resolved_rules": {}, "applied_profiles": [], "warnings": []}
@@ -50,10 +51,9 @@ class QuickLatencyChecks(unittest.TestCase):
 
     def test_detailed_turn_skips_router_without_disabling_reasoning(self):
         chat = service(high=True)
-        intent = chat._resolve_search_intent("calculate 17 * 23", [], timezone=None, locale=None)
-        result = chat._route_turn(
-            "calculate 17 * 23", [], intent, timezone=None, locale=None, message_id=1
-        )
+        asked = "explain how a rainbow forms"
+        intent = chat._resolve_search_intent(asked, [], timezone=None, locale=None)
+        result = chat._route_turn(asked, [], intent, timezone=None, locale=None, message_id=1)
         self.assertEqual(result.route, "direct")
         self.assertTrue(chat.reasoning)
         chat.helper_llm.chat_with_metadata.assert_not_called()
@@ -96,6 +96,7 @@ class QuickLatencyChecks(unittest.TestCase):
         for query, route in (
             ("search the web for Python", "web"),
             ("what time is it", "time"),
+            ("calculate 17 * 23", "exact"),
             ("convert 10 USD to INR", "currency"),
         ):
             self.assertEqual(

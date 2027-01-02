@@ -116,6 +116,8 @@ class InstallError(RuntimeError):
         "in_use": "SearXNG's packages are in use and could not be replaced. Restart Neo and "
                   "try again.",
         "installer_failed": "Installing SearXNG's packages failed.",
+        "stopped": "Installing was stopped.",
+        "does_not_load": "What was installed does not run on this computer.",
     }
 
     def __init__(self, category: str, detail: str = "") -> None:
@@ -341,7 +343,8 @@ def _stop_tree(process: subprocess.Popen, tree: ProcessTree | None = None) -> No
         process.wait()
 
 
-def _run(argv: list[str], *, timeout: float, keep_fd: int | None = None) -> tuple[int, list[str]]:
+def _run(argv: list[str], *, timeout: float, keep_fd: int | None = None,
+         stop: threading.Event | None = None) -> tuple[int, list[str]]:
     """Run an installer: its exit code and last lines of output (bounded, not yet redacted)."""
     tail: deque[str] = deque(maxlen=TAIL_LINES)
     options: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
@@ -368,7 +371,17 @@ def _run(argv: list[str], *, timeout: float, keep_fd: int | None = None) -> tupl
     reader = threading.Thread(target=read, name="searxng-installer-output", daemon=True)
     reader.start()
     try:
-        code = process.wait(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            left = max(0.0, deadline - time.monotonic())
+            try:
+                code = process.wait(timeout=min(left, 0.3) if stop else left)
+                break
+            except subprocess.TimeoutExpired:
+                if stop and stop.is_set():
+                    raise InstallError("stopped") from None
+                if time.monotonic() >= deadline:
+                    raise
     except subprocess.TimeoutExpired:
         _stop_tree(process, tree)
         raise InstallError("timeout") from None
@@ -443,14 +456,14 @@ def install_packages(*, log: Callable[[str], None] = logger.info,
 
 
 @contextlib.contextmanager
-def _install_lock() -> Iterator[int | None]:
+def _install_lock(path: Path | None = None) -> Iterator[int | None]:
     """One install at a time across Neo processes sharing the folder: the lock's descriptor.
 
     The installer is given the descriptor too, so the lock lasts as long as it runs, even
     when Neo itself is killed. On Windows there is no descriptor to give (None): the installer
     ends with Neo there (see ``_run``), so Neo's own lock lasts long enough.
     """
-    path = source_dir().with_name(source_dir().name + ".install.lock")
+    path = path or source_dir().with_name(source_dir().name + ".install.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         from app.services.native_runtime.paths import LockTimeout, file_lock

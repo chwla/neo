@@ -32,6 +32,7 @@ from app.services.research.llm_json import (
 from app.services.research.policy import POLICIES
 from app.services.research.textutil import (
     ASKS_LATEST,
+    asked_ways,
     compact,
     edition,
     jaccard,
@@ -1003,6 +1004,13 @@ def validate_plan(
             for entity in is_scope:
                 note("entity_is_scope", entity.name)
             entities = [e for e in entities if e not in is_scope]
+    if asked_ways(query):
+        typed = normalize_ws(query)
+        for entity in [e for e in entities if e.name.islower() and e.name.isascii()]:
+            # The model wrote it small, and so did the person: "home", "electricity".
+            if re.search(rf"\b{re.escape(entity.name)}", typed):
+                note("everyday_word", entity.name)
+                entities.remove(entity)
     entity_lookup = _entity_lookup(entities)
     constraints = _constraints(draft, query, note)
     criteria = [

@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.services.disclosure import Label, Labeled, join, label_of, to_json
 from app.services.llm import LLMClient, get_llm_client
 from app.services.llm import LLMMessage as OllamaMessage
+from app.services.search import boxed
 from app.services.search.citations import validate_citation_markers
 from app.services.search.content import (
     MIN_EVIDENCE_CHUNK_SCORE,
@@ -29,7 +30,11 @@ from app.services.search.content import (
     source_identity,
     untrusted_context_message,
 )
-from app.services.search.intent import CHANGE_QUESTION, resolve_search_intent
+from app.services.search.intent import (
+    CHANGE_QUESTION,
+    in_another_language,
+    resolve_search_intent,
+)
 from app.services.search.providers import (
     ProviderRegistry,
     WebSearchProvider,
@@ -48,9 +53,12 @@ from app.services.search.query_planner import (
     query_words,
 )
 from app.services.search.ranking import (
+    about_the_question,
     build_relevance_profile,
     diversify_by_title,
+    holds_a_name,
     host_group,
+    is_the_subject,
     page_usability,
     quoted_phrases,
     rank_results,
@@ -58,6 +66,7 @@ from app.services.search.ranking import (
 )
 from app.services.search.types import (
     APPROVAL_BLOCK_MESSAGE,
+    NO_RESULTS,
     ComprehensiveSearchResult,
     EvidenceChunk,
     FetchedPage,
@@ -99,6 +108,7 @@ class WebSearchDecisionService:
         if resolved.kind in {
             SearchIntentKind.NONE,
             SearchIntentKind.LOCAL_DATETIME,
+            SearchIntentKind.EXACT,
             SearchIntentKind.CONNECTOR_TOOL,
         }:
             return WebSearchDecision(needed=False, reason=resolved.reason)
@@ -280,6 +290,7 @@ class WebSearchService:
                 max_context_tokens=options.max_context_tokens if options else None,
                 max_seconds=options.max_seconds if options else None,
                 max_queries=options.max_queries if options else None,
+                home=options.home if options else None,
             ),
             llm=self.llm,
             hint=hint,
@@ -508,6 +519,7 @@ def _comprehensive_web_search(
         requires_freshness=_plan_requires_freshness(plan, answer_mode, time_filter),
         phrases=[own_words] if own_words else None,
     )
+    profile.home = opts.home
     plan_debug = {
         "query": rewritten_query,
         "mode": answer_mode,
@@ -524,11 +536,12 @@ def _comprehensive_web_search(
     last_ranked_results: list[SearchResult] = []
     chain = list(ProviderRegistry(source_label=source_label, query_guard=guard).chain())
     providers = _skip_unreachable(chain, provider_attempts)
+    # "Who is the president of France?", "when is Easter?": one article says it in its box.
+    named_article = boxed.article(query, opts.home)
     encyclopedia = (
-        _ask_encyclopedia(chain, providers, rewritten_query)
+        _ask_encyclopedia(chain, providers, named_article or rewritten_query)
         if max_pages > 0
-        and answer_mode == "fact_lookup"
-        and time_filter not in {"day", "week"}
+        and (named_article or answer_mode == "fact_lookup" and time_filter not in {"day", "week"})
         and not release_query
         else None
     )
@@ -546,6 +559,10 @@ def _comprehensive_web_search(
             search = provider.search(
                 rewritten_query, max(max_results, _CANDIDATE_POOL), time_filter
             )
+            if time_filter and not search.results and search.error in {None, NO_RESULTS}:
+                # Few engines can search one period, and those may be busy. What is too old is
+                # still left out below, by the date a result shows.
+                search = provider.search(rewritten_query, max(max_results, _CANDIDATE_POOL), None)
         except Exception as exc:
             if not _retryable_provider_error(str(exc)):
                 _mark_unreachable(provider.name)
@@ -579,7 +596,7 @@ def _comprehensive_web_search(
             ):
                 providers.append(provider)
                 retry_scheduled = True
-            attempted[provider.name] = search.error or "Search returned no results."
+            attempted[provider.name] = search.error or NO_RESULTS
             provider_attempts.append(
                 {
                     "provider": provider.name,
@@ -676,13 +693,15 @@ def _comprehensive_web_search(
             queries.append({"query": guard.shown(plan.secondary_query), "skipped": why})
         ranked_results = relevant[:max_results]
         article = None
-        if encyclopedia is not None and relevant:
-            article, asked = _encyclopedia_article(encyclopedia, profile, deadline)
+        if encyclopedia is not None and (relevant or named_article):
+            article, asked = _encyclopedia_article(
+                encyclopedia, profile, deadline, named_article
+            )
             if article is not None and article.url not in {item.url for item in relevant}:
                 raw_results.append(article)
                 ranked_results = [*ranked_results, article]
                 asked.update({"added": 1, "added_urls": [article.url]})
-            queries.append({"query": rewritten_query, **asked})
+            queries.append({"query": guard.shown(named_article or rewritten_query), **asked})
         last_ranked_results = ranked_results
         if not ranked_results:
             attempted[provider.name] = f"unusable ({len(search.results)} raw results)"
@@ -971,7 +990,8 @@ def _ask_encyclopedia(
 
 
 def _encyclopedia_article(
-    search: Future[WebSearchResponse], profile: QueryRelevanceProfile, deadline: float | None
+    search: Future[WebSearchResponse], profile: QueryRelevanceProfile, deadline: float | None,
+    name: str | None = None,
 ) -> tuple[SearchResult | None, dict[str, object]]:
     """The first article Wikipedia's search offers that is about the question, and a trace.
 
@@ -993,9 +1013,12 @@ def _encyclopedia_article(
                 _mark_unreachable("wikipedia")
         else:
             kept = {item.url: item for item in rank_results(profile, response.results)}
+            # "Tom Hanks" states his age, and a list of his films only has his name.
             article = next(
-                (kept[item.url] for item in response.results if item.url in kept), None
-            )
+                (item for item in response.results if (
+                    boxed.is_it(name, item.title) if name else is_the_subject(profile, item.title)
+                )), None,
+            ) or next((kept[item.url] for item in response.results if item.url in kept), None)
             trace.update({"results": len(response.results), "relevant": len(kept)})
     except TimeoutError:
         trace["skipped"] = "no_time"
@@ -1292,6 +1315,10 @@ def _readable_copy(
     return record, more_outcomes, more_pages
 
 
+#: The one site whose own search is asked, and it goes by words, not by meaning.
+_WORD_MATCHING_SITE = "wikipedia.org"
+
+
 def read_candidates(
     order: list[SearchResult],
     profile: QueryRelevanceProfile,
@@ -1308,8 +1335,18 @@ def read_candidates(
     A single fact stops looking for replacements once two independent sites can be used.
     """
 
+    def judged(page: FetchedPage, result: SearchResult) -> str:
+        reason = page_usability(profile, result, page)
+        if (
+            reason == "usable"
+            and host_group(urlparse(result.url).netloc) == _WORD_MATCHING_SITE
+            and not about_the_question(profile, result, page.text or "")
+        ):
+            return "off_topic"
+        return reason
+
     def usable(page: FetchedPage, result: SearchResult) -> bool:
-        return page_usability(profile, result, page) == "usable"
+        return judged(page, result) == "usable"
 
     def enough(accepted: list[FetchedPage]) -> bool:
         return answer_mode == "fact_lookup" and len({host_group(p.domain) for p in accepted}) >= 2
@@ -1329,7 +1366,7 @@ def read_candidates(
                 (item for item in order if urlparse(item.url).netloc == page.domain), order[0]
             )
         tried.add(result.url)
-        reason = page_usability(profile, result, page)
+        reason = judged(page, result)
         if reason == "usable":
             usable_pages.append(page)
         outcomes.append(
@@ -1466,6 +1503,10 @@ class EvidenceAssembly(BaseModel):
     pages: list[FetchedPage]
 
 
+#: How much of a page's text says what the whole page is about.
+_OPENING_CHARS = 1_500
+
+
 def assemble_evidence(
     profile: QueryRelevanceProfile,
     answer_mode: str,
@@ -1495,6 +1536,15 @@ def assemble_evidence(
     )
     if not candidates:
         return EvidenceAssembly(chunks=[], citations=[], context_text="", pages=[])
+    page_by_url = {page.url: page for page in pages}
+    named = {
+        url: holds_a_name(profile, page.title or "", url, page.text[:_OPENING_CHARS])
+        for url, page in page_by_url.items()
+    }
+    candidates = [
+        chunk for chunk in candidates
+        if named.get(chunk.source_url) or holds_a_name(profile, chunk.text)
+    ] or candidates  # fmt: skip
     if profile.requires_freshness:
         candidates = [
             chunk.model_copy(update={"relevance_score": chunk.relevance_score - _STALE_PENALTY})
@@ -1502,7 +1552,6 @@ def assemble_evidence(
             else chunk
             for chunk in candidates
         ]
-    page_by_url = {page.url: page for page in pages}
     chosen = _select_passages(
         candidates,
         budget,
@@ -1959,8 +2008,88 @@ def _plan_time_filter(plan: SearchPlan, query: str, explicit: str | None) -> str
     if explicit is not None:
         return explicit
     if plan.source == "model":
-        return plan.time_filter
+        return plan.time_filter if _may_ask_about_now(query, plan.time_filter) else None
     return _time_filter_for_query(query)
+
+
+#: Words of a question that is about these days. "Rice from yesterday" is old rice.
+_NOW = re.compile(
+    r"\b(?:today|tonight|now|nowadays|(?<!from )yesterday|tomorrow|latest|newest|"
+    r"current(?:ly)?|recent(?:ly)?|lately|upcoming|these days|so far|yet|still|news|"
+    r"headlines?|breaking|updates?|updated|"
+    r"happen(?:ed|ing)|going on|live (?:score|stream|result|update|blog)s?|status|outage|"
+    r"available|in stock|prices?|stocks?|shares?|rates?|scores?|results?|standings|won|winning|"
+    r"fixtures?|schedule|polls?|weather|forecast|trending|20[2-9]\d|"
+    r"(?:this|last|past|next|coming) (?:few |couple of )?(?:nights?|days?|"
+    r"weeks?|weekend|months?|years?|season|summer|winter|spring|autumn|fall|morning|evening|game|"
+    r"match|race|election|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b",
+    re.I,
+)
+#: And of one whose answer grows old in a year or two.
+_LATELY = re.compile(
+    r"\b(?:best|top|new|next|last|popular|cost(?:s|ing)?|how much|cheap(?:er|est)?|deals?|sale|"
+    r"open|closed|trends?|elections?|war|who(?: is|['\u2019]s| are) the|richest|fastest|biggest|"
+    r"largest|tallest)\b",
+    re.I,
+)
+
+
+def _may_ask_about_now(query: str, window: str | None) -> bool:
+    """Whether a limit to the last days, or to the last months, can be meant.
+
+    Small models set one on most questions, and then no search engine has a page on "Tom Hanks
+    age", and the right ones count as old. Other languages are left to the model.
+    """
+
+    # "Can I return shoes I bought last week?" tells when something was, and asks for no news.
+    query = re.sub(
+        r"\b(?:I|we|he|she|they)\b[^?.,;]{3,60}?\b(?:yesterday|last \w+)\b", " ", query
+    )
+    if not query.isascii() or in_another_language(query) or _NOW.search(query):
+        return True
+    return window in {"month", "year"} and _LATELY.search(query) is not None
+
+
+_OF_THE_DAY = re.compile(
+    r"\b(?:how old|age|population|inhabitants|people live|live in|minimum|maximum|limit|law|legal|"
+    r"tax(?:es)?|visa|fees?|fine|salary|income|wages?|worth|president|minister|ceo|champion|record|"
+    r"married|alive|dead|children|opening hours|timings?|version)\b", re.I,
+)
+
+
+def stays_true(question: str) -> bool:
+    """Whether the answer is the same in a few years, so that what a model knows may do: how long
+    a flight takes, and not who won the last world cup."""
+
+    # "How long does the flu last?" asks for no last one.
+    question = re.sub(r"\b(do|does|will|would|can|should) ([^?]{1,60}) last\b", r"\1 \2", question)
+    return question.isascii() and not (
+        _NOW.search(question) or _LATELY.search(question) or _OF_THE_DAY.search(question)
+    )
+
+
+_ASKS_WHAT = re.compile(
+    r"(?:(?:hey|hi|ok|so|and|neo|please|tell me|show me)\b[\s,]*)*(?:what|which|who|whose|where|"
+    r"when|how (?:many|much)|did|is there|are there|were there|any)\b", re.I,
+)
+_THESE_DAYS = re.compile(
+    r"\b(?:today|tonight|yesterday|right now|(?:this|last|past) (?:morning|evening|night|week|"
+    r"weekend|month))\b", re.I,
+)
+_ADVICE = re.compile(
+    r"\b(?:should|could|can|may|might|how (?:do|to)|help|ideas?|suggest\w*|recommend\w*|tips?|plan|"
+    r"cook|eat|wear|in history|feel\w*)\b", re.I,
+)
+
+
+def only_now_tells(question: str) -> bool:
+    """Whether what a model has learned cannot hold the answer: which films came out this month.
+    "What should I watch tonight?" asks for advice, and that it can give."""
+
+    return bool(
+        _ASKS_WHAT.match(question.strip()) and _THESE_DAYS.search(question)
+        and not _ADVICE.search(question)
+    )
 
 
 def _answer_mode(query: str) -> str:

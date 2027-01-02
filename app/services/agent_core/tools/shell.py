@@ -10,6 +10,7 @@ tighten what the mode allowed.
 
 from __future__ import annotations
 
+from app.core.output import shorten
 from app.services.agent_core import store as agent_store
 from app.services.agent_core.approvals import arguments_hash
 from app.services.agent_core.tools.base import AgentTool, ToolContext
@@ -47,11 +48,11 @@ def _render(record: dict) -> str:
     stderr = (record.get("stderr_text") or "").strip()
     parts = [f"exit code: {record.get('exit_code')}", f"status: {record.get('status')}"]
     if stdout:
-        parts.append(f"stdout:\n{stdout[:_OUTPUT_LIMIT]}")
+        parts.append(f"stdout:\n{shorten(stdout, _OUTPUT_LIMIT)}")
     if stderr:
-        parts.append(f"stderr:\n{stderr[:_OUTPUT_LIMIT]}")
-    if record.get("output_truncated"):
-        parts.append("(output truncated)")
+        parts.append(f"stderr:\n{shorten(stderr, _OUTPUT_LIMIT)}")
+    if record.get("output_truncated") or max(len(stdout), len(stderr)) > _OUTPUT_LIMIT:
+        parts.append("(Too long to show whole. For the rest, run a part of it: one test file.)")
     return "\n\n".join(parts)
 
 
@@ -126,7 +127,7 @@ def _execute(arguments: dict, context: ToolContext, category: str, kind: str) ->
     service.approve(
         proposed["id"], True, approver=approver, acknowledge_unsandboxed=acknowledged
     )
-    record = service.execute(proposed["id"])
+    record = service.execute(proposed["id"], session_id=context.session_id)
 
     passed = record.get("status") == "completed" and record.get("exit_code") == 0
     call_id = str(context.extras.get("call_id") or "")

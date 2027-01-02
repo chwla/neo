@@ -13,6 +13,7 @@ from app.core.config import get_settings
 #: and Claude Code work -- there is no copy and nothing to deliver.
 MANAGED = "managed"
 LIVE = "live"
+COPY = "copy"
 
 
 def _connect() -> sqlite3.Connection:
@@ -95,10 +96,14 @@ def update_repo(repo_id: str, updates: dict) -> dict | None:
         conn.close()
 
 
-def get_repo(repo_id: str, *, include_deleted: bool = False) -> dict | None:
+def get_repo(
+    repo_id: str, *, include_deleted: bool = False, include_copy: bool = False
+) -> dict | None:
     conn = _connect()
     try:
         sql = "SELECT * FROM workspace_repos WHERE id = ?"
+        if not include_copy:
+            sql += " AND access != 'copy'"
         if not include_deleted:
             sql += " AND deleted = 0"
         row = conn.execute(sql, (repo_id,)).fetchone()
@@ -111,7 +116,8 @@ def get_repo_by_original_path(original_path: str) -> dict | None:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM workspace_repos WHERE original_path = ? AND deleted = 0",
+            "SELECT * FROM workspace_repos WHERE original_path = ? AND deleted = 0 "
+            "AND access != 'copy'",
             (original_path,),
         ).fetchone()
         return _repo_row(row) if row else None
@@ -126,7 +132,7 @@ def list_repos(
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[dict], int]:
-    where, params = ["1 = 1"], []
+    where, params = ["access != 'copy'"], []
     if not include_deleted:
         where.append("deleted = 0")
     if project_id:
@@ -305,7 +311,7 @@ def _repo_row(row: sqlite3.Row) -> dict:
     # A row read before the migration ran, or written by an older build, has no
     # opinion about access. Defaulting to the managed copy here means the unknown
     # case can never be mistaken for permission to write the user's own files.
-    if item.get("access") not in {LIVE, MANAGED}:
+    if item.get("access") not in {LIVE, MANAGED, COPY}:
         item["access"] = MANAGED
     return item
 

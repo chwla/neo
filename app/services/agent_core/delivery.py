@@ -236,11 +236,13 @@ def build_patch(plan: DeliveryPlan, only: list[str] | None = None) -> str:
             tofile=f"b/{change.original_relative_path}",
             n=3,
         )
-        body = "".join(diff)
+        # A last line without a line break would run into the line after it.
+        body = "".join(
+            line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+            for line in diff
+        )
         if not body:
             continue
-        if not body.endswith("\n"):
-            body += "\n"
         sections.append(
             f"diff --git a/{change.original_relative_path}"
             f" b/{change.original_relative_path}\n{body}"

@@ -370,8 +370,7 @@ def look(app: str | None = None) -> dict:
     asked = _question_inside(top)
     result["question"] = _asks_first(window) or asked is not None
     pages = [node for node in _nodes(top) if _is_page(node)]
-    result["address"] = next((address for page in pages if _PAGE.match(
-        address := page.fact(uia.VALUE) or "")), None)
+    result["address"] = _address(pages)
     bar = _menu_bar(top)
     result["menus"] = list(_choices(bar)) if bar else []
     ends = {"up": False, "down": False, "sure": False}
@@ -381,6 +380,11 @@ def look(app: str | None = None) -> dict:
         else "down" if ends["down"] else "none" if ends["sure"] and not result["cut"] else None
     )
     return result
+
+
+def _address(pages: list[Node]) -> str | None:
+    return next((address for page in pages if _PAGE.match(
+        address := page.fact(uia.VALUE) or "")), None)
 
 
 def _nodes(top: Node) -> list[Node]:
@@ -887,10 +891,31 @@ def locked() -> bool:
 #: ``locked`` can be asked while something else is being done.
 LOOKS_BESIDE = True
 
+
+def _still_in_front(app: dict) -> bool:
+    return any(one["front"] and (one["pid"], one["id"]) == (app["pid"], app["id"])
+               for one in _running())
+
+
+def selection(app: str | None = None) -> dict:
+    """The text the person has selected in an app, and the address of the page it is on
+    (see ``mac.py``)."""
+
+    found = _find_app(app)
+    spot = _windows().focused()
+    if spot is None or spot.fact(uia.PASSWORD) or not _still_in_front(found):
+        return {"text": "", "address": None}  # of another app nobody asked whether Neo may read it
+    text = uia.selected(spot.element, 250_000)
+    window = _window_of(found) if text.strip() else None
+    top = _read_window(window, found) if window else None
+    pages = [node for node in _nodes(top) if _is_page(node)] if top else []
+    return {"text": text, "address": _address(pages)}
+
+
 OPERATIONS = {
     "apps": running_apps, "find": find, "open": open_thing, "look": look, "press": press,
     "type": type_text, "key": key, "menu": menu, "scroll": scroll, "picture": picture, "idle": idle,
-    "status": status, "ask": ask, "frame": frame,
+    "status": status, "ask": ask, "frame": frame, "selection": selection,
 }
 
 

@@ -12,6 +12,7 @@ from app.services.files import store
 from app.services.files.extractors import extract_text
 from app.services.files.safety import (
     extension_for,
+    is_preview_supported,
     safe_storage_path,
     sanitize_filename,
     shown_name,
@@ -66,7 +67,8 @@ class WorkspaceFilesService:
             raise ValueError("Empty files cannot be uploaded.")
         safe_name = sanitize_filename(original_filename)
         limit = self.max_bytes
-        if extension_for(safe_name) in KINDS:
+        if extension_for(safe_name) in KINDS or is_preview_supported(safe_name):
+            # Of a very long text only the first part is kept, and the page says so.
             limit = max(limit, self.document_max_bytes)
         if len(content) > limit:
             raise ValueError(
@@ -84,7 +86,7 @@ class WorkspaceFilesService:
                     existing["id"], FileLinkCreate(link_type=link_type, target_id=target_id)
                 )
             self._have_read(existing)
-            return existing
+            return self._read_by_now(existing, safe_name, content)
 
         file_id = str(uuid.uuid4())
         internal_name = f"{file_id}_{safe_name}"
@@ -93,11 +95,7 @@ class WorkspaceFilesService:
         if source_type == "note_encrypted":
             extracted, metadata = None, {}
         else:
-            extracted, metadata = extract_text(safe_name, content, self.max_chars)
-            if (kind := extension_for(safe_name)) in KINDS:
-                metadata = {"reading": reading.WAITING, "truncated": False}
-            elif kind in INSTEAD:
-                metadata = {**metadata, "problem": INSTEAD[kind]}
+            extracted, metadata = self._look_into(safe_name, content)
         # This is the only disk write path: a generated name inside the configured workspace.
         path.write_bytes(content)
         now = store.now_iso()
@@ -126,6 +124,27 @@ class WorkspaceFilesService:
             self.attach(file_id, FileLinkCreate(link_type=link_type, target_id=target_id))
         self._have_read(item)
         return item
+
+    def _look_into(self, name: str, content: bytes) -> tuple[str | None, dict]:
+        kind = extension_for(name)
+        if kind in KINDS:
+            return None, {"reading": reading.WAITING, "truncated": False}
+        extracted, metadata = extract_text(name, content, self.max_chars)
+        if kind in INSTEAD and extracted is None and "problem" not in metadata:
+            metadata = {**metadata, "problem": INSTEAD[kind]}
+        return extracted, metadata
+
+    def _read_by_now(self, item: dict, name: str, content: bytes) -> dict:
+        """The same file again, which an earlier version of Neo took in without its text."""
+
+        if item.get("extracted_text") or item.get("metadata", {}).get("preview_supported", True):
+            return item
+        extracted, metadata = self._look_into(name, content)
+        if not extracted:
+            return item
+        return store.update_file(
+            item["id"], {"extracted_text": extracted, "metadata_json": metadata}
+        ) or item
 
     @staticmethod
     def _have_read(item: dict) -> None:

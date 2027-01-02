@@ -31,6 +31,7 @@ from app.services.research.llm_json import (
 )
 from app.services.research.policy import ResearchPolicy
 from app.services.research.textutil import (
+    asked_ways,
     compact,
     jaccard,
     mentions_any,
@@ -288,6 +289,13 @@ def audit(
     for claim in list(kept.values()):
         if claim.id in verbatim:
             claim.verification_notes.append(VERBATIM_NOTE)
+            # Seen live: "shut doors and close curtains", said on one page, was cited to four.
+            own = [
+                item.id for item in _cited(claim, evidence_by_id)
+                if wording_entailment(claim, [item]) >= SUPPORTS_ALONE
+            ]
+            if own and claim.claim_type not in _DERIVED_TYPES:
+                claim.evidence_ids = own
             if claim.origin == "extractive" and not _answers_question(plan, claim):
                 remove(claim, "its excerpt may not answer the question it was found for")
                 verbatim.discard(claim.id)
@@ -326,7 +334,20 @@ def audit(
     ]
     for claim in unstated:
         claim.verification_notes.append("says what none of its cited excerpts say")
-    judged = [*judged, *unstated]
+    # And a tip that joins the question's own words to what an excerpt says of something else:
+    # "To remove rust from a pan, use a seasoned pan", over how seasoning is made.
+    joined = [
+        c
+        for c in kept.values()
+        if c not in weakened
+        and c not in judged
+        and c not in unstated
+        and c.id not in verbatim
+        and _joins_the_question(plan, c, _cited(c, evidence_by_id))
+    ]
+    for claim in joined:
+        claim.verification_notes.append("answers in the question's words, which its source lacks")
+    judged = [*judged, *unstated, *joined]
     overstated = {CONTEXT_ONLY_NOTE, GENERALISED_NOTE, FIGURE_NOTE}
     for claim in kept.values():
         if claim.id in verbatim and overstated & set(claim.verification_notes):
@@ -447,8 +468,8 @@ def _answers_question(plan: ResearchPlan, claim: Claim) -> bool:
     names). A question that names nothing but its subjects is answered by anything about them.
     """
     target = plan.target(claim.question_id) if claim.question_id else None
-    if target is None:
-        return True
+    if target is None or asked_ways(plan.query):
+        return True  # A tip names nothing of the question; its page was held to the topic.
     names: set[str] = set()
     for entity in plan.understanding.entities:
         names |= stem_set(" ".join(entity.names()))
@@ -461,6 +482,13 @@ def _answers_question(plan: ResearchPlan, claim: Claim) -> bool:
     if not asked:
         return True
     return bool(asked & stem_set(claim.text))
+
+
+def _joins_the_question(plan: ResearchPlan, claim: Claim, cited: list[EvidenceItem]) -> bool:
+    """Whether a tip is tied to what was asked by its own wording alone."""
+    said = asked_ways(plan.query) & stem_set(claim.text)
+    found = said & stem_set(" ".join(item.excerpt for item in cited))
+    return len(said) > 1 and len(found) * 2 < len(said)
 
 
 def _about(plan: ResearchPlan, item: EvidenceItem) -> set[str]:

@@ -28,6 +28,7 @@ from app.services.research.policy import POLICIES
 from app.services.research.report_depth import REPORT_DEPTH
 from app.services.research.textutil import (
     ASKS_FIGURE,
+    asked_ways,
     compact,
     jaccard,
     mentions_any,
@@ -36,6 +37,7 @@ from app.services.research.textutil import (
     names_as_words,
     names_entity,
     normalize_ws,
+    says_what_to_do,
     scope_tokens,
     speaks_of_it,
     split_sentences,
@@ -266,18 +268,47 @@ class Section:
     render: Callable[[ReportContext], list[str]]
 
 
+#: How many tips answer a question that asks for ways to do something.
+_TIPS = {DepthMode.QUICK: 6, DepthMode.STANDARD: 8, DepthMode.DEEP: 10}
+
+
+def _most_findings(depth: DepthMode, query: str) -> int | None:
+    limit = REPORT_DEPTH[depth].findings_per_question
+    return max(limit, _TIPS[depth]) if limit is not None and asked_ways(query) else limit
+
+
+def _tips(context: ReportContext) -> list[Claim]:
+    """The answer to "what are the best ways to ...?": several things to do, each with its
+    source, and not one sentence about the matter. Empty where fewer than two were found."""
+
+    if not asked_ways(context.query):
+        return []
+    found = [
+        claim
+        for claim in context.claims
+        if claim.support in (SupportStatus.SUPPORTED, SupportStatus.PARTIALLY_SUPPORTED)
+        and claim.claim_type not in (ClaimType.RECOMMENDATION, ClaimType.UNCERTAINTY)
+        and FIGURE_NOTE not in claim.verification_notes
+        and _answers_core(context, claim)
+        and says_what_to_do(claim.text)
+    ]
+    found.sort(key=lambda claim: _strength_order(context, claim))
+    return found[: _TIPS[context.depth]] if len(found) > 1 else []
+
+
 def _select_findings(
     claims: tuple[Claim, ...],
     depth: DepthMode,
     evidence_by_id: dict[str, EvidenceItem] | None = None,
     answers: Callable[[Claim], int] = lambda claim: 0,
+    query: str = "",
 ) -> tuple[Claim, ...]:
     """Vary detail, never the qualifications that determine whether an answer holds.
 
     ``answers`` says how well a claim gives the figure, the cause or the latest event its question
     asks for. The best supported such claim of a question is kept whatever else was found.
     """
-    limit = REPORT_DEPTH[depth].findings_per_question
+    limit = _most_findings(depth, query)
     counts: dict[tuple, int] = defaultdict(int)
     selected = []
     seen: set[str] = set()
@@ -379,6 +410,7 @@ def render(
             )
             or _states_cause(plan, query, claim)
             or _latest_told(plan, items, today, claim),
+            query,
         ),
         removed_count=len(verified.removed),
         evidence_by_id=items,
@@ -395,7 +427,8 @@ def render(
         today=today,
     )
     used_sources: list[str] = []
-    cited_ids = [e for claim in context.claims for e in claim.evidence_ids]
+    left_out = _no_tips(context)
+    cited_ids = [e for c in context.claims if c not in left_out for e in c.evidence_ids]
     quoted_ids = [item.evidence_id for item in context.unverified]
     for evidence_id in cited_ids + quoted_ids:
         item = context.evidence_by_id.get(evidence_id)
@@ -972,7 +1005,7 @@ def _listed_late(context: ReportContext) -> set[str]:
     The summary takes them as an addition. Answering in place of those weaker findings, a side
     remark would lose the reader the list of side effects the question asked for.
     """
-    limit = REPORT_DEPTH[context.depth].findings_per_question
+    limit = _most_findings(context.depth, context.query)
     listed: dict[tuple, int] = defaultdict(int)
     late = set()
     for claim in context.claims:
@@ -1139,6 +1172,8 @@ def _summary(context: ReportContext) -> list[str]:
     # A disagreement is part of the answer, so it opens it. A question left open is a caveat
     # on the answer the evidence does give, so that answer comes first.
     lead, caveat = (boundary, []) if contested else ([], boundary)
+    if tips := _tips(context):
+        return [*lead, *_render_once(context, tips), *caveat]
     if context.prose:
         # Disagreements and conditional recommendations keep their own sections: the summary
         # only mentions them, while those sections carry the framing a reader needs.
@@ -1404,11 +1439,26 @@ def _findings_applies(context: ReportContext) -> bool:
     return bool(_findings_claims(context))
 
 
+def _no_tips(context: ReportContext) -> list[Claim]:
+    """What a quick answer with tips leaves out: facts about the matter that give no advice."""
+
+    if context.depth != DepthMode.QUICK or not _tips(context):
+        return []
+    return [
+        claim
+        for claim in context.of_type(ClaimType.FACT)
+        if claim.support in (SupportStatus.SUPPORTED, SupportStatus.PARTIALLY_SUPPORTED)
+        and not says_what_to_do(claim.text)
+    ]
+
+
 def _findings_claims(context: ReportContext) -> list[Claim]:
+    left_out = {claim.id for claim in _no_tips(context)}
     return [
         claim
         for claim in context.of_type(ClaimType.FACT, ClaimType.NEGATIVE)
         if claim.id not in context.rendered_claims
+        and claim.id not in left_out
         and claim.support != SupportStatus.CONFLICTING_EVIDENCE
     ]
 
@@ -1716,6 +1766,12 @@ def _run_notes(context: ReportContext) -> list[str]:
                 else "."
             )
         )
+    if left_out := len(_no_tips(context)):
+        lines.append(
+            f"- {_count(left_out, 'statement')} about the matter that "
+            f"{'gives' if left_out == 1 else 'give'} no advice "
+            f"{'was' if left_out == 1 else 'were'} left out. Standard depth shows them."
+        )
     narrowed = sum(
         1
         for claim in context.claims
@@ -1954,7 +2010,7 @@ def _parts_left_out(
 def _summary_prose(
     context: ReportContext, llm_factory: LLMFactory, llm_budget: LLMBudget
 ) -> list[str]:
-    if not context.claims or not llm_budget.can_spend(reserved=True):
+    if not context.claims or _tips(context) or not llm_budget.can_spend(reserved=True):
         return []
     claims = {claim.id: claim for claim in _summary_claims(context)}
     try:

@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.services.llm import LLMMessage
+from app.services.provider_runtime.errors import ProviderFailure, classify, user_message
 from app.services.search.intent import is_explicit_web_command
 from app.services.workflows.types import MAX_STEPS, Schedule, Step, WorkflowDraft
 
@@ -128,6 +129,18 @@ def _read(answer: str, timezone: str, missing: set[str]) -> WorkflowDraft:
     return WorkflowDraft(name=str(data["name"])[:80], steps=steps, schedule=schedule)
 
 
+def _told(exc: Exception, ai: Any) -> str:
+    """What the person reads of a failed request: a sentence of Neo's, never the error's own."""
+
+    if isinstance(exc, ProviderFailure):
+        return str(exc)
+    try:
+        kind = ai.service.get_provider(ai.route["provider_id"])["provider_type"]
+    except Exception:  # noqa: BLE001 - only for the name in the sentence
+        kind = ""
+    return user_message(classify(exc), kind)
+
+
 def draft(
     words: str,
     *,
@@ -135,8 +148,9 @@ def draft(
     projects: bool = True,
     apps: bool = True,
     client: Callable[[], Any] | None = None,
-) -> tuple[WorkflowDraft, bool]:
-    """The steps for ``words``, and whether a model worked them out. Nothing is saved."""
+) -> tuple[WorkflowDraft, bool, str]:
+    """The steps for ``words``, whether a model worked them out, and if none could be asked,
+    why. Nothing is saved."""
 
     if client is None:
         from app.services.llm_registry.router import get_routed_client
@@ -154,16 +168,18 @@ def draft(
     ]
     # A small model now and then leaves out a bracket. Asked again a little less strictly,
     # it nearly always gets it right.
+    ai = None
     for temperature in (0.0, 0.4):
         try:
-            result = client().chat_with_metadata(
+            ai = client()
+            result = ai.chat_with_metadata(
                 messages, temperature=temperature, num_predict=900, json_schema=_SCHEMA
             )
         except Exception as exc:
             _LOG.info("workflow_draft_no_model reason=%s", type(exc).__name__)
-            break
+            return plain(words), False, _told(exc, ai)
         try:
-            return _read(result.content, timezone, missing), True
+            return _read(result.content, timezone, missing), True, ""
         except (ValueError, KeyError, TypeError) as exc:
             _LOG.info("workflow_draft_unreadable reason=%s", type(exc).__name__)
-    return plain(words), False
+    return plain(words), False, ""

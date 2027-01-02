@@ -17,6 +17,8 @@ class SearchIntentKind(StrEnum):
     WEATHER = "weather"
     CURRENCY = "currency"
     LOCAL_DATETIME = "local_datetime"
+    #: Arithmetic and dates, which have one exact answer (``search/exact.py``).
+    EXACT = "exact"
     CONNECTOR_TOOL = "connector_tool"
     #: The user's own schedule: chosen by the router, then handled by the
     #: calendar extractor, which decides the action and draft.
@@ -89,6 +91,8 @@ class SearchResult(BaseModel):
     relevance_reasons: list[str] = Field(default_factory=list)
 
 
+#: What a provider says that answered and found nothing.
+NO_RESULTS = "Search returned no results."
 APPROVAL_BLOCK_MESSAGE = (
     "I didn't search the web because the rewritten query or its extra context requires "
     "approval. Nothing was sent to a search provider."
@@ -118,6 +122,8 @@ class PageBlock(BaseModel):
     link_chars: int = 0
     #: A caption or a note beside the article's own text.
     aside: bool = False
+    #: A table row whose first cell is empty: it goes on from the row above.
+    goes_on: bool = False
 
 
 class PageLink(BaseModel):
@@ -238,6 +244,8 @@ class QueryRelevanceProfile(BaseModel):
     # Multiword names the user wrote whose words also name other things ("vibe coding",
     # "ledger stitching"): a result is about them only if it has the words together.
     identity_phrases: list[str] = Field(default_factory=list)
+    #: The person's country, where Neo itself added it to the question.
+    home: str | None = None
 
 
 class SearchOptions(BaseModel):
@@ -252,6 +260,8 @@ class SearchOptions(BaseModel):
     #: Most searches one request may run. A second one runs only when the plan names a
     #: distinct need the first results do not cover; unset means one.
     max_queries: int | None = None
+    #: The person's country, where Neo itself added it to the question.
+    home: str | None = None
 
 
 class StructuredSource(BaseModel):

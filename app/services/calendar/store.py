@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from datetime import UTC, datetime
 
 from app.core.config import get_settings
+
+#: Set when an event was written, so that whoever waits for the next reminder looks again.
+WRITTEN = threading.Event()
 
 
 def _db_path() -> str:
@@ -130,6 +134,7 @@ def split_event(event_id: str, recurrence_json: str, own: dict) -> dict | None:
             return None
         _insert(conn, own)
         conn.commit()
+        WRITTEN.set()
         return get_event(own["id"])
     finally:
         conn.close()
@@ -140,6 +145,7 @@ def insert_event(event: dict) -> dict:
     try:
         _insert(conn, event)
         conn.commit()
+        WRITTEN.set()
         return get_event(event["id"], include_deleted=True) or event
     finally:
         conn.close()
@@ -242,6 +248,7 @@ def update_event(event_id: str, updates: dict) -> dict | None:
         params.append(event_id)
         conn.execute(f"UPDATE calendar_events SET {', '.join(columns)} WHERE id = ?", params)
         conn.commit()
+        WRITTEN.set()
         row = conn.execute("SELECT * FROM calendar_events WHERE id = ?", (event_id,)).fetchone()
         return _row_to_event(row) if row else None
     finally:

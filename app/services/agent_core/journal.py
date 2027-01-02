@@ -29,7 +29,7 @@ from app.core import textio
 from app.core.fs_errors import permission_message
 from app.services.agent_core import store
 from app.services.agent_core.delivery import DeliveryPlan, FileChange
-from app.services.agent_core.workspace import repo_root
+from app.services.agent_core.workspace import WorkspaceError, repo_root, resolve
 from app.services.isolation import fs_ops, safe_fs
 
 _LOG = logging.getLogger(__name__)
@@ -132,6 +132,27 @@ def undo_available() -> bool:
     return safe_fs.supported()
 
 
+def would_lose(session_id: str, repo_id: str, raw_path: str) -> bool:
+    """Whether changing this file takes away what undo could not bring back: it is too large, or
+    no plain text, so no copy of it is kept (see ``record_before``)."""
+
+    try:
+        root = repo_root(repo_id)
+        relative = resolve(root, raw_path).relative_to(root).as_posix()
+    except (LookupError, WorkspaceError, ValueError):
+        return False  # the step itself says what is wrong with it
+    for record in store.list_file_snapshots(session_id):
+        if record["relative_path"] == relative:
+            return bool(record["existed_before"]) and record["before_text"] is None
+    try:
+        raw = safe_fs.read_file(root, relative)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return len(raw) > MAX_SNAPSHOT_BYTES or not textio.is_utf8(raw)
+
+
 def record_after(session_id: str, root: Path, relative_path: str) -> None:
     """Note what the run left in a file, so a later outside edit is detectable.
 
@@ -149,6 +170,18 @@ def record_after(session_id: str, root: Path, relative_path: str) -> None:
         return
     try:
         store.record_snapshot_result(session_id, relative_path, _sha256(current))
+    except Exception:
+        return
+
+
+def record_gone(session_id: str, relative_path: str) -> None:
+    """The run took the file away. What an edit of it had left before is no longer expected: undo
+    would take the missing file for somebody else's doing."""
+
+    if not session_id:
+        return
+    try:
+        store.record_snapshot_result(session_id, relative_path, None)
     except Exception:
         return
 

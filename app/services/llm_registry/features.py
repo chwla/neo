@@ -88,6 +88,8 @@ def _problem(
         names = _ollama_models(str(provider.get("base_url") or "").rstrip("/"), seen)
         if names is None:
             return "Ollama is not running.", "Start Ollama, or choose another model."
+        if not names:  # somebody's first minutes: no name they have never heard
+            return "No AI model has been downloaded.", "Download one, or add an online AI."
         if model["model_name"] not in names:
             return "Ollama does not have this model.", "Download it, or choose another model."
     return None

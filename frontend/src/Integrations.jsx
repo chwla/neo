@@ -142,9 +142,8 @@ export function ConnectionRow({ row, busy, onSetSync, onDisconnect }) {
  * env file and restarting a container, which is a strange thing to ask of
  * somebody whose actual goal was to press a button, so it happens here instead.
  *
- * The redirect URI is shown rather than documented because it has to be
- * registered with the provider character for character, and a value you can
- * select and copy beats one retyped out of a README.
+ * A client of type Desktop app has no redirect address to register. One that was set by hand does,
+ * character for character, so that one is shown.
  */
 export function ClientSetup({ provider, busy, onSave, onClear }) {
   const [clientId, setClientId] = useState(provider.client_id || "");
@@ -155,19 +154,21 @@ export function ClientSetup({ provider, busy, onSave, onClear }) {
     <div className="integration-setup">
       <ol className="integration-setup-steps">
         <li>
-          Create a project at <code>console.cloud.google.com</code> and enable the
-          Calendar, Docs and Drive APIs.
+          At <a href="https://console.cloud.google.com" target="_blank" rel="noreferrer">console.cloud.google.com</a>,
+          create a project and enable the APIs for what you want to use: Gmail, Google
+          Calendar, Google Docs, Google Drive.
         </li>
         <li>
-          On the OAuth consent screen, choose <strong>External</strong> and add your own
+          Set up its consent screen: choose <strong>External</strong> and add your own
           Google address as a test user.
         </li>
         <li>
-          Under Credentials, create an OAuth client of type <strong>Desktop app</strong>,
-          registering this redirect URI exactly:
-          <code className="integration-redirect">{provider.redirect_uri}</code>
+          Create a client of type <strong>{provider.redirect_uri ? "Web application" : "Desktop app"}</strong>.{" "}
+          {provider.redirect_uri
+            ? <>Its redirect address is exactly:<code className="integration-redirect">{provider.redirect_uri}</code></>
+            : "It only asks for a name."}
         </li>
-        <li>Paste the client ID and secret below.</li>
+        <li>Google shows you a client ID and a client secret. Paste both here.</li>
       </ol>
 
       <label className="integration-field">
@@ -197,8 +198,9 @@ export function ClientSetup({ provider, busy, onSave, onClear }) {
       </label>
 
       <p>
-        Stored encrypted in this profile on this computer. A desktop client&apos;s secret is
-        not confidential, which is why the sign-in is secured by PKCE instead.
+        Both are kept encrypted, in this profile on this computer. While your project is in
+        testing, Google ends the connection after seven days and you connect again. Publishing
+        the app in your project ends that; Google then warns you once that it has not checked it.
       </p>
 
       <div className="dialog-actions">
